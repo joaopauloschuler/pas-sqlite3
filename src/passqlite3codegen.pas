@@ -15208,6 +15208,23 @@ var
               [pE^.u.zToken]));
             sqlite3RecordErrorOffsetOfExpr(pParse^.db, pE);
           end;
+          { resolve.c:1314..1325. Resolve the window in its SELECT's
+            name context, while enclosing WITH scopes are still visible.
+            WindowUpdate first copies a named window's expression lists.
+            Correlated subqueries can revisit a resolved window. }
+          if (pWin_ <> nil) and (pParse^.nErr = 0) then
+          begin
+            if pWin_^.pWFunc = nil then
+            begin
+              sqlite3WindowUpdate(pParse, p^.pWinDefn, pWin_, pDef_);
+              iCol := gNcAllowAggWin;
+              gNcAllowAggWin := gNcAllowAggWin and not NC_AllowWin;
+              if pParse^.nErr = 0 then ResolveExprList(pWin_^.pPartition);
+              if pParse^.nErr = 0 then ResolveExprList(pWin_^.pOrderBy);
+              gNcAllowAggWin := iCol;
+            end;
+            sqlite3WindowLink(p, pWin_);
+          end;
         end;
         { divbug.14 (residual aggorderby-1.3) — resolve.c:1288..1290.  If
           the resolved FuncDef is NOT an aggregate (xFinalize nil) and the
@@ -16153,9 +16170,9 @@ begin
     CheckNestedAggInList(p^.pEList);
   { resolve.c:2001..2012 — under IN_RENAME_OBJECT only, resolve the
     ORDER BY and PARTITION BY expression lists of every WINDOW definition
-    on this SELECT (Select->pWinDefn).  Normal code generation resolves
-    these later via sqlite3WindowRewrite, but the ALTER TABLE rename
-    helper never runs codegen, so without this the bare TK_ID column refs
+    on this SELECT (Select->pWinDefn).  Normal name resolution works on
+    copies made by sqlite3WindowUpdate. Rename needs the original tokens,
+    so without this the bare TK_ID column refs
     inside `WINDOW w AS (ORDER BY a)` stay unresolved and renameColumnExprCb
     (which only matches TK_COLUMN) never sees them — so a renamed column is
     not rewritten in the trigger body (altertab3-1.2/1.3). }
@@ -17295,12 +17312,8 @@ begin
     if exprHasWin(items[i].pExpr) then begin Result := True; Exit; end;
 end;
 
-{ firstEListWindow — return the first Window object referenced by any
-  EP_WinFunc expression in pList, or nil.  Used by pushDownWhereTerms to
-  recover the window's PARTITION BY list for restriction (6c) when this
-  port's resolver has not linked the window onto Select->pWin (the
-  FROM-subquery resolution path leaves pSubq^.pWin = nil even though the
-  result-set expression carries y.pWin). }
+{ firstEListWindow — fallback for pushDownWhereTerms restriction (6c)
+  when the SELECT has no linked window list. }
 function firstEListWindow(pList: PExprList): PWindow;
 
   function exprWin(pE: PExpr): PWindow;
@@ -17548,19 +17561,13 @@ begin
         Dec(nChng);
         Break;
       end;
-      { windowD-1.4 / 2.6 — route the pushed-down term to HAVING only for a
-        genuine aggregate subquery, not a window-function one.  C never sets
-        SF_Aggregate on a pure window query (window funcs set NC_HasWin, not
-        NC_HasAgg — resolve.c:1314..1326/1961), so select.c:5277 always takes
-        the `pSubq->pWhere` branch for window queries.  This Pascal port's
-        selectMarkAggregate conflates window funcs into SF_Aggregate (its
-        exprNodeHasAggFunc walker keys off xFinalize and does not exclude
-        EP_WinFunc), so without this check the term would wrongly land in a
-        synthesized HAVING — raising a spurious "HAVING clause on a
-        non-aggregate query" and dropping the matching row.  Detect the
-        window case directly and fall back to the pWhere branch. }
+      { resolve.c:1961, select.c:5277. GROUP BY makes a SELECT aggregate
+        even when it also uses windows. A pushed partition key such as
+        sum(y) belongs in HAVING (windowpushd-2.1.4.2). Keep the WHERE
+        path for pure window queries, which selectMarkAggregate also
+        marks SF_Aggregate because their functions have xFinalize. }
       if ((pSubq^.selFlags and SF_Aggregate) <> 0)
-         and not selectEListHasWinFunc(pSubq^.pEList) then
+         and ((pSubq^.pGroupBy <> nil) or not selectEListHasWinFunc(pSubq^.pEList)) then
         pSubq^.pHaving := sqlite3ExprAnd(pParse, pSubq^.pHaving, pNew)
       else
         pSubq^.pWhere  := sqlite3ExprAnd(pParse, pSubq^.pWhere, pNew);
@@ -37105,210 +37112,6 @@ begin
   end;
 end;
 
-{ window8-8.1/8.3 — clear a PREMATURE SF_HasTypeInfo stamp on subqueries
-  inside an INLINE window PARTITION BY / ORDER BY list.
-
-  C resolves window partition/order-by expressions during the resolver pass
-  (resolve.c:1321..1322), so by the time sqlite3SelectAddTypeInfo runs a
-  partition subquery is already fully expanded+resolved.  This port defers all
-  window partition/order-by resolution to the codegen-time linkWindowsForSelect
-  pass below (sqlite3ResolveExprListNames at codegen.pas:34826), which runs
-  AFTER sqlite3SelectPrep -> sqlite3SelectAddTypeInfo.
-
-  sqlite3SelectAddTypeInfo's walker descends into the inline window's partition
-  subquery (via walkWindowList's EP_WinFunc arm) and stamps SF_HasTypeInfo on
-  it BEFORE it has ever been expanded or resolved.  The later resolution then
-  short-circuits resolveSubqueryOuterRefs' expand (it is gated on
-  SF_HasTypeInfo==0) and the subquery body (e.g. `SELECT t FROM map WHERE v=a`)
-  is never resolved — so its outer reference `a` does not bind to the outer
-  cursor and the partition key is a constant, collapsing the per-partition
-  restart into one un-partitioned running aggregate.
-
-  Named windows are unaffected: their definition lives in pWinDefn (the walker
-  does not descend there) and pWin->pPartition is still nil at AddTypeInfo time.
-
-  Fix: a subquery that carries SF_HasTypeInfo but was never actually expanded
-  (SF_Expanded clear) is a victim of the premature stamp; drop SF_HasTypeInfo
-  so the resolution below performs the real expand+resolve, matching the named
-  path.
-
-  window1-34.2 — the victims are not only the window list's TOP-LEVEL
-  x.pSelect: the AddTypeInfo walker stamps every Select it reaches, so a
-  subquery nested in the victim's own ORDER BY (`... OVER (ORDER BY (SELECT
-  ... ORDER BY (SELECT total(d) FROM (SELECT 1 AS d))))`) and that nested
-  subquery's FROM subqueries are stamped too.  Their later sqlite3Select
-  then skips SelectPrep entirely, the FROM item keeps pSTab=nil, and
-  disableUnusedSubqueryResultColumns AVs on the nil Table.  Walk the whole
-  expression tree and every nested Select, clearing each premature stamp
-  (SF_HasTypeInfo set, SF_Expanded clear) on the way. }
-procedure clearPrematureWinSubqTypeInfo(pList: PExprList);
-
-  procedure clearExpr(pE: PExpr); forward;
-  procedure clearSel(pSel: PSelect); forward;
-
-  procedure clearList(pL: PExprList);
-  var
-    items_: PExprListItem;
-    i_: i32;
-  begin
-    if pL = nil then Exit;
-    items_ := ExprListItems(pL);
-    for i_ := 0 to pL^.nExpr - 1 do
-      clearExpr(items_[i_].pExpr);
-  end;
-
-  procedure clearSel(pSel: PSelect);
-  var
-    base_: PSrcItem;
-    pIt_:  PSrcItem;
-    j_:    i32;
-  begin
-    while pSel <> nil do
-    begin
-      if ((pSel^.selFlags and SF_HasTypeInfo) <> 0)
-         and ((pSel^.selFlags and SF_Expanded) = 0) then
-        pSel^.selFlags := pSel^.selFlags and (not u32(SF_HasTypeInfo));
-      clearList(pSel^.pEList);
-      clearExpr(pSel^.pWhere);
-      clearList(pSel^.pGroupBy);
-      clearExpr(pSel^.pHaving);
-      clearList(pSel^.pOrderBy);
-      if pSel^.pSrc <> nil then
-      begin
-        base_ := SrcListItems(pSel^.pSrc);
-        for j_ := 0 to pSel^.pSrc^.nSrc - 1 do
-        begin
-          pIt_ := PSrcItem(PByte(base_) + j_ * SizeOf(TSrcItem));
-          if SrcItemIsSubquery(pIt_^.fg) and (pIt_^.u4.pSubq <> nil) then
-            clearSel(pIt_^.u4.pSubq^.pSelect);
-        end;
-      end;
-      pSel := pSel^.pPrior;
-    end;
-  end;
-
-  procedure clearExpr(pE: PExpr);
-  begin
-    if pE = nil then Exit;
-    if ExprHasProperty(pE, EP_TokenOnly or EP_Leaf) then Exit;
-    clearExpr(pE^.pLeft);
-    clearExpr(pE^.pRight);
-    if ExprHasProperty(pE, EP_WinFunc) and (pE^.y.pWin <> nil) then
-    begin
-      clearList(pE^.y.pWin^.pPartition);
-      clearList(pE^.y.pWin^.pOrderBy);
-      clearExpr(pE^.y.pWin^.pFilter);
-    end;
-    if (pE^.flags and EP_xIsSelect) <> 0 then
-      clearSel(pE^.x.pSelect)
-    else
-      clearList(pE^.x.pList);
-  end;
-
-begin
-  clearList(pList);
-end;
-
-{ Phase 6.26 helper — gather window functions in pSel and finish the
-  resolve-time wiring (sqlite3WindowUpdate + sqlite3WindowLink).  The
-  pas resolver doesn't yet implement the resolve.c:1314..1325 arm, so
-  this stand-in walks pEList nodes carrying EP_WinFunc and links each
-  window into pSel^.pWin.  Recursion keeps the obvious nested shapes
-  (TK_PLUS, TK_FUNCTION args, etc.) covered without porting the full
-  walker.
-
-  TK_FUNCTION → TK_AGG_FUNCTION rewrite happens here too, mirroring the
-  C resolve.c:1330 fallback path: window funcs are aggregates from the
-  agg-codegen perspective. }
-procedure linkWindowsForSelect(pParse: PParse; pSel: PSelect);
-
-  procedure walkExpr(pE: PExpr);
-  var
-    pDef: PTFuncDef;
-    nArg: i32;
-    items2: PExprListItem;
-    i:     i32;
-    sNC:   TNameContext;
-  begin
-    if pE = nil then Exit;
-    { Skip FILTER-only aggregates — TK_FILTER eFrmType means the pWin is
-      just a carrier for the FILTER predicate on a regular aggregate, not
-      a true window function (resolve.c keeps these on the agg path). }
-    if ((pE^.flags and EP_WinFunc) <> 0) and (pE^.y.pWin <> nil)
-       and (pE^.y.pWin^.eFrmType <> TK_FILTER) then
-    begin
-      if pE^.y.pWin^.pWFunc = nil then
-      begin
-        if ExprUseXList(pE) and (pE^.x.pList <> nil) then
-          nArg := pE^.x.pList^.nExpr
-        else
-          nArg := 0;
-        pDef := sqlite3FindFunction(pParse^.db, pE^.u.zToken, nArg,
-                                    pParse^.db^.enc, 0);
-        if pDef = nil then
-          pDef := sqlite3FindFunction(pParse^.db, pE^.u.zToken, -2,
-                                      pParse^.db^.enc, 0);
-        if pDef <> nil then
-          sqlite3WindowUpdate(pParse, pSel^.pWinDefn, pE^.y.pWin, pDef);
-      end;
-      if pE^.y.pWin^.pWFunc <> nil then
-        sqlite3WindowLink(pSel, pE^.y.pWin);
-      { resolve.c:1321..1322 — after sqlite3WindowUpdate has chained a NAMED
-        window's PARTITION/ORDER BY into pWin (via pWinDefn), those copied
-        expressions are raw TK_ID tokens and must be resolved against the
-        FROM clause.  For inline `OVER (...)` windows the resolver's
-        walkWindowList (resolve.c:89) already resolved them, but for named
-        `OVER win` windows the definition lives in pWinDefn and is only
-        copied in here, so it is otherwise never resolved — leaving the
-        window ORDER BY column with no collation (BINARY) for the peer
-        OP_Compare / windowCodeRangeTest KeyInfo (windowE-1.3). }
-      FillChar(sNC, SizeOf(sNC), 0);
-      sNC.pParse      := pParse;
-      sNC.pSrcList    := pSel^.pSrc;
-      sNC.ncFlags     := NC_AllowAgg or NC_AllowWin;
-      sNC.pWinSelect  := pSel;
-      { window8-8.1/8.3 — undo any premature SF_HasTypeInfo stamp left by
-        sqlite3SelectAddTypeInfo on an inline partition/order-by subquery,
-        so the resolution below actually expands+resolves its body. }
-      clearPrematureWinSubqTypeInfo(pE^.y.pWin^.pPartition);
-      clearPrematureWinSubqTypeInfo(pE^.y.pWin^.pOrderBy);
-      sqlite3ResolveExprListNames(@sNC, pE^.y.pWin^.pPartition);
-      sqlite3ResolveExprListNames(@sNC, pE^.y.pWin^.pOrderBy);
-      { Note: do NOT rewrite TK_FUNCTION → TK_AGG_FUNCTION here.  Window
-        funcs stay as TK_FUNCTION; selectWindowRewriteExprCb's TK_FUNCTION
-        arm prunes them out of the rewrite (so they survive in the outer
-        pEList) — flipping the op makes the walker take the column-rewrite
-        path which deletes the expr (and the attached pWin), breaking
-        the per-window loop in sqlite3WindowRewrite. }
-    end;
-    walkExpr(pE^.pLeft);
-    walkExpr(pE^.pRight);
-    if ((pE^.flags and EP_xIsSelect) = 0)
-       and ExprUseXList(pE) and (pE^.x.pList <> nil) then
-    begin
-      items2 := ExprListItems(pE^.x.pList);
-      for i := 0 to pE^.x.pList^.nExpr - 1 do
-        walkExpr(items2[i].pExpr);
-    end;
-  end;
-
-  procedure walkList(pList: PExprList);
-  var
-    items: PExprListItem;
-    i: i32;
-  begin
-    if pList = nil then Exit;
-    items := ExprListItems(pList);
-    for i := 0 to pList^.nExpr - 1 do
-      walkExpr(items[i].pExpr);
-  end;
-
-begin
-  if pSel = nil then Exit;
-  walkList(pSel^.pEList);
-  walkList(pSel^.pOrderBy);
-end;
-
 { sameSrcAlias — port of select.c:7206..7227.  If any term of pSrc, or any
   SF_NestedFrom sub-query, is not the same as p0 but has the same pSTab and
   alias as p0, then return non-zero.  Otherwise return zero. }
@@ -37996,14 +37799,6 @@ begin
     Result := SQLITE_ERROR;
     Exit;
   end;
-  { Phase 6.26 — pas-only pre-pass.  C's resolve.c:1314..1325 attaches each
-    window-function expression's pWin to the enclosing Select via
-    sqlite3WindowLink and patches its frame spec via sqlite3WindowUpdate.
-    Pas's resolver never did this, so p^.pWin stayed nil and the window
-    arm at the bail below was unreachable.  Walk the result-list (and a
-    couple of common nested shapes) to wire up. }
-  linkWindowsForSelect(pParse, p);
-
   { Mirror select.c:7682..7684 — emit OP_ResultRow column names early (BEFORE
     the outer-join strength-reduction / flatten FROM-scan loop below), so that
     a result column that refers directly to a view/sub-query column keeps that
