@@ -215,6 +215,22 @@ begin
            'SELECT sum(val) OVER () FROM g ORDER BY (SELECT count(*) FROM g)',
            '133;133;133;133;133', failures);
 
+  { window1-63.3. A reference in either arm can bind the aggregate.
+    A nearer source in any arm takes precedence over the outer one. }
+  RjExpect(db, 'T39 outer column in first arm of an aggregate argument',
+           'SELECT (SELECT sum((SELECT val AS c UNION SELECT 1234 ORDER BY c))) FROM g',
+           '133', failures);
+  RjExpect(db, 'T40 outer column in last arm of an aggregate argument',
+           'SELECT (SELECT sum((SELECT 1234 AS c UNION SELECT val ORDER BY c))) FROM g',
+           '133', failures);
+  RjRunDdl(db, 'INSERT INTO dst VALUES (3),(5)');
+  RjExpect(db, 'T41 local aggregate with a correlated arm',
+           'SELECT (SELECT sum((SELECT val UNION SELECT v)) FROM g) FROM dst ORDER BY v',
+           '12;18', failures);
+  RjExpect(db, 'T42 aggregate belongs to the intermediate SELECT',
+           'SELECT (SELECT (SELECT sum((SELECT v UNION SELECT val))) FROM g) FROM dst ORDER BY v',
+           '12;18', failures);
+
   sqlite3_close(db);
 
   if failures = 0 then begin

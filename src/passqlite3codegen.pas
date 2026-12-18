@@ -12753,6 +12753,7 @@ var
   var
     j: i32;
     base, pIt: PSrcItem;
+    pArm: PSelect;
   begin
     Result := False;
     if (pX = nil) or (pRef = nil) then Exit;
@@ -12771,8 +12772,13 @@ var
     if ExprRefsSrcListThruSubq(pX^.pRight, pRef) then begin Result := True; Exit; end;
     if (pX^.flags and EP_xIsSelect) <> 0 then
     begin
-      if SelectRefsSrcListThruSubq(pX^.x.pSelect, pRef) then
-      begin Result := True; Exit; end;
+      { Any arm can bind the aggregate to the current level. }
+      pArm := pX^.x.pSelect;
+      while pArm <> nil do
+      begin
+        if SelectRefsSrcListThruSubq(pArm, pRef) then Exit(True);
+        pArm := pArm^.pPrior;
+      end;
     end
     else if pX^.x.pList <> nil then
       for j := 0 to pX^.x.pList^.nExpr - 1 do
@@ -12822,11 +12828,17 @@ var
     begin Result := True; Exit; end;
     if (pX^.flags and EP_xIsSelect) <> 0 then
     begin
+      { sqlite3ReferencesSrcList walks every arm of a compound SELECT.
+        No cursors need excluding when all arms are FROM-less (window1-63.3).
+        Keep the existing guard for compounds with local sources (rowvalue-30.3). }
       pSel := pX^.x.pSelect;
-      { Only a single-arm (no compound), FROM-less subquery is safe to treat
-        as transparent for outer-reference detection. }
-      if (pSel <> nil) and (pSel^.pPrior = nil)
-         and ((pSel^.pSrc = nil) or (pSel^.pSrc^.nSrc = 0)) then
+      while pSel <> nil do
+      begin
+        if (pSel^.pSrc <> nil) and (pSel^.pSrc^.nSrc > 0) then Exit;
+        pSel := pSel^.pPrior;
+      end;
+      pSel := pX^.x.pSelect;
+      while pSel <> nil do
       begin
         if pSel^.pEList <> nil then
           for j := 0 to pSel^.pEList^.nExpr - 1 do
@@ -12837,6 +12849,7 @@ var
         begin Result := True; Exit; end;
         if ExprRefsSrcListThruFromlessSubq(pSel^.pHaving, pRef) then
         begin Result := True; Exit; end;
+        pSel := pSel^.pPrior;
       end;
     end
     else if pX^.x.pList <> nil then
@@ -13005,7 +13018,7 @@ var
     Result := False;
     for s := 0 to nStack - 1 do
       if (pSrcStack[s] <> nil)
-         and ExprArgRefsOuterCursor(pX, pSrcStack[s]) then
+         and ExprRefsSrcListThruSubq(pX, pSrcStack[s]) then
       begin Result := True; Exit; end;
   end;
 
