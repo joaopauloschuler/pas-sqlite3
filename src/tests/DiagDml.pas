@@ -249,6 +249,24 @@ begin
          'ALTER TABLE t RENAME COLUMN b TO "big b"'],
         'INSERT INTO s VALUES(1,20)',
         'SELECT "big b" FROM t');
+  Probe('upsert rename preserves local alias when column binds to proposed row',
+        ['CREATE TABLE s(k,v)', 'CREATE TABLE t(a INTEGER PRIMARY KEY,b)',
+         'INSERT INTO t VALUES(1,10)', 'CREATE TABLE w(x)', 'INSERT INTO w VALUES(8)',
+         'CREATE TRIGGER tr AFTER INSERT ON s BEGIN ' +
+         'INSERT INTO t VALUES(new.k,new.v) ON CONFLICT(a) DO UPDATE ' +
+         'SET b=(SELECT excluded.b FROM w AS excluded); END',
+         'ALTER TABLE t RENAME TO target'],
+        'INSERT INTO s VALUES(1,42)',
+        'SELECT b FROM target');
+  Probe('upsert rename follows the local column behind an excluded alias',
+        ['CREATE TABLE s(k,v)', 'CREATE TABLE t(a INTEGER PRIMARY KEY,b)',
+         'INSERT INTO t VALUES(1,10)',
+         'CREATE TRIGGER tr AFTER INSERT ON s BEGIN ' +
+         'INSERT INTO t VALUES(new.k,new.v) ON CONFLICT(a) DO UPDATE ' +
+         'SET b=(SELECT excluded.b FROM t AS excluded); END',
+         'ALTER TABLE t RENAME COLUMN b TO "big b"'],
+        'INSERT INTO s VALUES(1,42)',
+        'SELECT "big b" FROM t');
 
   // --- RETURNING ---
   Probe('insert returning rowid',

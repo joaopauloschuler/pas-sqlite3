@@ -751,6 +751,8 @@ regressions without human triage.
 - [X] **9.4.divbug.74** UPSERT `ON CONFLICT DO UPDATE` increments target row
   - [X] **9.4.divbug.74.a** Reject unknown `excluded` columns, honor visible rowids and local aliases, bind correlated scalar expressions per proposed row and preserve column tokens during ALTER. `upsert1`–`upsert5`, `upsertfault` and `gencol1` pass.
   - [ ] **9.4.divbug.74.b** Resolve `excluded` inside a derived table before SELECT expansion. With `t(k INT PRIMARY KEY,v)` containing key 1, `INSERT INTO t VALUES(1,42) ON CONFLICT(k) DO UPDATE SET v=(SELECT * FROM (SELECT excluded.v))` writes 42 in C. Pascal reports `no such column: excluded.v`.
+  - [ ] **9.4.divbug.74.c** Check the column before stopping at a matching alias in a nested SELECT. With `u(v)` and `w(x)` each containing one row, `SELECT (SELECT z.v FROM w AS z) FROM u AS z` reads `u.v` in C. Pascal reports `no such column: z.v`. This also affects nested SELECTs using `excluded` as both aliases in UPSERT.
+  - [ ] **9.4.divbug.74.d** Resolve ordinary qualified columns in trigger UPSERT subqueries during ALTER. For `SET v=(SELECT a.v FROM t AS a)`, renaming `t.v` leaves `a.v` unchanged. The trigger then reports `no such column: a.v`. The `excluded` qualifier is handled separately.
 - [X] **9.4.divbug.75** select7 correlated `no such column: P.pk`
 - [X] **9.4.divbug.76** View-column resolution / no-FROM-inside-FROM-subquery
 - [X] **9.4.divbug.77** Cross-schema trigger validation error text

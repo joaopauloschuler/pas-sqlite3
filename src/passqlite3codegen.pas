@@ -9923,7 +9923,8 @@ end;
   when aliased, otherwise by table name).  With zCol, look for a source
   that also exposes that column. Multiple sources can share an alias. }
 function srcItemMatchesName(pSrc: PSrcList; zName: PAnsiChar;
-  out pItemOut: PSrcItem; zCol: PAnsiChar = nil): Boolean;
+  out pItemOut: PSrcItem; zCol: PAnsiChar = nil;
+  pAliasSeen: PBoolean = nil): Boolean;
 var
   base, pIt: PSrcItem;
   j: i32;
@@ -9936,6 +9937,7 @@ begin
     pIt := PSrcItem(PByte(base) + j * SizeOf(TSrcItem));
     if pIt^.zAlias <> nil then begin
       if sqlite3StrICmp(pIt^.zAlias, zName) <> 0 then Continue;
+      if pAliasSeen <> nil then pAliasSeen^ := True;
     end else if (pIt^.pSTab = nil)
              or (sqlite3StrICmp(pIt^.pSTab^.zName, zName) <> 0) then Continue;
     if (zCol <> nil) and ((pIt^.pSTab = nil)
@@ -10091,6 +10093,7 @@ var
   pTab: PTable2;
   zCol: PAnsiChar;
   iCol: i32;
+  aliasSeen: Boolean;
 begin
   if pE^.op <> TK_DOT then Exit(WRC_Continue);
   { A three-part name has a database qualifier.  Never reinterpret its
@@ -10102,10 +10105,19 @@ begin
 
   pNC := pWalker^.u.pNC;
   zCol := pE^.pRight^.u.zToken;
+  aliasSeen := False;
   { A nearer SELECT may bind the name, including its own visible rowid. }
   while (pNC^.ncFlags and NC_UUpsert) = 0 do
   begin
-    if srcItemMatchesName(pNC^.pSrcList, 'excluded', pItem, zCol) then Exit;
+    if srcItemMatchesName(pNC^.pSrcList, 'excluded', pItem, zCol, @aliasSeen) then
+    begin
+      { ALTER walks the tree before the inner SELECT is compiled.
+        Bind the local reference now so its column token follows the
+        matching source, even if it is the table being renamed. }
+      if InRenameObject(pWalker^.pParse) then
+        resolveExprAgainstSrcList(pWalker^.pParse, pNC^.pSrcList, pE, pNC^.ncFlags);
+      Exit;
+    end;
     pNC := pNC^.pNext;
   end;
   if srcItemMatchesName(pNC^.pSrcList, 'excluded', pItem)
@@ -10123,6 +10135,10 @@ begin
     { resolve.c:1101..1105 — preserve both source tokens for ALTER. }
     sqlite3RenameTokenRemap(pWalker^.pParse, pE, pE^.pRight);
     sqlite3RenameTokenRemap(pWalker^.pParse, @pE^.y.pTab, pE^.pLeft);
+    { resolve.c:432..434 — an alias consumes the qualifier token even
+      when its source lacks the column and lookup reaches the UPSERT. }
+    if aliasSeen then
+      sqlite3RenameTokenRemap(pWalker^.pParse, nil, @pE^.y.pTab);
     pE^.op      := TK_COLUMN;
     pE^.iTable  := EXCLUDED_TABLE_NUMBER;
     pE^.iColumn := i16(iCol);
