@@ -2226,6 +2226,16 @@ begin
         end;
         goto pager_acquire_err;
       end;
+      { pager.c:5599..5614 — the previous contents are dispensable.
+        A failed bit allocation only causes extra journaling. }
+      if noContent <> 0 then
+      begin
+        sqlite3BeginBenignMalloc;
+        if pgno <= pPager^.dbOrigSize then
+          sqlite3BitvecSet(pPager^.pInJournal, pgno);
+        addToSavepointBitvecs(pPager, pgno);
+        sqlite3EndBenignMalloc;
+      end;
       FillChar(pPg^.pData^, pPager^.pageSize, 0);
     end else
     begin
