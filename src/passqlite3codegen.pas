@@ -72131,23 +72131,51 @@ begin
   Result := SQLITE_OK;
 end;
 
+{ date.c:458..460,468..474 — calendar modifiers that read back a JD
+  must reject an out-of-range value before using the cached fields.
+  As in computeYMD, an input with its original YMD still available
+  (no JD yet) does not require conversion. }
+function validJulianDay(iJD: i64): i32; inline;
+begin
+  Result := Ord((iJD >= 0) and (iJD <= Int64(464269060799999)));
+end;
+
 { date.c:730..1095 — parseModifier. Where C clears validYMD and validHMS
   after a change, refresh the cached fields from the Julian day here. }
 function applyModifier(pCtx: Psqlite3_context; zMod: PAnsiChar; idx: i32;
   var dt: TDateTime2): Boolean;
+type
+  TDateXform = record
+    nName: u8;
+    zName: array[0..6] of AnsiChar;
+    rLimit, rXform: Single;
+  end;
+const
+  { date.c:667..679 — bounds and seconds per unit for numeric modifiers. }
+  aXformType: array[0..5] of TDateXform = (
+    (nName:6; zName:'second'; rLimit:4.6427e14; rXform:1.0),
+    (nName:6; zName:'minute'; rLimit:7.7379e12; rXform:60.0),
+    (nName:4; zName:'hour';   rLimit:1.2897e11; rXform:3600.0),
+    (nName:3; zName:'day';    rLimit:5373485.0; rXform:86400.0),
+    (nName:5; zName:'month';  rLimit:176546.0;  rXform:2592000.0),
+    (nName:4; zName:'year';   rLimit:14713.0;   rXform:31536000.0)
+  );
 var
   zTime, unit_: PAnsiChar;
   buf: array[0..31] of AnsiChar;
   i, nUsed, nUnit, iVal, dadd: i32;
-  r, msFrac, rXform: Double;
+  r, rRounder: Double;
   tx: TDateTime2;
   offsetMs: i64;
+  invalidCalendar: i32;
 begin
   Result := False;
   if zMod = nil then Exit;
+  invalidCalendar := Ord((dt.rawS and not dt.validJD) or
+    (dt.validJD and (validJulianDay(Round(dt.jd * 86400000.0)) = 0)));
 
   if sqlite3_strnicmp(zMod, 'start of ', 9) = 0 then begin
-    if dt.rawS and not dt.validJD then Exit;
+    if invalidCalendar <> 0 then Exit;
     unit_ := zMod + 9;
     if sqlite3StrICmp(unit_, 'day') = 0 then begin
       dt.hr := 0; dt.mi := 0; dt.s := 0;
@@ -72171,7 +72199,7 @@ begin
     if sqlite3AtoF(zMod + 8, r) <= 0 then Exit;
     if (r < 0.0) or (r >= 7.0) then Exit;
     iVal := Trunc(r);
-    if r <> iVal then Exit;
+    if (r <> iVal) or (invalidCalendar <> 0) then Exit;
     dt.tz := 0;
     dt.rawS := False;
     dt.validJD := False;
@@ -72305,7 +72333,7 @@ begin
         nUnit := -nUnit;
         dadd := -dadd;
       end;
-      if shiftCalendar(dt, iVal, nUnit) <> 0 then Exit;
+      if (invalidCalendar <> 0) or (shiftCalendar(dt, iVal, nUnit) <> 0) then Exit;
       computeJD(dt);
       dt.jd := dt.jd + dadd;
       fromJulianDay(dt.jd, dt.yr, dt.mo, dt.dy, dt.hr, dt.mi, dt.s);
@@ -72352,7 +72380,6 @@ begin
   buf[i] := #0;
   if (nUsed = 0) or ((nUsed = 1) and ((buf[0] = '+') or (buf[0] = '-'))) then Exit;
   if sqlite3AtoF(buf, r) <= 0 then Exit;
-  iVal := Trunc(r);
 
   unit_ := zMod + nUsed;
   while (unit_^ <> #0) and (sqlite3Isspace(u8(unit_^)) <> 0) do Inc(unit_);
@@ -72360,53 +72387,30 @@ begin
   while (unit_+nUnit)^ <> #0 do Inc(nUnit);
   if (nUnit > 1) and ((Upcase((unit_+nUnit-1)^)) = 'S') then Dec(nUnit);
 
-  rXform := 0.0;  { non-zero only for the month/year arms; gates the
-                    fractional-part add (date.c:1067/1078 r-=(int)r; 1083). }
+  { date.c:1047..1089 — round each modifier to integer milliseconds
+    before adding it. Sub-millisecond remainders must not accumulate. }
   computeJD(dt);
+  if r < 0.0 then rRounder := -0.5 else rRounder := 0.5;
   dt.nFloor := 0;
-  if (nUnit = 6) and (sqlite3_strnicmp(unit_, 'second', 6) = 0) then begin
-    dt.jd := dt.jd + r/86400.0;
-    fromJulianDay(dt.jd, dt.yr, dt.mo, dt.dy, dt.hr, dt.mi, dt.s);
-  end else if (nUnit = 6) and (sqlite3_strnicmp(unit_, 'minute', 6) = 0) then begin
-    dt.jd := dt.jd + r/1440.0;
-    fromJulianDay(dt.jd, dt.yr, dt.mo, dt.dy, dt.hr, dt.mi, dt.s);
-  end else if (nUnit = 4) and (sqlite3_strnicmp(unit_, 'hour', 4) = 0) then begin
-    dt.jd := dt.jd + r/24.0;
-    fromJulianDay(dt.jd, dt.yr, dt.mo, dt.dy, dt.hr, dt.mi, dt.s);
-  end else if (nUnit = 3) and (sqlite3_strnicmp(unit_, 'day', 3) = 0) then begin
-    if Abs(r) >= 5373485.0 then Exit;
-    dt.jd := dt.jd + r;
-    fromJulianDay(dt.jd, dt.yr, dt.mo, dt.dy, dt.hr, dt.mi, dt.s);
-  end else if (nUnit = 5) and (sqlite3_strnicmp(unit_, 'month', 5) = 0) then begin
-    { date.c:677 aXformType[4] rXform=2592000.0 (seconds per "month"). }
-    if Abs(r) >= 176546.0 then Exit;
-    if shiftCalendar(dt, 0, iVal) <> 0 then Exit;
-    rXform := 2592000.0;
-  end else if (nUnit = 4) and (sqlite3_strnicmp(unit_, 'year', 4) = 0) then begin
-    { date.c:678 aXformType[5] rXform=31536000.0 (seconds per "year"). }
-    if Abs(r) >= 14713.0 then Exit;
-    if shiftCalendar(dt, iVal, 0) <> 0 then Exit;
-    rXform := 31536000.0;
-  end else
-    Exit;
-
-  { date.c:1067/1078/1083 — for "month"/"year" the integer part has been
-    applied above (via iVal); add the fractional remainder as scaled seconds.
-    rRounder = r<0 ? -0.5 : +0.5 ms.  e.g. "1.5 months" -> +1 month then
-    +0.5*2592000 s = +15 days, giving 2003-10-22 -> 2003-12-07. }
-  if rXform <> 0.0 then begin
-    computeJD(dt);
-    { C works in integer milliseconds: iJD += (i64)(rFrac*1000*rXform+rRounder).
-      Mirror that: truncate the ms add toward zero, then fold into the JD. }
-    if r < 0.0 then
-      msFrac := Trunc((r - iVal) * 1000.0 * rXform - 0.5)
-    else
-      msFrac := Trunc((r - iVal) * 1000.0 * rXform + 0.5);
-    dt.jd := dt.jd + msFrac / 86400000.0;
-    fromJulianDay(dt.jd, dt.yr, dt.mo, dt.dy, dt.hr, dt.mi, dt.s);
+  for i := Low(aXformType) to High(aXformType) do begin
+    if (aXformType[i].nName = nUnit)
+       and (sqlite3_strnicmp(@aXformType[i].zName[0], unit_, nUnit) = 0)
+       and (r > -aXformType[i].rLimit) and (r < aXformType[i].rLimit) then begin
+      if i in [4,5] then begin
+        if invalidCalendar <> 0 then Exit;
+        iVal := Trunc(r);
+        if i = 4 then begin
+          if shiftCalendar(dt, 0, iVal) <> 0 then Exit;
+        end else if shiftCalendar(dt, iVal, 0) <> 0 then Exit;
+        r := r - iVal;
+      end;
+      computeJD(dt);
+      offsetMs := Trunc(r * 1000.0 * aXformType[i].rXform + rRounder);
+      dt.jd := Double(Round(dt.jd * 86400000.0) + offsetMs) / 86400000.0;
+      fromJulianDay(dt.jd, dt.yr, dt.mo, dt.dy, dt.hr, dt.mi, dt.s);
+      Exit(True);
+    end;
   end;
-  dt.validJD := True;
-  Result := True;
 end;
 
 { finalizeDate — mirror date.c isDate's terminal checks (date.c:1135..1136):
@@ -72426,7 +72430,7 @@ begin
   computeJD(dt);
   if dt.isError then Exit;
   iJD := Round(dt.jd * 86400000.0);
-  if (iJD < 0) or (iJD > Int64(464269060799999)) then Exit;
+  if validJulianDay(iJD) = 0 then Exit;
   { date.c:isDate — after computeJD, a single-argument (no-modifier) YYYY-MM-DD
     with D>28 has validYMD cleared so the rendered Y/M/D is recomputed from the
     julian day, normalizing e.g. 2023-02-31 -> 2023-03-03.  This port keeps the
