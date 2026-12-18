@@ -268,6 +268,29 @@ begin
            '(SELECT i x,i y FROM q UNION SELECT CAST(2 AS BLOB),abs(r) FROM q)',
            '0|0', failures);
 
+  { selectA-5.1..5.3 — a qualified ORDER BY term may match a later
+    arm. Different terms in the same list can match different arms. }
+  RjRunDdl(db, 'CREATE TABLE t8(a,b)');
+  RjRunDdl(db, 'CREATE TABLE t9(c,d)');
+  RjRunDdl(db, 'INSERT INTO t8 VALUES(3,''a''),(1,''b''),(2,''b''),(5,''a'')');
+  RjRunDdl(db, 'INSERT INTO t9 VALUES(1,''b''),(3,''a''),(4,''a'')');
+  RjExpect(db, 'T50 INTERSECT matches the right source',
+           'SELECT a,b FROM t8 INTERSECT SELECT c,d FROM t9 ORDER BY t9.c',
+           '1|b;3|a', failures);
+  RjExpect(db, 'T51 UNION preserves COLLATE and resolves each term separately',
+           'SELECT a,b FROM t8 UNION SELECT c,d FROM t9 ' +
+           'ORDER BY t9.d COLLATE NOCASE,t8.a DESC',
+           '5|a;4|a;3|a;2|b;1|b', failures);
+  RjExpect(db, 'T52 EXCEPT uses the expanded right result set',
+           'SELECT a,b FROM t8 EXCEPT SELECT * FROM t9 ORDER BY t9.d,c COLLATE NOCASE',
+           '5|a;2|b', failures);
+  RjExpect(db, 'T53 Reused aliases can refer to different output positions',
+           'SELECT a,b FROM t8 z UNION SELECT d,c FROM t9 z ORDER BY z.c,z.a',
+           'b|1;a|3;a|4;3|a;5|a;1|b;2|b', failures);
+  ExpectError('T54 A qualifier and column from different arms cannot match',
+              'SELECT a,b FROM t8 UNION SELECT c,d FROM t9 ORDER BY t9.c,t9.a',
+              '2nd ORDER BY term does not match any column in the result set');
+
   sqlite3_close(db);
 
   if failures = 0 then begin

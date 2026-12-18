@@ -13551,7 +13551,7 @@ var
     begin
       if (pE^.flags and EP_xIsSelect) = 0 then
         ResolveExprList(pE^.x.pList)
-      else if pE^.x.pSelect <> nil then
+      else if (pE^.x.pSelect <> nil) and ((sSelectNC.ncFlags and NC_NoSelect) = 0) then
       begin
         { Mirror resolve.c:1378 — flag the Parse so sqlite3Select can
           consider the EXISTS-to-JOIN optimisation. }
@@ -14123,15 +14123,12 @@ var
     pTopSel here is the top-most select; its pPrior chain runs toward the
     left-most.  Each leaf's pEList is already resolved by the time the
     main loop reaches the left-most select, which is where this is called
-    from.  pE is name-resolved against the current loop select `p` (bound
-    by the enclosing sqlite3ResolveSelectNames) via ResolveExpr — at the
-    call site `p` is the left-most select, matching C's start point. }
+    from. Each trial has its own source list and result set. }
   procedure ResolveCompoundOrderBy(pTopSel: PSelect);
   var
     pOrderBy: PExprList;
     pItems:   PExprListItem;
     pSel:     PSelect;
-    pSavedP:  PSelect;
     pEList:   PExprList;
     pELItems: PExprListItem;
     i, j:     i32;
@@ -14139,6 +14136,50 @@ var
     w: TWalker;
     pOrderWith: PWith;
     pE, pDup, pNew: PExpr;
+
+    { resolve.c:1514..1549,2160 — resolve a term in the candidate arm
+      alone. ResolveExpr uses p for bare names and sSelectNC for qualified
+      names. Neither may retain the leftmost arm or an outer query. }
+    function ResolveOrderTerm(pTerm: PExpr): Boolean;
+    var
+      savedSelect: PSelect;
+      savedNC: TNameContext;
+      savedOuter: PNameContext;
+      savedRc, savedOffset: i32;
+      savedError: PAnsiChar;
+    begin
+      savedSelect := p;
+      savedNC := sSelectNC;
+      savedOuter := pOuterNC;
+      p := pSel;
+      pOuterNC := nil;
+      FillChar(sSelectNC, SizeOf(sSelectNC), 0);
+      sSelectNC.pParse := pParse;
+      sSelectNC.pSrcList := pSel^.pSrc;
+      sSelectNC.uNC.pEList := pSel^.pEList;
+      sSelectNC.ncFlags := NC_AllowAgg or NC_UEList or NC_NoSelect;
+
+      { This resolver signals failure through nErr. Discard diagnostics
+        for a failed trial so that the next arm may still match. }
+      savedRc := pParse^.rc;
+      savedOffset := pParse^.db^.errByteOffset;
+      savedError := pParse^.zErrMsg;
+      pParse^.zErrMsg := nil;
+      ResolveExpr(pTerm);
+      Result := pParse^.nErr = 0;
+      sqlite3DbFree(pParse^.db, pParse^.zErrMsg);
+      pParse^.zErrMsg := savedError;
+      if pParse^.db^.mallocFailed = 0 then
+      begin
+        pParse^.nErr := 0;
+        pParse^.rc := savedRc;
+        pParse^.db^.errByteOffset := savedOffset;
+      end;
+      p := savedSelect;
+      sSelectNC := savedNC;
+      pOuterNC := savedOuter;
+    end;
+
   begin
     if pTopSel = nil then Exit;
     pOrderBy := pTopSel^.pOrderBy;
@@ -14214,28 +14255,13 @@ var
         { resolveAsName arm — resolve.c:1631.  Matches a bare TK_ID against
           this leaf's result-set AS-names. }
         iCol := ResolveAsName(pEList, pE);
-        { resolveOrderByTermToExprList arm — resolve.c:1647.  C runs this for
-          EVERY arm of the compound, resolving the dup'd term against that
-          arm's own pSrc (resolveOrderByTermToExprList sets nc.pSrcList =
-          pSelect->pSrc, resolve.c:1533) and comparing against that arm's
-          result-set.  This lets a qualified column belonging to a later arm
-          (e.g. `ORDER BY t6b.x` where t6b is the second arm's table) bind to
-          that arm's result column even though it does not name-resolve in the
-          left-most arm (tkt2822-6.5).
-
-          ResolveExpr in this port resolves against `p^.pSrc`; temporarily
-          rebind the captured `p` to the current arm `pSel` for the duration
-          of the dup resolution, then restore it. }
+        { Try a fresh copy for each arm (selectA-5.1..5.3). }
         if iCol = 0 then
         begin
           pDup := sqlite3ExprDup(pParse^.db, pE, 0);
           if pDup <> nil then
           begin
-            pSavedP := p;
-            p := pSel;
-            ResolveExpr(pDup);
-            p := pSavedP;
-            if pParse^.nErr = 0 then
+            if ResolveOrderTerm(pDup) then
             begin
               for j := 0 to pEList^.nExpr - 1 do
                 { resolve.c:1549 — sqlite3ExprCompare(0, eList, pE, -1)<2.
@@ -14247,24 +14273,12 @@ var
                   iCol := j + 1;
                   Break;
                 end;
-            end
-            else
-              pParse^.nErr := 0;  { suppressed — resolve.c db->suppressErr }
+            end;
+            { resolve.c:1648..1650 — bind the original token to the
+              same arm during ALTER so rename can find its column. }
+            if (iCol > 0) and InRenameObject(pParse) then
+              ResolveOrderTerm(pE);
             sqlite3ExprDelete(pParse^.db, pDup);
-          end;
-          { resolve.c:1648..1650 — under PARSE_MODE_RENAME, after matching the
-            DUPLICATE term, re-resolve the ACTUAL pE so the resolver's
-            RenameTokenRemap machinery records pE's column token; alter.c then
-            rewrites the column reference in the stored trigger SQL.  Without
-            this the original pE node is never token-mapped and the rename is
-            lost.  The dup re-resolution does not touch pE.  Resolve against
-            the current arm's pSrc as above. }
-          if (iCol > 0) and InRenameObject(pParse) then
-          begin
-            pSavedP := p;
-            p := pSel;
-            ResolveExpr(pE);
-            p := pSavedP;
           end;
         end;
         { Structural compare against the already-resolved pEList — covers
@@ -14896,8 +14910,7 @@ begin
   end;
   { resolve.c:2093 — resolve the deferred compound ORDER BY once every leaf
     of the compound has been resolved.  This iteration (`p` = left-most)
-    runs last, so all pELists are bound and ResolveExpr resolves names
-    against the left-most FROM, matching C's resolveCompoundOrderBy start.
+    runs last, so all result sets are available for the per-arm trials.
     Unlike a singleton SELECT, the compound ORDER BY terms are NOT rewritten
     into pEList aliases — they stay as integer column numbers with
     u.x.iOrderByCol set, which is what multiSelectOrderBy consumes. }
