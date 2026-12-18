@@ -63698,6 +63698,7 @@ var
   p1Ic:       i32;
   p3Ic:       i32;
   p4Ic:       i32;
+  pDfltValueIc: Psqlite3_value;
   doTypeCheckIc: Boolean;
   pCheckLstIc: PExprList;
   addrCkFaultIc: i32;
@@ -65799,9 +65800,16 @@ begin
           end else begin
             if pColIc^.iDflt <> 0 then
             begin
-              { Default-value type peek — best-effort.  When the helper
-                resolves a literal we extract its SQL type to feed OP_IsType
-                p4.  Failure leaves p4=SQLITE_NULL which is the safe default. }
+              { pragma.c:1935 — records predating ADD COLUMN omit this
+                field. OP_IsType uses P4 for its default after affinity. }
+              pDfltValueIc := nil;
+              sqlite3ValueFromExpr(db, sqlite3ColumnExpr(pTabIc, pColIc),
+                                   db^.enc, u8(pColIc^.affinity), pDfltValueIc);
+              if pDfltValueIc <> nil then
+              begin
+                p4Ic := sqlite3_value_type(pDfltValueIc);
+                sqlite3ValueFree(pDfltValueIc);
+              end;
             end;
             p1Ic := iDataCurIc;
             if not HasRowid(pTabIc) then
