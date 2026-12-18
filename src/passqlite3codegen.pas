@@ -9673,14 +9673,14 @@ function resolveFunctionName(pParse: PParse; pExpr: PExpr; nArg: i32): PTFuncDef
 var
   db: PTsqlite3;
   zName, zMsg: PAnsiChar;
-  wrongNumArgs: i32;
+  pOtherArity: PTFuncDef;
 begin
   db := pParse^.db;
   zName := pExpr^.u.zToken;
-  wrongNumArgs := 0;
+  pOtherArity := nil;
   Result := sqlite3FindFunction(db, zName, nArg, db^.enc, 0);
   if Result = nil then
-    wrongNumArgs := Ord(sqlite3FindFunction(db, zName, -2, db^.enc, 0) <> nil)
+    pOtherArity := sqlite3FindFunction(db, zName, -2, db^.enc, 0)
   else if ((Result^.funcFlags and SQLITE_FUNC_INTERNAL) <> 0)
           and (pParse^.nested = 0)
           and ((db^.mDbFlags and DBFLAG_InternalFunc) = 0) then
@@ -9690,7 +9690,12 @@ begin
 
   { The rename pass only needs token positions (resolve.c:1234). }
   if InRenameObject(pParse) then Exit;
-  if wrongNumArgs <> 0 then
+  { resolve.c:1240..1244 — the fallback definition still participates in
+    the window-function check before the wrong-argument-count diagnostic. }
+  if (pOtherArity <> nil) and not Assigned(pOtherArity^.xValue)
+     and exprIsWindowFunc(pExpr) then
+    zMsg := sqlite3MPrintf(db, '%s() may not be used as a window function', [zName])
+  else if pOtherArity <> nil then
     zMsg := sqlite3MPrintf(db, 'wrong number of arguments to function %s()', [zName])
   else if db^.init.busy = 0 then
     zMsg := sqlite3MPrintf(db, 'no such function: %s', [zName])
