@@ -71684,6 +71684,7 @@ end;
 type
   TDateTime2 = record
     yr, mo, dy, hr, mi: i32;
+    tz: i32;  { signed timezone offset in minutes while parsing }
     s: Double;
     validJD: Boolean;
     jd: Double;  { Julian Day Number }
@@ -71800,110 +71801,117 @@ end;
 
 function currentJD: Double; forward;
 
-{ parseDateTime — parse a date/time string in ISO 8601 format.
-  Faithful port of date.c:parseYyyyMmDd + parseHhMmSs + parseDateOrTime
-  (date.c:207..442).  Accepts:
-    YYYY-MM-DD [ T|space HH:MM[:SS[.FFF]] ]
-    HH:MM[:SS[.FFF]]                        (time-only — date defaults to 2000-01-01)
-    now                                     (current UTC date/time)
-}
+{ date.c:109..146 — getDigits. An open array holds the output pointers
+  passed as variadic arguments in C. }
+function getDigits(zDate, zFormat: PAnsiChar; const fields: array of Pi32): i32;
+const
+  aMx: array[0..5] of u16 = (12, 14, 24, 31, 59, 14712);
+var
+  n, minVal, maxVal, val: i32;
+  nextC: AnsiChar;
+begin
+  Result := 0;
+  while Result < Length(fields) do begin
+    n := Ord(zFormat[0]) - Ord('0');
+    minVal := Ord(zFormat[1]) - Ord('0');
+    AssertH(zFormat[2] in ['a'..'f'], 'getDigits: invalid field limit');
+    maxVal := aMx[Ord(zFormat[2]) - Ord('a')];
+    nextC := zFormat[3];
+    val := 0;
+    while n > 0 do begin
+      if sqlite3Isdigit(u8(zDate^)) = 0 then Exit;
+      val := val * 10 + Ord(zDate^) - Ord('0');
+      Inc(zDate);
+      Dec(n);
+    end;
+    if (val < minVal) or (val > maxVal)
+       or ((nextC <> #0) and (nextC <> zDate^)) then Exit;
+    fields[Result]^ := val;
+    Inc(Result);
+    if nextC = #0 then Exit;
+    Inc(zDate);
+    Inc(zFormat, 4);
+  end;
+end;
+
+{ date.c:166..198 — optional Z or signed HH:MM timezone. }
+function parseTimezone(zDate: PAnsiChar; var dt: TDateTime2): i32;
+var
+  sgn, nHr, nMn: i32;
+begin
+  while sqlite3Isspace(u8(zDate^)) <> 0 do Inc(zDate);
+  dt.tz := 0;
+  if zDate^ in ['Z','z'] then
+    Inc(zDate)
+  else begin
+    if zDate^ = '-' then sgn := -1
+    else if zDate^ = '+' then sgn := 1
+    else Exit(Ord(zDate^ <> #0));
+    Inc(zDate);
+    if getDigits(zDate, '20b:20e', [@nHr, @nMn]) <> 2 then Exit(1);
+    Inc(zDate, 5);
+    dt.tz := sgn * (nMn + nHr * 60);
+  end;
+  if dt.tz = 0 then begin
+    dt.isLocal := 0;
+    dt.isUtc := 1;
+  end;
+  while sqlite3Isspace(u8(zDate^)) <> 0 do Inc(zDate);
+  Result := Ord(zDate^ <> #0);
+end;
+
+{ date.c:207..244 — parse HH:MM[:SS[.FFF]] for timestamps and offsets. }
+function parseHhMmSs(zDate: PAnsiChar; var dt: TDateTime2): i32;
+var
+  h, m, s: i32;
+  ms, rScale: Double;
+begin
+  ms := 0.0;
+  if getDigits(zDate, '20c:20e', [@h, @m]) <> 2 then Exit(1);
+  Inc(zDate, 5);
+  if zDate^ = ':' then begin
+    Inc(zDate);
+    if getDigits(zDate, '20e', [@s]) <> 1 then Exit(1);
+    Inc(zDate, 2);
+    if (zDate^ = '.') and (sqlite3Isdigit(u8(zDate[1])) <> 0) then begin
+      rScale := 1.0;
+      Inc(zDate);
+      while sqlite3Isdigit(u8(zDate^)) <> 0 do begin
+        ms := ms * 10.0 + Ord(zDate^) - Ord('0');
+        rScale := rScale * 10.0;
+        Inc(zDate);
+      end;
+      ms := ms / rScale;
+      if ms > 0.999 then ms := 0.999;
+    end;
+  end else
+    s := 0;
+  dt.validJD := False;
+  dt.rawS := False;
+  dt.hr := h;
+  dt.mi := m;
+  dt.s := s + ms;
+  Result := parseTimezone(zDate, dt);
+end;
+
+{ date.c:computeJD — apply the time and timezone to the Julian day number
+  in milliseconds. Round before applying an offset or stripping whole days. }
+function dateTimeMillis(const dt: TDateTime2): i64;
+begin
+  Result := dt.hr * 3600000 + dt.mi * 60000 + Trunc(dt.s * 1000.0 + 0.5)
+            - dt.tz * 60000;
+end;
+
+{ date.c:parseYyyyMmDd and parseDateOrTime. }
 function parseDateTime(pCtx: Psqlite3_context; zStr: PAnsiChar;
   var dt: TDateTime2): Boolean;
 var
-  s: AnsiString;
-  y, m, d, h, mn: i32;
-  sec: Double;
-  function isdig(c: AnsiChar): Boolean; inline;
-  begin Result := (c >= '0') and (c <= '9'); end;
-  function getN(start, count: i32): i32;
-  var i: i32;
-  begin
-    Result := 0;
-    for i := start to start + count - 1 do begin
-      if (i > Length(s)) or not isdig(s[i]) then begin Result := -1; Exit; end;
-      Result := Result * 10 + Ord(s[i]) - Ord('0');
-    end;
-  end;
-  { Parse HH:MM[:SS[.FFF]] starting at position pos. Returns True on success.
-    On success, endPos is set to the position immediately after the parsed
-    time (1-based), so the caller can resume scanning (e.g. for a timezone). }
-  function parseHhMmSs(pos: i32; out hh, mm: i32; out ss: Double;
-                       out endPos: i32): Boolean;
-  var sv, fp: i32; frac, msF: Double;
-  begin
-    Result := False;
-    { date.c parseHhMmSs format "20c:20e": hour 'c'->aMx[2]=24,
-      minute 'e'->aMx[4]=59, second 'e'->aMx[4]=59 (getDigits per-field max). }
-    hh := getN(pos, 2); if (hh < 0) or (hh > 24) then Exit;
-    if (pos+2 > Length(s)) or (s[pos+2] <> ':') then Exit;
-    mm := getN(pos+3, 2); if (mm < 0) or (mm > 59) then Exit;
-    ss := 0.0;
-    endPos := pos + 5;
-    if (pos+5 <= Length(s)) and (s[pos+5] = ':') then begin
-      sv := getN(pos+6, 2); if (sv < 0) or (sv > 59) then Exit;
-      ss := sv;
-      endPos := pos + 8;
-      if (pos+8 <= Length(s)) and (s[pos+8] = '.') and
-         (pos+9 <= Length(s)) and isdig(s[pos+9]) then begin
-        { date.c:220..231 — accumulate ms in [0,1), then truncate to 0.999
-          to avoid sub-millisecond rounding (forum/forumpost/766a2c9231).
-          ms = ms*10 + digit; rScale *= 10; ms /= rScale; cap at 0.999. }
-        msF := 0.0; frac := 1.0; fp := pos+9;
-        while (fp <= Length(s)) and isdig(s[fp]) do begin
-          msF := msF * 10.0 + (Ord(s[fp]) - Ord('0'));
-          frac := frac * 10.0;
-          Inc(fp);
-        end;
-        msF := msF / frac;
-        if msF > 0.999 then msF := 0.999;
-        ss := ss + msF;
-        endPos := fp;
-      end;
-    end;
-    Result := True;
-  end;
-  { date.c:parseTimezone — read optional timezone suffix at position pos
-    (1-based) and return its offset in minutes via tzMin.  Accepts
-    `[+-]HH:MM` and `Z` / `z` (zulu).  Sets ok=True if the entire trailing
-    portion of s (after stripping leading/trailing whitespace) is consumed,
-    False otherwise.  Missing timezone (string ends at pos) is treated as
-    ok=True with tzMin=0. }
-  function parseTimezone(pos: i32; out tzMin: i32): Boolean;
-  var sgn, nHr, nMn: i32; c: AnsiChar;
-  begin
-    tzMin := 0;
-    Result := False;
-    while (pos <= Length(s)) and (s[pos] = ' ') do Inc(pos);
-    if pos > Length(s) then begin Result := True; Exit; end;
-    c := s[pos];
-    if c = '-' then sgn := -1
-    else if c = '+' then sgn := 1
-    else if (c = 'Z') or (c = 'z') then begin
-      Inc(pos);
-      dt.isUtc := 1;
-      while (pos <= Length(s)) and (s[pos] = ' ') do Inc(pos);
-      Result := pos > Length(s);
-      Exit;
-    end
-    else Exit;
-    Inc(pos);
-    { date.c parseTimezone format "20b:20e": hour 'b'->aMx[1]=14,
-      minute 'e'->aMx[4]=59 (getDigits per-field max). }
-    nHr := getN(pos, 2); if (nHr < 0) or (nHr > 14) then Exit;
-    if (pos+2 > Length(s)) or (s[pos+2] <> ':') then Exit;
-    nMn := getN(pos+3, 2); if (nMn < 0) or (nMn > 59) then Exit;
-    pos := pos + 5;
-    tzMin := sgn * (nMn + nHr * 60);
-    if tzMin = 0 then dt.isUtc := 1;
-    while (pos <= Length(s)) and (s[pos] = ' ') do Inc(pos);
-    Result := pos > Length(s);
-  end;
-var tpos, hmsEnd, tzMin, ymdBase, yNeg: i32; rJD: Double;
+  zDate: PAnsiChar;
+  iJD: i64;
+  rJD: Double;
 begin
   Result := False;
   if zStr = nil then Exit;
-  s := AnsiString(zStr);
-  h := 0; mn := 0; sec := 0.0;
   FillChar(dt, SizeOf(dt), 0);
   { date.c:430 parseDateOrTime — `now` keyword: setDateTimeToCurrent.  C gates
     this on `&& sqlite3NotPureFunc(context)`: if the func was coded as
@@ -71911,10 +71919,7 @@ begin
     sets the "non-deterministic use of X() in ..." error and returns 0, so the
     parse FAILS (return False) — the caller leaves the error in place and must
     not overwrite it with result_null. }
-  if (Length(s) = 3)
-     and ((s[1] = 'n') or (s[1] = 'N'))
-     and ((s[2] = 'o') or (s[2] = 'O'))
-     and ((s[3] = 'w') or (s[3] = 'W')) then
+  if sqlite3StrICmp(zStr, 'now') = 0 then
   begin
     if sqlite3NotPureFunc(pCtx) = 0 then begin Result := False; Exit; end;
     rJD := currentJD;
@@ -71929,8 +71934,7 @@ begin
     input is a bare number, treat it as a Julian Day and decode via
     fromJulianDay so dt.yr/mo/dy/hr/mi/s are populated for downstream
     rendering.  Matches the C arm: `iJD = r*86400000.0 + 0.5;`. }
-  if (Length(s) > 0) and ((s[1] in ['0'..'9','+','-','.']))
-     and (sqlite3AtoF(zStr, rJD) > 0) then
+  if (zStr^ in ['0'..'9','+','-','.']) and (sqlite3AtoF(zStr, rJD) > 0) then
   begin
     { date.c:setRawDateNumber — record the raw numeric input so the
       'unixepoch' / 'auto' / 'julianday' modifiers can re-interpret it. }
@@ -71952,48 +71956,24 @@ begin
     Result := True;
     Exit;
   end;
-  tzMin := 0;
-  hmsEnd := 0;
-  if (Length(s) >= 5) and (s[3] = ':') then begin
-    { Time-only form HH:MM... — date defaults to 2000-01-01 (date.c:269). }
-    if not parseHhMmSs(1, h, mn, sec, hmsEnd) then Exit;
-    y := 2000; m := 1; d := 1;
-    if not parseTimezone(hmsEnd, tzMin) then Exit;
+  zDate := zStr;
+  if zDate^ = '-' then Inc(zDate);
+  if getDigits(zDate, '40f-21a-21d', [@dt.yr, @dt.mo, @dt.dy]) = 3 then begin
+    Inc(zDate, 10);
+    while (sqlite3Isspace(u8(zDate^)) <> 0) or (zDate^ = 'T') do Inc(zDate);
+    if (zDate^ <> #0) and (parseHhMmSs(zDate, dt) <> 0) then Exit;
+    if zStr^ = '-' then dt.yr := -dt.yr;
+    computeFloor(dt);
   end else begin
-    { date.c:parseYyyyMmDd — an optional leading '-' marks a negative
-      (BCE) year.  Skip it, parse the magnitude, then negate.  ymdBase is
-      the 1-based offset of the first year digit. }
-    yNeg := 0; ymdBase := 1;
-    if (Length(s) >= 1) and (s[1] = '-') then begin yNeg := 1; ymdBase := 2; end;
-    if Length(s) < ymdBase + 9 then Exit;
-    { date.c getDigits enforces per-field max via aMx[]={12,14,24,31,59,14712}
-      and parseYyyyMmDd format "40f-21a-21d": year 'f'->aMx[5]=14712 (min 0),
-      month 'a'->aMx[0]=12 (min 1), day 'd'->aMx[3]=31 (min 1). }
-    y := getN(ymdBase, 4); if (y < 0) or (y > 14712) then Exit;
-    if s[ymdBase+4] <> '-' then Exit;
-    m := getN(ymdBase+5, 2); if (m < 1) or (m > 12) then Exit;
-    if s[ymdBase+7] <> '-' then Exit;
-    d := getN(ymdBase+8, 2); if (d < 1) or (d > 31) then Exit;
-    if yNeg <> 0 then y := -y;
-    { Optional time component: skip space or 'T', then parse HH:MM[:SS[.FFF]] }
-    if Length(s) > ymdBase + 9 then begin
-      tpos := ymdBase + 10;
-      while (tpos <= Length(s)) and ((s[tpos] = ' ') or (s[tpos] = 'T')) do Inc(tpos);
-      if tpos <= Length(s) then begin
-        if not parseHhMmSs(tpos, h, mn, sec, hmsEnd) then Exit;
-        if not parseTimezone(hmsEnd, tzMin) then Exit;
-      end;
-    end;
+    if parseHhMmSs(zStr, dt) <> 0 then Exit;
+    dt.yr := 2000; dt.mo := 1; dt.dy := 1;
   end;
-  dt.yr := y; dt.mo := m; dt.dy := d;
-  dt.hr := h; dt.mi := mn; dt.s := sec;
-  computeFloor(dt);
-  dt.jd := toJulianDay(y, m, d, h, mn, sec);
-  if tzMin <> 0 then begin
-    { date.c:computeJD — subtract tz minutes from iJD; the YMD/HMS fields
-      are conceptually invalidated and re-derived in UTC. }
-    dt.jd := dt.jd - Double(tzMin) / 1440.0;
+  iJD := Round(toJulianDay(dt.yr, dt.mo, dt.dy, 0, 0, 0.0) * 86400000.0)
+         + dateTimeMillis(dt);
+  dt.jd := Double(iJD) / 86400000.0;
+  if dt.tz <> 0 then begin
     fromJulianDay(dt.jd, dt.yr, dt.mo, dt.dy, dt.hr, dt.mi, dt.s);
+    dt.tz := 0;
     dt.isUtc := 1;
   end;
   dt.validJD := True;
@@ -72140,18 +72120,18 @@ end;
 
 { date.c:730..1095 — parseModifier. Where C clears validYMD and validHMS
   after a change, refresh the cached fields from the Julian day here. }
-function applyModifier(pCtx: Psqlite3_context; z: PAnsiChar; idx: i32;
+function applyModifier(pCtx: Psqlite3_context; zMod: PAnsiChar; idx: i32;
   var dt: TDateTime2): Boolean;
 var
-  zMod, unit_: PAnsiChar;
+  zTime, unit_: PAnsiChar;
   buf: array[0..31] of AnsiChar;
-  i, nUsed, nUnit, iVal, dadd, tzSgn: i32;
-  r, rScale, msFrac, rXform: Double;
+  i, nUsed, nUnit, iVal, dadd: i32;
+  r, msFrac, rXform: Double;
+  tx: TDateTime2;
+  offsetMs: i64;
 begin
   Result := False;
-  if z = nil then Exit;
-  zMod := z;
-  while (zMod^ <> #0) and (sqlite3Isspace(u8(zMod^)) <> 0) do Inc(zMod);
+  if zMod = nil then Exit;
 
   if sqlite3_strnicmp(zMod, 'start of ', 9) = 0 then begin
     unit_ := zMod + 9;
@@ -72285,25 +72265,22 @@ begin
     Result := True; Exit;
   end;
 
-  { +/-YYYY-MM-DD [ HH:MM[:SS[.FFF]] ] form (date.c:972..1038).
-    Adds/subtracts Y years, M months (0..11), D days (0..30) and
-    optionally HH:MM[:SS[.FFF]] of time-of-day to the current instant. }
-  if (zMod^ = '+') or (zMod^ = '-') then begin
+  { computeJD rejects raw numbers outside the Julian-day range. }
+  if not dt.validJD then Exit;
+
+  { date.c:972..1016 — signed YYYY-MM-DD or YYYYY-MM-DD, optionally
+    followed by the same time offset accepted on its own. }
+  zTime := zMod;
+  if zMod^ in ['+', '-'] then begin
+    Inc(zTime);
     i := 1;
-    while (zMod[i] >= '0') and (zMod[i] <= '9') do Inc(i);
+    while sqlite3Isdigit(u8(zMod[i])) <> 0 do Inc(i);
     if (zMod[i] = '-') and ((i = 5) or (i = 6)) then begin
-      iVal := 0;
-      for nUsed := 1 to i - 1 do
-        iVal := iVal * 10 + (Ord(zMod[nUsed]) - Ord('0'));
-      if (zMod[i+3] <> '-') or
-         (zMod[i+1] < '0') or (zMod[i+1] > '9') or
-         (zMod[i+2] < '0') or (zMod[i+2] > '9') or
-         (zMod[i+4] < '0') or (zMod[i+4] > '9') or
-         (zMod[i+5] < '0') or (zMod[i+5] > '9') then Exit;
-      nUnit := (Ord(zMod[i+1]) - Ord('0')) * 10
-             + (Ord(zMod[i+2]) - Ord('0'));     { M }
-      dadd  := (Ord(zMod[i+4]) - Ord('0')) * 10
-             + (Ord(zMod[i+5]) - Ord('0'));     { D }
+      if i = 5 then begin
+        if getDigits(zTime, '40f-20a-20d', [@iVal, @nUnit, @dadd]) <> 3 then Exit;
+      end else begin
+        if getDigits(zTime, '50f-20a-20d', [@iVal, @nUnit, @dadd]) <> 3 then Exit;
+      end;
       if (nUnit >= 12) or (dadd >= 31) then Exit;
       if zMod^ = '-' then begin
         iVal := -iVal;
@@ -72311,94 +72288,28 @@ begin
         dadd := -dadd;
       end;
       if shiftCalendar(dt, iVal, nUnit) <> 0 then Exit;
-      dt.jd := toJulianDay(dt.yr, dt.mo, dt.dy, dt.hr, dt.mi, dt.s);
-      dt.jd := dt.jd + dadd;
+      dt.jd := toJulianDay(dt.yr, dt.mo, dt.dy, dt.hr, dt.mi, dt.s) + dadd;
       fromJulianDay(dt.jd, dt.yr, dt.mo, dt.dy, dt.hr, dt.mi, dt.s);
       dt.validJD := True;
-      nUsed := i + 6;  { byte after the trailing DD }
-      if zMod[nUsed] = #0 then begin Result := True; Exit; end;
-      if (zMod[nUsed] <> ' ') and
-         (sqlite3Isspace(u8(zMod[nUsed])) = 0) then Exit;
-      Inc(nUsed);
-      if (zMod[nUsed] < '0') or (zMod[nUsed] > '9') or
-         (zMod[nUsed+1] < '0') or (zMod[nUsed+1] > '9') or
-         (zMod[nUsed+2] <> ':') or
-         (zMod[nUsed+3] < '0') or (zMod[nUsed+3] > '9') or
-         (zMod[nUsed+4] < '0') or (zMod[nUsed+4] > '9') then Exit;
-      iVal := (Ord(zMod[nUsed])   - Ord('0')) * 10
-            + (Ord(zMod[nUsed+1]) - Ord('0'));    { h }
-      nUnit := (Ord(zMod[nUsed+3]) - Ord('0')) * 10
-             + (Ord(zMod[nUsed+4]) - Ord('0'));   { m }
-      r := iVal * 3600.0 + nUnit * 60.0;
-      Inc(nUsed, 5);
-      if zMod[nUsed] = ':' then begin
-        Inc(nUsed);
-        if (zMod[nUsed] < '0') or (zMod[nUsed] > '9') or
-           (zMod[nUsed+1] < '0') or (zMod[nUsed+1] > '9') then Exit;
-        iVal := (Ord(zMod[nUsed]) - Ord('0')) * 10
-              + (Ord(zMod[nUsed+1]) - Ord('0')); { s }
-        r := r + iVal;
-        Inc(nUsed, 2);
-        if (zMod[nUsed] = '.')
-           and (zMod[nUsed+1] >= '0') and (zMod[nUsed+1] <= '9') then begin
-          Inc(nUsed);
-          rScale := 1.0; msFrac := 0.0;
-          while (zMod[nUsed] >= '0') and (zMod[nUsed] <= '9') do begin
-            msFrac := msFrac * 10.0 + (Ord(zMod[nUsed]) - Ord('0'));
-            rScale := rScale * 10.0;
-            Inc(nUsed);
-          end;
-          msFrac := msFrac / rScale;
-          if msFrac > 0.999 then msFrac := 0.999;
-          r := r + msFrac;
-        end;
-      end;
-      { date.c:parseHhMmSs tail → parseTimezone (date.c:166..198).  After the
-        HH:MM[:SS[.FFF]] the C path calls parseTimezone, which (a) requires a
-        fraction to have >=1 digit after '.' — already enforced above so a bare
-        '.' is left unconsumed here — and (b) demands the rest of the string be
-        consumed: optional whitespace, then either end-of-string, a 'Z'/'z'
-        zulu marker, or a '[+-]HH:MM' offset, then optional trailing whitespace
-        and end-of-string.  Any other leftover (e.g. trailing 'x', a stray '.')
-        is a parse error.  computeJD subtracts the tz minutes, so we fold the
-        offset into r as seconds before the sign flip. }
-      while (zMod[nUsed] <> #0) and (sqlite3Isspace(u8(zMod[nUsed])) <> 0) do
-        Inc(nUsed);
-      if zMod[nUsed] <> #0 then begin
-        if (zMod[nUsed] = 'Z') or (zMod[nUsed] = 'z') then begin
-          Inc(nUsed);
-        end else begin
-          if zMod[nUsed] = '-' then tzSgn := -1
-          else if zMod[nUsed] = '+' then tzSgn := 1
-          else Exit;
-          Inc(nUsed);
-          if (zMod[nUsed] < '0') or (zMod[nUsed] > '9') or
-             (zMod[nUsed+1] < '0') or (zMod[nUsed+1] > '9') or
-             (zMod[nUsed+2] <> ':') or
-             (zMod[nUsed+3] < '0') or (zMod[nUsed+3] > '9') or
-             (zMod[nUsed+4] < '0') or (zMod[nUsed+4] > '9') then Exit;
-          iVal := (Ord(zMod[nUsed])   - Ord('0')) * 10
-                + (Ord(zMod[nUsed+1]) - Ord('0'));    { tz HH }
-          nUnit := (Ord(zMod[nUsed+3]) - Ord('0')) * 10
-                 + (Ord(zMod[nUsed+4]) - Ord('0'));   { tz MM }
-          Inc(nUsed, 5);
-          { date.c:1029..1032 — computeJD applies the tz (iJD -= tz*60000) and
-            the day-strip keeps only a positive time-of-day in [0,86400) s.
-            Subtract the tz seconds then wrap r back into [0,86400). }
-          r := r - tzSgn * (nUnit + iVal * 60) * 60.0;
-          r := r - Math.Floor(r / 86400.0) * 86400.0;
-        end;
-        while (zMod[nUsed] <> #0) and (sqlite3Isspace(u8(zMod[nUsed])) <> 0) do
-          Inc(nUsed);
-        if zMod[nUsed] <> #0 then Exit;
-      end;
-      if zMod^ = '-' then r := -r;
-      dt.jd := dt.jd + r / 86400.0;
-      fromJulianDay(dt.jd, dt.yr, dt.mo, dt.dy, dt.hr, dt.mi, dt.s);
-      dt.validJD := True;
-      Result := True;
-      Exit;
+      zTime := zMod + i + 6;
+      if zTime^ = #0 then Exit(True);
+      if sqlite3Isspace(u8(zTime^)) = 0 then Exit;
+      Inc(zTime);
     end;
+  end;
+
+  { date.c:1017..1040 — strip whole days after applying the timezone,
+    then apply the sign of the original modifier. }
+  if (sqlite3Isdigit(u8(zTime^)) <> 0) and (sqlite3Isdigit(u8(zTime[1])) <> 0)
+     and (zTime[2] = ':') then begin
+    FillChar(tx, SizeOf(tx), 0);
+    if parseHhMmSs(zTime, tx) <> 0 then Exit;
+    offsetMs := (86400000 + dateTimeMillis(tx)) mod 86400000;
+    if zMod^ = '-' then offsetMs := -offsetMs;
+    dt.jd := Double(Round(dt.jd * 86400000.0) + offsetMs) / 86400000.0;
+    fromJulianDay(dt.jd, dt.yr, dt.mo, dt.dy, dt.hr, dt.mi, dt.s);
+    dt.validJD := True;
+    Exit(True);
   end;
 
   if (zMod^ <> '+') and (zMod^ <> '-') and ((zMod^ < '0') or (zMod^ > '9')) then
