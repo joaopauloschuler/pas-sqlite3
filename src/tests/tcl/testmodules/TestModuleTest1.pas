@@ -11484,6 +11484,15 @@ begin
     counter (func.c:891) for like.test 3.x / 4.x / 5.x. }
   Tcl_LinkVar(interp, PChar('sqlite_like_count'),
     @sqlite3_like_count, TCL_LINK_INT);
+  {$IFDEF SQLITE_TEST}
+  { test1.c:9388..9393 — pageropt.test resets and reads the pager counters. }
+  Tcl_LinkVar(interp, PChar('sqlite3_pager_readdb_count'),
+    @sqlite3_pager_readdb_count, TCL_LINK_INT);
+  Tcl_LinkVar(interp, PChar('sqlite3_pager_writedb_count'),
+    @sqlite3_pager_writedb_count, TCL_LINK_INT);
+  Tcl_LinkVar(interp, PChar('sqlite3_pager_writej_count'),
+    @sqlite3_pager_writej_count, TCL_LINK_INT);
+  {$ENDIF}
   { test1.c:9395 — expose the alignment-collation counter so utf16align.test
     can read/reset it. }
   Tcl_LinkVar(interp, PChar('unaligned_string_counter'),
