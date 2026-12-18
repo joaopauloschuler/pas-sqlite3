@@ -37693,6 +37693,7 @@ var
   iSorterCsr:   i32;
   sortKeyInfo:  PKeyInfo2;
   sortNKey:     i32;
+  nOBSat:       i32;            { select.c SortCtx.nOBSat }
   addrSorter:   i32;
   regSortBase:  i32;
   regSortRec:   i32;
@@ -43807,11 +43808,13 @@ begin
       iTabTnct := -1;
     end;
   end;
-  { select.c:8295..8297 — capture the ORDER BY LIMIT early-out label now
+  { select.c:8295..8297 — save the ordered prefix for generateSortTail
+    before sqlite3WhereEnd frees pWInfo. Capture the LIMIT early-out label now
     that the planner has decided its loop order.  When the inner-most loop
     delivers rows in ORDER BY order, a full Top-N sorter can short-circuit
     the rest of the scan by jumping to this label (used in the pushOntoSorter
     Top-N IdxLE retarget below).  9.4.divbug.87.023/024 (limit2/in6/in7). }
+  nOBSat := sqlite3WhereIsOrdered(pWInfo);
   labelOBLopt := 0;
   if bSort <> 0 then
     labelOBLopt := sqlite3WhereOrderByLimitOptLabel(pWInfo);
@@ -43824,7 +43827,7 @@ begin
     delivers rows in ORDER BY order (e.g. ORDER BY on the IPK / leading
     index column), demote SorterOpen to a no-op and skip the sort tail.
     Inner loop will emit ResultRow directly. }
-  if (bSort = 1) and (pWInfo^.nOBSat >= sortNKey) then
+  if (bSort = 1) and (nOBSat >= sortNKey) then
   begin
     if addrSorter >= 0 then
       sqlite3VdbeChangeToNoop(v, addrSorter);
@@ -43842,7 +43845,7 @@ begin
     sorting, LIMIT-with-sort).  Bail cleanly via WhereEnd to avoid
     emitting a body that returns rows in the wrong order. }
   if (p^.pOrderBy <> nil) and (bSort = 0)
-     and (pWInfo^.nOBSat < p^.pOrderBy^.nExpr) then
+     and (nOBSat < p^.pOrderBy^.nExpr) then
   begin
     sqlite3WhereEnd(pWInfo);
     Result := SQLITE_OK; Exit;
@@ -44569,14 +44572,12 @@ begin
       satisfied by an index. }
     i := sqlite3VdbeCurrentAddr(v);
     { select.c:1702..1711 — when the planner already satisfies a leading
-      prefix of ORDER BY (pWInfo^.nOBSat>0), distinguish single-trailing-key
+      prefix of ORDER BY (nOBSat>0), distinguish single-trailing-key
       "LAST TERM OF ORDER BY" from multi-trailing-key "LAST N TERMS OF
       ORDER BY".  Otherwise plain "ORDER BY". }
-    if (pWInfo^.nOBSat = 0)
-       or ((p^.pOrderBy <> nil)
-           and ((p^.pOrderBy^.nExpr - pWInfo^.nOBSat) = 1)) then
+    if (nOBSat = 0) or (sortNKey - nOBSat = 1) then
     begin
-      if pWInfo^.nOBSat <> 0 then
+      if nOBSat <> 0 then
         sqlite3VdbeAddOp4(v, OP_Explain, i, pParse^.addrExplain, 0,
                           sqlite3MPrintf(pParse^.db,
                                          'USE TEMP B-TREE FOR %s',
@@ -44594,7 +44595,7 @@ begin
       sqlite3VdbeAddOp4(v, OP_Explain, i, pParse^.addrExplain, 0,
                         sqlite3MPrintf(pParse^.db,
                                        'USE TEMP B-TREE FOR LAST %d TERMS OF ORDER BY',
-                                       [p^.pOrderBy^.nExpr - pWInfo^.nOBSat]),
+                                       [sortNKey - nOBSat]),
                         P4_DYNAMIC);
     end;
     if addrSortBrk = 0 then
