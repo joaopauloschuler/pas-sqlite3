@@ -2027,19 +2027,21 @@ begin
   Result := rc;
 end;
 
-{ pager.c ~3146: pagerRollbackWal }
+{ pager.c:3147..3168: pagerRollbackWal }
 function pagerRollbackWal(pPager: PPager): i32;
 var
   rc    : i32;
-  pList : PPgHdr;
+  pList, pNext: PPgHdr;
 begin
   pPager^.dbSize := pPager^.dbOrigSize;
   rc := sqlite3WalUndo(pPager^.pWal, @pagerUndoCallback, pPager);
   pList := sqlite3PcacheDirtyList(pPager^.pPCache);
   while (pList <> nil) and (rc = SQLITE_OK) do
   begin
+    { pagerUndoCallback can drop and free the current cache page. }
+    pNext := pList^.pDirty;
     rc := pagerUndoCallback(pPager, pList^.pgno);
-    pList := pList^.pDirty;
+    pList := pNext;
   end;
 
   { pager.c:3131 — Normally, if a transaction is rolled back, any backup
