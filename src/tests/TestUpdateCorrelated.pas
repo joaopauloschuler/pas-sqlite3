@@ -31,7 +31,7 @@ begin
   if gOracleFail = oldFailures then Inc(gOraclePass);
 end;
 
-procedure CheckNameError(const sql, want: AnsiString);
+procedure CheckPrepareError(const sql, want: AnsiString);
 var
   stmt: PVdbe;
   rc: i32;
@@ -120,12 +120,55 @@ begin
   CheckRows('FULL JOIN coalesces qualified USING matches',
     'SELECT (SELECT z.v FROM w z) FROM u z FULL JOIN d z USING(v) ORDER BY 1',
     '54;87;100');
-  CheckNameError('SELECT (SELECT z.v FROM w z) FROM u z,d z',
-                 'ambiguous column name: z.v');
-  CheckNameError('SELECT (SELECT z.rowid FROM w z,w z) FROM u z',
-                 'ambiguous column name: z.rowid');
-  CheckNameError('SELECT (SELECT z.missing FROM w z) FROM u z',
-                 'no such column: z.missing');
+  CheckPrepareError('SELECT (SELECT z.v FROM w z) FROM u z,d z',
+                    'ambiguous column name: z.v');
+  CheckPrepareError('SELECT (SELECT z.rowid FROM w z,w z) FROM u z',
+                    'ambiguous column name: z.rowid');
+  CheckPrepareError('SELECT (SELECT z.missing FROM w z) FROM u z',
+                    'no such column: z.missing');
+
+  OracleRun(db, 'UPDATE u AS z SET v=(SELECT z.v+z.x FROM w AS z)');
+  CheckRows('UPDATE resolves qualified source and target per row',
+    'SELECT v FROM u ORDER BY rowid', '57;90');
+  OracleRun(db, 'UPDATE u AS z SET v=(SELECT * FROM (SELECT z.v+1 FROM w z))');
+  CheckRows('UPDATE sees its target through a derived table',
+    'SELECT v FROM u ORDER BY rowid', '58;91');
+
+  { A target-only aggregate has no accumulator in UPDATE. Adding an
+    inner column makes the aggregate local to the SELECT. }
+  OracleRun(db, 'INSERT INTO w VALUES(5)');
+  CheckPrepareError('UPDATE u AS z SET v=(SELECT sum(z.v) FROM w AS z)',
+                    'misuse of aggregate: sum()');
+  CheckPrepareError('UPDATE u AS z SET v=(SELECT (SELECT sum(z.v) FROM w AS z) FROM d q)',
+                    'misuse of aggregate: sum()');
+  CheckRows('A different qualifier at an intervening level cannot own the aggregate',
+    'SELECT (SELECT (SELECT sum(z.v) FROM w z) FROM d q) FROM u z', '149');
+  CheckRows('Failed aggregate UPDATE leaves both rows unchanged',
+    'SELECT v FROM u ORDER BY rowid', '58;91');
+  OracleRun(db, 'UPDATE u AS z SET v=(SELECT sum(z.v+z.x) FROM w AS z)');
+  CheckRows('Local aggregate reads the target row on each iteration',
+    'SELECT v FROM u ORDER BY rowid', '124;190');
+
+  { 9.4.divbug.74.b — FROM and WITH must inherit the UPSERT context,
+    including correlation to the proposed row through nested SELECTs. }
+  OracleRun(db, 'CREATE TABLE dst(k INT PRIMARY KEY,v); INSERT INTO dst VALUES(1,1),(2,2);' +
+    'INSERT INTO dst VALUES(1,42),(2,99) ON CONFLICT(k) DO UPDATE ' +
+    'SET v=(SELECT * FROM (SELECT excluded.v))');
+  CheckRows('Derived table reads each proposed row',
+    'SELECT * FROM dst ORDER BY k', '1|42;2|99');
+  OracleRun(db, 'INSERT INTO dst VALUES(1,10),(2,20) ON CONFLICT(k) DO UPDATE ' +
+    'SET v=(WITH c AS (SELECT dst.v+excluded.v AS n) SELECT n FROM c) ' +
+    'WHERE (SELECT * FROM (SELECT excluded.v>10))');
+  CheckRows('CTE and WHERE share the UPSERT context',
+    'SELECT * FROM dst ORDER BY k', '1|42;2|119');
+  OracleRun(db, 'INSERT INTO dst VALUES(1,10),(2,20) ON CONFLICT(k) DO UPDATE ' +
+    'SET v=(SELECT (SELECT excluded.v FROM w AS excluded) FROM d AS excluded)');
+  CheckRows('Nearer matching alias hides the proposed row',
+    'SELECT * FROM dst ORDER BY k', '1|100;2|100');
+  CheckPrepareError('INSERT INTO dst VALUES(1,42) ON CONFLICT(k) DO UPDATE ' +
+    'SET v=(SELECT * FROM (SELECT excluded.missing))', 'no such column: excluded.missing');
+  CheckPrepareError('INSERT INTO dst VALUES(1,42) ON CONFLICT(k) DO UPDATE ' +
+    'SET v=(SELECT * FROM (SELECT 1 LIMIT excluded.k))', 'no such column: excluded.k');
 
   { returning1.test 20.1–3, reduced to three rows. The aggregate reads
     the surviving rows and t1.a in the aliased query reads the deleted row. }
