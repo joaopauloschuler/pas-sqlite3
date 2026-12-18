@@ -17405,6 +17405,29 @@ begin
     if exprHasAgg(items[i].pExpr) then begin Result := True; Exit; end;
 end;
 
+function exprNodeHasAggFunc(pWalker: PWalker; pExpr: PExpr): i32; cdecl; forward;
+
+{ resolve.c:1314..1353 distinguishes OVER from an aggregate at this level.
+  Keep walking the arguments and window specification, which may themselves
+  contain aggregates. A FILTER without OVER is an ordinary aggregate. }
+function windowAggregateCheck(pWalker: PWalker; pExpr: PExpr): i32; cdecl;
+begin
+  if exprIsWindowFunc(pExpr) then Exit(WRC_Continue);
+  if (pExpr^.op = TK_AGG_FUNCTION) and (pExpr^.op2 = 0) then Exit(WRC_Abort);
+  Result := exprNodeHasAggFunc(pWalker, pExpr);
+end;
+
+function windowSelectHasAggregate(pParse: PParse; pSel: PSelect): Boolean;
+var
+  w: TWalker;
+begin
+  FillChar(w, SizeOf(w), 0);
+  w.pParse := pParse;
+  w.xExprCallback := @windowAggregateCheck;
+  { Leave xSelectCallback unset to exclude nested SELECT scopes. }
+  Result := sqlite3WalkExprList(@w, pSel^.pEList) = WRC_Abort;
+end;
+
 { pushDownWhereTerms — port of select.c:5125..5286.  Try to copy constant
   WHERE-clause terms from the outer query down into the WHERE/HAVING of the
   FROM-clause subquery pSubq.  Returns the number of terms successfully
@@ -17561,13 +17584,12 @@ begin
         Dec(nChng);
         Break;
       end;
-      { resolve.c:1961, select.c:5277. GROUP BY makes a SELECT aggregate
-        even when it also uses windows. A pushed partition key such as
-        sum(y) belongs in HAVING (windowpushd-2.1.4.2). Keep the WHERE
-        path for pure window queries, which selectMarkAggregate also
-        marks SF_Aggregate because their functions have xFinalize. }
+      { resolve.c:1961, select.c:5277. GROUP BY or an aggregate in the
+        result set requires HAVING, even with windows. selectMarkAggregate
+        also marks pure windows SF_Aggregate because they have xFinalize. }
       if ((pSubq^.selFlags and SF_Aggregate) <> 0)
-         and ((pSubq^.pGroupBy <> nil) or not selectEListHasWinFunc(pSubq^.pEList)) then
+         and ((pSubq^.pGroupBy <> nil) or not selectEListHasWinFunc(pSubq^.pEList)
+              or windowSelectHasAggregate(pParse, pSubq)) then
         pSubq^.pHaving := sqlite3ExprAnd(pParse, pSubq^.pHaving, pNew)
       else
         pSubq^.pWhere  := sqlite3ExprAnd(pParse, pSubq^.pWhere, pNew);

@@ -70,6 +70,16 @@ begin
   ProbeRows('partition sum',     Seed2,
     'SELECT grp, sum(val) OVER (PARTITION BY grp) FROM g');
 
+  // Variants of ../sqlite3/test/windowpushd.test 2.1.4.2 without GROUP BY.
+  // The outer predicate still belongs in HAVING after push-down.
+  ProbeRows('partition by aggregate', Seed1,
+    'SELECT * FROM (SELECT sum(b) AS s, row_number() OVER ' +
+    '(PARTITION BY sum(b)) FROM t) WHERE s>0');
+  ProbeRows('partition by filtered aggregate', Seed1,
+    'SELECT * FROM (SELECT sum(b) FILTER (WHERE a>1) AS s, ' +
+    'row_number() OVER w FROM t WINDOW w AS ' +
+    '(PARTITION BY sum(b) FILTER (WHERE a>1))) WHERE s>0');
+
   // --- LAG / LEAD ---
   ProbeRows('lag basic',         Seed1,
     'SELECT a, lag(b,1,0) OVER (ORDER BY a) FROM t');
