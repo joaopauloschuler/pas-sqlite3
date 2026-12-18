@@ -11183,6 +11183,8 @@ end;
 
 procedure sqlite3ResolveSelectNames(pParse: PParse; p: PSelect;
   pOuterNC: PNameContext);
+var
+  ncFlags: i32;   { NC_UEList visibility in this SELECT's subqueries }
 
   procedure ResolveExprList(pList: PExprList); forward;
   procedure ResolveTabFuncArgs(pSrcL: PSrcList); forward;
@@ -14765,9 +14767,8 @@ procedure sqlite3ResolveSelectNames(pParse: PParse; p: PSelect;
           that binds neither in the inner FROM nor the outer FROM but matches
           an outer result-set ENAME_NAME alias, swapping it for a copy of the
           aliased expr (resolveAlias, nSubquery=1) BEFORE the inner per-Select
-          resolver runs (which lacks the NC chain).  Gated only on the outer
-          pEList existing; runs across every compound arm and clause that can
-          contain a bare alias reference.
+          resolver runs (which lacks the NC chain).  The outer NC exposes
+          aliases only after its result-set expressions have been resolved.
 
           subquery-3.4.2 — this swap MUST run before the Step-2 correlation
           detection below: an outer result-set alias inside the inner clauses
@@ -14777,6 +14778,7 @@ procedure sqlite3ResolveSelectNames(pParse: PParse; p: PSelect;
           once → wrong rows.  Mirrors C where resolveAlias and correlation
           tracking happen in a single resolve pass. }
         if ((pInner^.selFlags and SF_HasTypeInfo) = 0)
+           and ((ncFlags and NC_UEList) <> 0)
            and (p^.pEList <> nil) then
         begin
           pCompArm := pInner;
@@ -16131,7 +16133,12 @@ begin
     ResolveCompoundOrderBy (called from the left-most iteration) rather than
     handling it per-select here. }
   deferOB := isCompound and (p = pTopSel);
+  { resolve.c:1948..1979 — enable NC_UEList only after resolving this
+    arm's result set. Otherwise a scalar subquery can expand its own
+    result alias recursively (window1-61.1). }
+  ncFlags := 0;
   ResolveExprList(p^.pEList);
+  ncFlags := NC_UEList;
   { 9.4.divbug.70.c — port of resolve.c:1261..1265 nested-aggregate detection.
     `SELECT SUM(min(f1))…` clears NC_AllowAgg when descending into SUM's args;
     if min is then detected as aggregate, resolve.c emits
