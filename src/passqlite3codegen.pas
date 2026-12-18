@@ -13286,7 +13286,6 @@ var
     pRowidMatch: PSrcItem; { rowid-16.9 — chosen visible-rowid source (resolve.c pMatch) }
     pFJMatch: PExprList;  { 9.4.divbug.89.013 — FULL JOIN coalesce gather (resolve.c:297) }
     matchEffCol: i16;     { stored per-match effective column for extendFJMatch }
-    pNewFJ: PExpr;        { temp for synthesised coalesce arg expression }
     pCompArm: PSelect;   { 9.4.divbug.75 — walks pInner^.pPrior chain }
     zDb: PAnsiChar;        { 9.4.divbug.87.058 — 3-part qualifier `db.tab.col` }
     pDbSchema: Pointer;
@@ -13309,6 +13308,62 @@ var
       end;
     end;
 
+    { resolve.c:438..461,761..782 — a USING column counts once even
+      when the sources have the same qualifier. LEFT/INNER keeps the left
+      match, RIGHT replaces it and FULL needs all matches for coalesce. }
+    procedure AppendJoinColumn(pSource: PSrcItem; iColumn: i32);
+    var
+      pArg: PExpr;
+    begin
+      pArg := sqlite3ExprAlloc(pParse^.db, TK_COLUMN, nil, 0);
+      if pArg = nil then Exit;
+      pArg^.iTable := pSource^.iCursor;
+      pArg^.iColumn := i16(iColumn);
+      pArg^.y.pTab := pSource^.pSTab;
+      ExprSetProperty(pArg, EP_CanBeNull);
+      pFJMatch := sqlite3ExprListAppend(pParse, pFJMatch, pArg);
+    end;
+
+    function AcceptJoinMatch(pSource, pPrevious: PSrcItem; iPrevious: i32;
+      zColumn: PAnsiChar; var nMatch: i32): Boolean;
+    begin
+      Result := True;
+      if nMatch = 0 then Exit;
+      if ((pSource^.fg.fgBits2 and $08) <> 0)  { isUsing }
+         and (sqlite3IdListIndex(pSource^.u3.pUsing, zColumn) >= 0) then
+      begin
+        if (pSource^.fg.jointype and JT_RIGHT) = 0 then Exit(False);
+        if (pSource^.fg.jointype and JT_LEFT) <> 0 then
+        begin
+          AppendJoinColumn(pPrevious, iPrevious);
+          Exit;
+        end;
+        nMatch := 0;
+      end;
+      sqlite3ExprListDelete(pParse^.db, pFJMatch);
+      pFJMatch := nil;
+    end;
+
+    function ResolveFullJoin(pLast: PSrcItem; iLast, nMatch: i32): Boolean;
+    begin
+      Result := False;
+      if pFJMatch = nil then Exit;
+      if pFJMatch^.nExpr = nMatch - 1 then
+      begin
+        AppendJoinColumn(pLast, iLast);
+        ExprClearProperty(pE, EP_Leaf);
+        pE^.pLeft := nil;
+        pE^.pRight := nil;
+        pE^.op := TK_FUNCTION;
+        pE^.u.zToken := PAnsiChar('coalesce');
+        pE^.x.pList := pFJMatch;
+        Result := True;
+      end
+      else
+        sqlite3ExprListDelete(pParse^.db, pFJMatch);
+      pFJMatch := nil;
+    end;
+
     { resolve.c:341..511,619..638 — look up tab.col in one expanded
       scope. A matching alias alone cannot hide a column farther out.
       Count declared columns before considering implicit rowids. }
@@ -13324,6 +13379,7 @@ var
       zCol := pE^.pRight^.u.zToken;
       nCol := 0;
       nRowid := 0;
+      pFJMatch := nil;
       pFound := nil;
       iMatch := -1;
       for j := 0 to pSources^.nSrc - 1 do
@@ -13338,6 +13394,7 @@ var
            and (pIt^.u4.pSubq^.pSelect^.pEList <> nil)
            and FindWrapperEListIdx(pIt, zTab, zCol, pDbSchema, iFound) then
         begin
+          if not AcceptJoinMatch(pIt, pFound, iMatch, zCol, nCol) then Continue;
           Inc(nCol);
           pFound := pIt;
           iMatch := iFound;
@@ -13355,6 +13412,7 @@ var
         iFound := sqlite3ColumnIndex(pIt^.pSTab, zCol);
         if iFound >= 0 then
         begin
+          if not AcceptJoinMatch(pIt, pFound, iMatch, zCol, nCol) then Continue;
           Inc(nCol);
           pFound := pIt;
           if pIt^.pSTab^.iPKey = iFound then iMatch := -1 else iMatch := iFound;
@@ -13366,6 +13424,7 @@ var
           pFound := pIt;
         end;
       end;
+      if ResolveFullJoin(pFound, iMatch, nCol) then Exit(True);
       if nCol = 0 then nCol := nRowid;
       if nCol = 0 then Exit;
       if nCol > 1 then
@@ -13387,10 +13446,8 @@ var
         pE^.affExpr := AnsiChar(SQLITE_AFF_INTEGER);
         pFound^.fg.fgBits2 := pFound^.fg.fgBits2 or $80; { rowidUsed }
       end
-      else if iMatch < BMS - 1 then
-        pFound^.colUsed := pFound^.colUsed or (Bitmask(1) shl iMatch)
       else
-        pFound^.colUsed := pFound^.colUsed or (Bitmask(1) shl (BMS - 1));
+        pFound^.colUsed := pFound^.colUsed or sqlite3ExprColUsed(pE);
       if (pFound^.fg.jointype and (JT_LEFT or JT_LTORJ)) <> 0 then
         ExprSetProperty(pE, EP_CanBeNull);
       AuthReadCol(pE, pSources);
@@ -13567,60 +13624,8 @@ var
           iCol := sqlite3ColumnIndex(pItem^.pSTab, pE^.u.zToken);
         if iCol >= 0 then
         begin
-          { 10.1.bug.97 — count matches across sources to detect ambiguous
-            column refs (resolve.c lookupName:438..462).  USING-masked
-            duplicates of the column on a non-RIGHT JOIN keep the
-            left-most match; otherwise cnt rises and we error below.
-            9.4.divbug.87.042 — port the RIGHT arm of resolve.c:449..461.
-            9.4.divbug.89.013 — port the FULL JOIN coalesce arm via
-            extendFJMatch (resolve.c:208..223, 458..461). }
-          if cnt > 0 then
-          begin
-            if ((pItem^.fg.fgBits2 and $08) <> 0)  { isUsing }
-               and (sqlite3IdListIndex(pItem^.u3.pUsing,
-                      PAnsiChar(pE^.u.zToken)) >= 0) then
-            begin
-              if (pItem^.fg.jointype and JT_RIGHT) = 0 then
-                Continue                                  { LEFT/INNER: keep left }
-              else if (pItem^.fg.jointype and JT_LEFT) = 0 then
-              begin
-                { Pure RIGHT JOIN: use the right-most table.
-                  resolve.c:455..457 — also drop any FULL-JOIN coalesce
-                  candidates accumulated to the left. }
-                cnt := 0;
-                if pFJMatch <> nil then
-                begin
-                  sqlite3ExprListDelete(pParse^.db, pFJMatch);
-                  pFJMatch := nil;
-                end;
-              end
-              else
-              begin
-                { FULL JOIN: synthesise a coalesce() arg pointing at the
-                  prior match.  resolve.c:459..460. }
-                pNewFJ := sqlite3ExprAlloc(pParse^.db, TK_COLUMN, nil, 0);
-                if pNewFJ <> nil then
-                begin
-                  pNewFJ^.iTable  := pMatch^.iCursor;
-                  pNewFJ^.iColumn := matchEffCol;
-                  pNewFJ^.y.pTab  := pMatch^.pSTab;
-                  ExprSetProperty(pNewFJ, EP_CanBeNull);
-                  pFJMatch := sqlite3ExprListAppend(pParse, pFJMatch, pNewFJ);
-                end;
-              end;
-            end
-            else
-            begin
-              { Non-USING duplicate — genuine ambiguity.  resolve.c:443..447
-                clears pFJMatch and lets cnt rise so the tail emits the
-                "ambiguous column name" error. }
-              if pFJMatch <> nil then
-              begin
-                sqlite3ExprListDelete(pParse^.db, pFJMatch);
-                pFJMatch := nil;
-              end;
-            end;
-          end;
+          if not AcceptJoinMatch(pItem, pMatch, matchEffCol, pE^.u.zToken, cnt)
+            then Continue;
           Inc(cnt);
           pMatch := pItem;
           matchCol := iCol;
@@ -13656,52 +13661,9 @@ var
           end;
         end;
       end;
-      { 9.4.divbug.89.013 — resolve.c:761..782.  If a FULL JOIN coalesce
-        set was accumulated and matches cnt-1, append the right-most
-        match and rewrite pE in place as TK_FUNCTION 'coalesce'. }
-      if (cnt > 1) and (pFJMatch <> nil) then
-      begin
-        if pFJMatch^.nExpr = cnt - 1 then
-        begin
-          pNewFJ := sqlite3ExprAlloc(pParse^.db, TK_COLUMN, nil, 0);
-          if pNewFJ <> nil then
-          begin
-            pNewFJ^.iTable  := pMatch^.iCursor;
-            pNewFJ^.iColumn := matchEffCol;
-            pNewFJ^.y.pTab  := pMatch^.pSTab;
-            ExprSetProperty(pNewFJ, EP_CanBeNull);
-            pFJMatch := sqlite3ExprListAppend(pParse, pFJMatch, pNewFJ);
-          end;
-          if ExprHasProperty(pE, EP_Leaf) then
-            ExprClearProperty(pE, EP_Leaf)
-          else
-          begin
-            pE^.pLeft  := nil;  { TK_ID is leaf-shaped; no children to free }
-            pE^.pRight := nil;
-          end;
-          pE^.op       := TK_FUNCTION;
-          pE^.u.zToken := PAnsiChar('coalesce');
-          pE^.x.pList  := pFJMatch;
-          pFJMatch := nil;
-          { Mark every contributing source's colUsed (resolve.c:826..828
-            via the per-arg sqlite3ExprColUsed walk; emulate by setting
-            each arg's source).  The arg list itself was built with the
-            correct iTable/iColumn so subsequent passes set colUsed. }
-          Exit;
-        end
-        else
-        begin
-          sqlite3ExprListDelete(pParse^.db, pFJMatch);
-          pFJMatch := nil;
-        end;
-      end;
+      if ResolveFullJoin(pMatch, matchEffCol, cnt) then Exit;
       if cnt > 1 then
       begin
-        if pFJMatch <> nil then
-        begin
-          sqlite3ExprListDelete(pParse^.db, pFJMatch);
-          pFJMatch := nil;
-        end;
         sqlite3ErrorMsg(pParse,
           PAnsiChar('ambiguous column name: ' + AnsiString(pE^.u.zToken)));
         sqlite3RecordErrorOffsetOfExpr(pParse^.db, pE);

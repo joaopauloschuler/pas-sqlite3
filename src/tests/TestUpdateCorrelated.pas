@@ -115,6 +115,11 @@ begin
   CheckRows('Search every outer source with the same alias',
     'SELECT (SELECT z.v FROM w z) FROM w z,u z ORDER BY v', '54;87');
 
+  CheckRows('Qualified USING columns share one match',
+    'SELECT (SELECT z.v FROM w z) FROM u z JOIN u z USING(v) ORDER BY 1', '54;87');
+  CheckRows('FULL JOIN coalesces qualified USING matches',
+    'SELECT (SELECT z.v FROM w z) FROM u z FULL JOIN d z USING(v) ORDER BY 1',
+    '54;87;100');
   CheckNameError('SELECT (SELECT z.v FROM w z) FROM u z,d z',
                  'ambiguous column name: z.v');
   CheckNameError('SELECT (SELECT z.rowid FROM w z,w z) FROM u z',
