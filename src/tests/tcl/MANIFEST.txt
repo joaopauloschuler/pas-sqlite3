@@ -198,7 +198,7 @@ tcl-feature	../sqlite3/test/ctime.test
 tcl-feature	../sqlite3/test/cursorhint.test
 tcl-feature	../sqlite3/test/cursorhint2.test
 tcl-feature	../sqlite3/test/dataversion1.test
-tcl-internal	../sqlite3/test/date.test
+tcl-feature	../sqlite3/test/date.test
 tcl-feature	../sqlite3/test/date2.test
 tcl-feature	../sqlite3/test/date3.test
 tcl-feature	../sqlite3/test/date4.test
