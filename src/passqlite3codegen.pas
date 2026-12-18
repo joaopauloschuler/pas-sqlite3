@@ -11244,6 +11244,7 @@ procedure sqlite3ResolveSelectNames(pParse: PParse; p: PSelect;
   pOuterNC: PNameContext);
 var
   ncFlags: i32;   { NC_UEList visibility in this SELECT's subqueries }
+  pInnerNC: PNameContext;  { Inner SELECTs traversed during pre-binding }
 
   procedure ResolveExprList(pList: PExprList); forward;
   procedure ResolveTabFuncArgs(pSrcL: PSrcList); forward;
@@ -11799,6 +11800,42 @@ var
     end;
   end;
 
+  function ResolveAsName(pEList: PExprList; pE: PExpr): i32; forward;
+
+  { resolve.c:658..700,1948..1979 — outer-reference walks run before the
+    inner resolver. Leave names from nearer contexts untouched so that
+    resolver can check its own FROM columns first, then substitute its
+    resolved result expression. Each walk exposes an arm's aliases only
+    after its result list, including to subqueries in later clauses. }
+  procedure PushInnerContext(var sNC: TNameContext; pArm: PSelect);
+  begin
+    sNC.pNext := pInnerNC;
+    sNC.pSrcList := pArm^.pSrc;
+    sNC.uNC.pEList := nil;
+    pInnerNC := @sNC;
+  end;
+
+  function NameInInnerContext(pE: PExpr; pInnerSrc: PSrcList): Boolean;
+  var
+    pNC: PNameContext;
+  begin
+    { The caller checks the immediate FROM list. In a deeper expression
+      subquery, intervening SELECTs can also supply columns or aliases. }
+    pNC := pInnerNC;
+    while pNC <> nil do
+    begin
+      if (pNC^.pSrcList <> pInnerSrc)
+         and (BareColMaybeInner(pNC^.pSrcList, pE^.u.zToken)
+          or ((sqlite3IsRowid(pE^.u.zToken) <> 0) and SrcListHasVisibleRowid(pNC^.pSrcList))) then
+        Exit(True);
+      if ResolveAsName(pNC^.uNC.pEList, pE) <> 0 then Exit(True);
+      pNC := pNC^.pNext;
+    end;
+    Result := False;
+  end;
+
+  function SelectRefsOuterID(pArm: PSelect; pOuterSrc: PSrcList): Boolean; forward;
+
   function ExprRefsOuterID(pW: PExpr; pOuterSrc: PSrcList;
                            pInnerSrc: PSrcList): Boolean; forward;
 
@@ -11825,6 +11862,7 @@ var
     if pW^.op = TK_ID then
     begin
       if (pW^.u.zToken = nil) or (pOuterSrc = nil) then Exit;
+      if NameInInnerContext(pW, pInnerSrc) then Exit;
       if ColumnInSrcList(pInnerSrc, pW^.u.zToken, pInItem, iInCol) then Exit;
       if ColumnInSrcList(pOuterSrc, pW^.u.zToken, pOutItem, iOutCol) then
       begin Result := True; Exit; end;
@@ -11865,21 +11903,7 @@ var
     begin
       { tkt-3a77c9714e-3.0 — mirror ResolveOuterIDs's subquery descent so
         correlation through an IN-RHS / scalar-subquery is detected. }
-      if ExprListRefsOuterID(pW^.x.pSelect^.pEList,
-                             pOuterSrc, pW^.x.pSelect^.pSrc) then
-      begin Result := True; Exit; end;
-      if ExprRefsOuterID(pW^.x.pSelect^.pWhere,
-                         pOuterSrc, pW^.x.pSelect^.pSrc) then
-      begin Result := True; Exit; end;
-      if ExprRefsOuterID(pW^.x.pSelect^.pHaving,
-                         pOuterSrc, pW^.x.pSelect^.pSrc) then
-      begin Result := True; Exit; end;
-      if ExprListRefsOuterID(pW^.x.pSelect^.pGroupBy,
-                             pOuterSrc, pW^.x.pSelect^.pSrc) then
-      begin Result := True; Exit; end;
-      if ExprListRefsOuterID(pW^.x.pSelect^.pOrderBy,
-                             pOuterSrc, pW^.x.pSelect^.pSrc) then
-      begin Result := True; Exit; end;
+      Result := SelectRefsOuterID(pW^.x.pSelect, pOuterSrc);
     end;
   end;
 
@@ -11956,6 +11980,27 @@ var
     end;
   end;
 
+  function SelectRefsOuterID(pArm: PSelect; pOuterSrc: PSrcList): Boolean;
+  var
+    sNC: TNameContext;
+  begin
+    PushInnerContext(sNC, pArm);
+    Result := ExprListRefsOuterID(pArm^.pEList, pOuterSrc, pArm^.pSrc);
+    sNC.uNC.pEList := pArm^.pEList;
+    Result := Result
+           or ExprRefsOuterID(pArm^.pWhere, pOuterSrc, pArm^.pSrc)
+           or ExprRefsOuterID(pArm^.pHaving, pOuterSrc, pArm^.pSrc)
+           or ExprListRefsOuterID(pArm^.pGroupBy, pOuterSrc, pArm^.pSrc);
+    if not Result then
+    begin
+      if pArm^.pPrior <> nil then
+        Result := CompoundOrderByRefsOuterID(pArm^.pOrderBy, pArm, pOuterSrc)
+      else
+        Result := ExprListRefsOuterID(pArm^.pOrderBy, pOuterSrc, pArm^.pSrc);
+    end;
+    pInnerNC := sNC.pNext;
+  end;
+
   procedure ResolveOuterIDsInList(pList: PExprList; pOuterSrc: PSrcList;
                                   pInnerSrc: PSrcList);
   var k_: i32;
@@ -11964,6 +12009,23 @@ var
     for k_ := 0 to pList^.nExpr - 1 do
       ResolveOuterIDs(ExprListItems(pList)[k_].pExpr,
                       pOuterSrc, pInnerSrc);
+  end;
+
+  procedure ResolveOuterIDsInSelect(pArm: PSelect; pOuterSrc: PSrcList);
+  var
+    sNC: TNameContext;
+  begin
+    PushInnerContext(sNC, pArm);
+    ResolveOuterIDsInList(pArm^.pEList, pOuterSrc, pArm^.pSrc);
+    sNC.uNC.pEList := pArm^.pEList;
+    ResolveOuterIDs(pArm^.pWhere, pOuterSrc, pArm^.pSrc);
+    ResolveOuterIDs(pArm^.pHaving, pOuterSrc, pArm^.pSrc);
+    ResolveOuterIDsInList(pArm^.pGroupBy, pOuterSrc, pArm^.pSrc);
+    if pArm^.pPrior <> nil then
+      ResolveOuterIDsInCompoundOrderBy(pArm^.pOrderBy, pArm, pOuterSrc)
+    else
+      ResolveOuterIDsInList(pArm^.pOrderBy, pOuterSrc, pArm^.pSrc);
+    pInnerNC := sNC.pNext;
   end;
 
   procedure ResolveOuterIDs(pW: PExpr; pOuterSrc: PSrcList;
@@ -11978,6 +12040,7 @@ var
     begin
       if (pW^.u.zToken = nil) or (pOuterSrc = nil) then Exit;
       { Inner scope wins — leave for the inner resolver to bind. }
+      if NameInInnerContext(pW, pInnerSrc) then Exit;
       if ColumnInSrcList(pInnerSrc, pW^.u.zToken, pInItem, iInCol) then Exit;
       { tkt-54844eea3f-1.2 — do not rebind to the outer scope when the bare
         column might belong to a still-unexpanded inner FROM table.  The
@@ -12049,14 +12112,7 @@ var
       pInner := pW^.x.pSelect;
       while pInner <> nil do
       begin
-        ResolveOuterIDsInList(pInner^.pEList,
-                              pOuterSrc, pInner^.pSrc);
-        ResolveOuterIDs(pInner^.pWhere,
-                        pOuterSrc, pInner^.pSrc);
-        ResolveOuterIDs(pInner^.pHaving,
-                        pOuterSrc, pInner^.pSrc);
-        ResolveOuterIDsInList(pInner^.pGroupBy,
-                              pOuterSrc, pInner^.pSrc);
+        ResolveOuterIDsInSelect(pInner, pOuterSrc);
         { select1-18.3 / with2-10.1 — this scalar / IN-RHS subquery may itself
           have FROM-subqueries whose interiors carry a bare outer reference to
           the OUTERmost pSrc (e.g. `c` two FROM-subquery levels down inside a
@@ -12067,8 +12123,6 @@ var
         WalkDeepFromSubqueries(pInner, pOuterSrc);
         pInner := pInner^.pPrior;
       end;
-      ResolveOuterIDsInCompoundOrderBy(pW^.x.pSelect^.pOrderBy,
-                                       pW^.x.pSelect, pOuterSrc);
       { whereF-6.1 — bare TK_ID outer ref inside a TVF arg
         (`json_each(x)` where x is an outer column). }
       if pW^.x.pSelect^.pSrc <> nil then
@@ -12128,24 +12182,19 @@ var
                                 pInnerSrc, pOuterEList, pAliasSrc, nSub);
   end;
 
-  { Public entry points used by the top-level subquery-prep block keep the
-    original signature (nSubquery=1, the inner subquery is one level out from
-    the matched alias).  pOuterSrc is threaded down as pAliasSrc: the FROM
-    list of the SAME NameContext that owns pOuterEList.  lookupName scans
-    that NC's pSrcList (resolve.c:445..620) BEFORE its NC_UEList alias arm
-    (resolve.c:658..698), so a bare name matching a real outer FROM column
-    must NOT be swapped for the alias (shell5-5.1: `nlz` inside the
-    recursive-step EXISTS binds Lzn.nlz, not the alias `nlz+1 AS nlz`). }
-  procedure ResolveOuterAliasIDs(pW: PExpr; pOuterSrc, pInnerSrc: PSrcList;
-                                 pOuterEList: PExprList);
+  procedure ResolveOuterAliasIDsInSelect(pArm: PSelect; pOuterEList: PExprList;
+             pAliasSrc: PSrcList; nSub: i32);
+  var
+    sNC: TNameContext;
   begin
-    ResolveOuterAliasIDsDepth(pW, pInnerSrc, pOuterEList, pOuterSrc, 1);
-  end;
-
-  procedure ResolveOuterAliasIDsInList(pList: PExprList;
-             pOuterSrc, pInnerSrc: PSrcList; pOuterEList: PExprList);
-  begin
-    ResolveOuterAliasIDsInListDepth(pList, pInnerSrc, pOuterEList, pOuterSrc, 1);
+    PushInnerContext(sNC, pArm);
+    ResolveOuterAliasIDsInListDepth(pArm^.pEList, pArm^.pSrc, pOuterEList, pAliasSrc, nSub);
+    sNC.uNC.pEList := pArm^.pEList;
+    ResolveOuterAliasIDsDepth(pArm^.pWhere, pArm^.pSrc, pOuterEList, pAliasSrc, nSub);
+    ResolveOuterAliasIDsDepth(pArm^.pHaving, pArm^.pSrc, pOuterEList, pAliasSrc, nSub);
+    ResolveOuterAliasIDsInListDepth(pArm^.pGroupBy, pArm^.pSrc, pOuterEList, pAliasSrc, nSub);
+    ResolveOuterAliasIDsInListDepth(pArm^.pOrderBy, pArm^.pSrc, pOuterEList, pAliasSrc, nSub);
+    pInnerNC := sNC.pNext;
   end;
 
   { Descend into every clause / CTE body / FROM-subquery of pSel, scanning for
@@ -12179,11 +12228,7 @@ var
         begin
           if (pBody_^.selFlags and SF_HasTypeInfo) = 0 then
           begin
-            ResolveOuterAliasIDsInListDepth(pBody_^.pEList,   pBody_^.pSrc, pOuterEList, pAliasSrc, nSub);
-            ResolveOuterAliasIDsDepth(pBody_^.pWhere,         pBody_^.pSrc, pOuterEList, pAliasSrc, nSub);
-            ResolveOuterAliasIDsDepth(pBody_^.pHaving,        pBody_^.pSrc, pOuterEList, pAliasSrc, nSub);
-            ResolveOuterAliasIDsInListDepth(pBody_^.pGroupBy, pBody_^.pSrc, pOuterEList, pAliasSrc, nSub);
-            ResolveOuterAliasIDsInListDepth(pBody_^.pOrderBy, pBody_^.pSrc, pOuterEList, pAliasSrc, nSub);
+            ResolveOuterAliasIDsInSelect(pBody_, pOuterEList, pAliasSrc, nSub);
             WalkAliasDeepFromSubqueries(pBody_, pOuterEList, pAliasSrc, nSub);
           end;
           pBody_ := pBody_^.pPrior;
@@ -12201,11 +12246,7 @@ var
       pDeep_ := pIt_d^.u4.pSubq^.pSelect;
       while pDeep_ <> nil do
       begin
-        ResolveOuterAliasIDsInListDepth(pDeep_^.pEList,   pDeep_^.pSrc, pOuterEList, pAliasSrc, nSub + 1);
-        ResolveOuterAliasIDsDepth(pDeep_^.pWhere,         pDeep_^.pSrc, pOuterEList, pAliasSrc, nSub + 1);
-        ResolveOuterAliasIDsDepth(pDeep_^.pHaving,        pDeep_^.pSrc, pOuterEList, pAliasSrc, nSub + 1);
-        ResolveOuterAliasIDsInListDepth(pDeep_^.pGroupBy, pDeep_^.pSrc, pOuterEList, pAliasSrc, nSub + 1);
-        ResolveOuterAliasIDsInListDepth(pDeep_^.pOrderBy, pDeep_^.pSrc, pOuterEList, pAliasSrc, nSub + 1);
+        ResolveOuterAliasIDsInSelect(pDeep_, pOuterEList, pAliasSrc, nSub + 1);
         WalkAliasDeepFromSubqueries(pDeep_, pOuterEList, pAliasSrc, nSub + 1);
         pDeep_ := pDeep_^.pPrior;
       end;
@@ -12226,6 +12267,7 @@ var
     begin
       if (pW^.u.zToken = nil) or (pOuterEList = nil) then Exit;
       if (pW^.flags and EP_IntValue) <> 0 then Exit;
+      if NameInInnerContext(pW, pInnerSrc) then Exit;
       { Inner scope wins; an outer FROM column is handled by ResolveOuterIDs.
         Mirror lookupName's `cnt==0` gate (resolve.c:658): the outer
         result-set alias is consulted ONLY when the bare name matches no real
@@ -12247,6 +12289,8 @@ var
         stops the recursion one step early).  Binding is left to the
         ResolveOuterIDs / inner-resolver passes. }
       if BareColMaybeInner(pAliasSrc, pW^.u.zToken) then Exit;
+      if (sqlite3IsRowid(pW^.u.zToken) <> 0) and
+         (SrcListHasVisibleRowid(pInnerSrc) or SrcListHasVisibleRowid(pAliasSrc)) then Exit;
       { resolve.c:664..698 — scan outer NC_UEList pEList for an ENAME_NAME
         alias match. }
       itemsE := ExprListItems(pOuterEList);
@@ -12302,11 +12346,7 @@ var
       begin
         if (pSub_^.selFlags and SF_HasTypeInfo) = 0 then
         begin
-          ResolveOuterAliasIDsInListDepth(pSub_^.pEList,   pSub_^.pSrc, pOuterEList, pAliasSrc, nSub + 1);
-          ResolveOuterAliasIDsDepth(pSub_^.pWhere,         pSub_^.pSrc, pOuterEList, pAliasSrc, nSub + 1);
-          ResolveOuterAliasIDsDepth(pSub_^.pHaving,        pSub_^.pSrc, pOuterEList, pAliasSrc, nSub + 1);
-          ResolveOuterAliasIDsInListDepth(pSub_^.pGroupBy, pSub_^.pSrc, pOuterEList, pAliasSrc, nSub + 1);
-          ResolveOuterAliasIDsInListDepth(pSub_^.pOrderBy, pSub_^.pSrc, pOuterEList, pAliasSrc, nSub + 1);
+          ResolveOuterAliasIDsInSelect(pSub_, pOuterEList, pAliasSrc, nSub + 1);
           WalkAliasDeepFromSubqueries(pSub_, pOuterEList, pAliasSrc, nSub + 1);
         end;
         pSub_ := pSub_^.pPrior;
@@ -12371,11 +12411,7 @@ var
           ResolveOuterRefs(pBody_^.pHaving,        pOuterSrc, pBody_^.pSrc);
           ResolveOuterRefsInList(pBody_^.pGroupBy, pOuterSrc, pBody_^.pSrc);
           ResolveOuterRefsInList(pBody_^.pOrderBy, pOuterSrc, pBody_^.pSrc);
-          ResolveOuterIDsInList(pBody_^.pEList,    pOuterSrc, pBody_^.pSrc);
-          ResolveOuterIDs(pBody_^.pWhere,          pOuterSrc, pBody_^.pSrc);
-          ResolveOuterIDs(pBody_^.pHaving,         pOuterSrc, pBody_^.pSrc);
-          ResolveOuterIDsInList(pBody_^.pGroupBy,  pOuterSrc, pBody_^.pSrc);
-          ResolveOuterIDsInList(pBody_^.pOrderBy,  pOuterSrc, pBody_^.pSrc);
+          ResolveOuterIDsInSelect(pBody_, pOuterSrc);
           pParse^.pWith := pSavW_;
           { Nested WITH inside this CTE body, and the body's own
             FROM-subqueries. }
@@ -12414,11 +12450,7 @@ var
         ResolveOuterRefs(pDeep_^.pHaving,        pOuterSrc, pDeep_^.pSrc);
         ResolveOuterRefsInList(pDeep_^.pGroupBy, pOuterSrc, pDeep_^.pSrc);
         ResolveOuterRefsInList(pDeep_^.pOrderBy, pOuterSrc, pDeep_^.pSrc);
-        ResolveOuterIDsInList(pDeep_^.pEList,    pOuterSrc, pDeep_^.pSrc);
-        ResolveOuterIDs(pDeep_^.pWhere,          pOuterSrc, pDeep_^.pSrc);
-        ResolveOuterIDs(pDeep_^.pHaving,         pOuterSrc, pDeep_^.pSrc);
-        ResolveOuterIDsInList(pDeep_^.pGroupBy,  pOuterSrc, pDeep_^.pSrc);
-        ResolveOuterIDsInList(pDeep_^.pOrderBy,  pOuterSrc, pDeep_^.pSrc);
+        ResolveOuterIDsInSelect(pDeep_, pOuterSrc);
         { subquery2-1.21/1.22 — also pre-resolve outer refs inside the JOIN
           ON clauses of pDeep_'s own FROM-list.  A correlated outer column
           living in a deep JOIN's ON (e.g. `... t2 JOIN t3 ON d*a=f` where
@@ -12487,6 +12519,20 @@ var
       PreBindNestedExprSubqOuterRefs(ExprListItems(pList)[k_].pExpr, pOuterSrc);
   end;
 
+  procedure PreBindNestedExprSubqInSelect(pArm: PSelect; pOuterSrc: PSrcList);
+  var
+    sNC: TNameContext;
+  begin
+    PushInnerContext(sNC, pArm);
+    PreBindNestedExprSubqOuterRefsList(pArm^.pEList, pOuterSrc);
+    sNC.uNC.pEList := pArm^.pEList;
+    PreBindNestedExprSubqOuterRefs(pArm^.pWhere, pOuterSrc);
+    PreBindNestedExprSubqOuterRefs(pArm^.pHaving, pOuterSrc);
+    PreBindNestedExprSubqOuterRefsList(pArm^.pGroupBy, pOuterSrc);
+    PreBindNestedExprSubqOuterRefsList(pArm^.pOrderBy, pOuterSrc);
+    pInnerNC := sNC.pNext;
+  end;
+
   procedure PreBindNestedExprSubqOuterRefs(pX: PExpr; pOuterSrc: PSrcList);
   var
     pSub: PSelect;
@@ -12505,19 +12551,11 @@ var
           ResolveOuterRefs(pSub^.pHaving,        pOuterSrc, pSub^.pSrc);
           ResolveOuterRefsInList(pSub^.pGroupBy, pOuterSrc, pSub^.pSrc);
           ResolveOuterRefsInList(pSub^.pOrderBy, pOuterSrc, pSub^.pSrc);
-          ResolveOuterIDsInList(pSub^.pEList,    pOuterSrc, pSub^.pSrc);
-          ResolveOuterIDs(pSub^.pWhere,          pOuterSrc, pSub^.pSrc);
-          ResolveOuterIDs(pSub^.pHaving,         pOuterSrc, pSub^.pSrc);
-          ResolveOuterIDsInList(pSub^.pGroupBy,  pOuterSrc, pSub^.pSrc);
-          ResolveOuterIDsInList(pSub^.pOrderBy,  pOuterSrc, pSub^.pSrc);
+          ResolveOuterIDsInSelect(pSub, pOuterSrc);
           { FROM-subqueries one further level down may carry the same ref. }
           WalkDeepFromSubqueries(pSub, pOuterSrc);
           { Recurse into still-deeper expression-subqueries of this level. }
-          PreBindNestedExprSubqOuterRefsList(pSub^.pEList,   pOuterSrc);
-          PreBindNestedExprSubqOuterRefs(pSub^.pWhere,       pOuterSrc);
-          PreBindNestedExprSubqOuterRefs(pSub^.pHaving,      pOuterSrc);
-          PreBindNestedExprSubqOuterRefsList(pSub^.pGroupBy, pOuterSrc);
-          PreBindNestedExprSubqOuterRefsList(pSub^.pOrderBy, pOuterSrc);
+          PreBindNestedExprSubqInSelect(pSub, pOuterSrc);
         end;
         pSub := pSub^.pPrior;
       end;
@@ -14789,23 +14827,24 @@ var
           ColumnInSrcList loops items and Continues on pSTab=nil so the
           inner-scope test still returns false for columns the inner FROM
           really doesn't have. }
-        if (p^.pSrc <> nil)
-           and ((pInner^.selFlags and SF_HasTypeInfo) = 0) then
+        if (pInner^.selFlags and SF_HasTypeInfo) = 0 then
         begin
           pCompArm := pInner;
-          while pCompArm <> nil do
+          while (pCompArm <> nil) and (pParse^.nErr = 0) do
           begin
-            WalkDeepFromSubqueries(pCompArm, p^.pSrc);
-            { aggnested-9.1 — also pre-bind correlated outer refs buried inside
-              nested expression-subqueries of this arm's clauses, before expand
-              recursively preps them. }
-            PreBindNestedExprSubqOuterRefsList(pCompArm^.pEList,   p^.pSrc);
-            PreBindNestedExprSubqOuterRefs(pCompArm^.pWhere,       p^.pSrc);
-            PreBindNestedExprSubqOuterRefs(pCompArm^.pHaving,      p^.pSrc);
-            PreBindNestedExprSubqOuterRefsList(pCompArm^.pGroupBy, p^.pSrc);
-            PreBindNestedExprSubqOuterRefsList(pCompArm^.pOrderBy, p^.pSrc);
+            if p^.pSrc <> nil then
+            begin
+              WalkDeepFromSubqueries(pCompArm, p^.pSrc);
+              { aggnested-9.1 — include nested expression subqueries. }
+              PreBindNestedExprSubqInSelect(pCompArm, p^.pSrc);
+            end;
+            { FROM subqueries and CTE bodies are prepared during expansion,
+              before the ordinary outer-alias pass. }
+            if ((ncFlags and NC_UEList) <> 0) and (p^.pEList <> nil) then
+              WalkAliasDeepFromSubqueries(pCompArm, p^.pEList, p^.pSrc, 1);
             pCompArm := pCompArm^.pPrior;
           end;
+          if pParse^.nErr > 0 then Exit;
         end;
         { Step 1: expand inner pSrc (assign cursors to inner FROM tables). }
         if (pInner^.selFlags and SF_HasTypeInfo) = 0 then
@@ -14843,16 +14882,7 @@ var
           pCompArm := pInner;
           while (pCompArm <> nil) and (pParse^.nErr = 0) do
           begin
-            ResolveOuterAliasIDsInList(pCompArm^.pEList,
-                                       p^.pSrc, pCompArm^.pSrc, p^.pEList);
-            ResolveOuterAliasIDs(pCompArm^.pWhere,
-                                 p^.pSrc, pCompArm^.pSrc, p^.pEList);
-            ResolveOuterAliasIDs(pCompArm^.pHaving,
-                                 p^.pSrc, pCompArm^.pSrc, p^.pEList);
-            ResolveOuterAliasIDsInList(pCompArm^.pGroupBy,
-                                       p^.pSrc, pCompArm^.pSrc, p^.pEList);
-            ResolveOuterAliasIDsInList(pCompArm^.pOrderBy,
-                                       p^.pSrc, pCompArm^.pSrc, p^.pEList);
+            ResolveOuterAliasIDsInSelect(pCompArm, p^.pEList, p^.pSrc, 1);
             pCompArm := pCompArm^.pPrior;
           end;
         end;
@@ -14891,24 +14921,7 @@ var
             if ExprListRefsOuterTable(pCompArm^.pOrderBy,
                                       p^.pSrc, pCompArm^.pSrc) then bCorr := True;
             { 10.1.bug.131 — also detect unqualified TK_ID outer refs. }
-            if ExprListRefsOuterID(pCompArm^.pEList,
-                                   p^.pSrc, pCompArm^.pSrc) then bCorr := True;
-            if ExprRefsOuterID(pCompArm^.pWhere,
-                               p^.pSrc, pCompArm^.pSrc)   then bCorr := True;
-            if ExprRefsOuterID(pCompArm^.pHaving,
-                               p^.pSrc, pCompArm^.pSrc)   then bCorr := True;
-            if ExprListRefsOuterID(pCompArm^.pGroupBy,
-                                   p^.pSrc, pCompArm^.pSrc) then bCorr := True;
-            { select1-6.22 — the compound's ORDER BY hangs off the top arm
-              (pInner) but its bare-name terms resolve against ANY arm; only
-              terms matching no arm are genuine outer refs. }
-            if (pCompArm = pInner) and (pCompArm^.pPrior <> nil) then
-            begin
-              if CompoundOrderByRefsOuterID(pCompArm^.pOrderBy,
-                                            pInner, p^.pSrc) then bCorr := True;
-            end
-            else if ExprListRefsOuterID(pCompArm^.pOrderBy,
-                                   p^.pSrc, pCompArm^.pSrc) then bCorr := True;
+            if SelectRefsOuterID(pCompArm, p^.pSrc) then bCorr := True;
             { subquery2-1.1/1.2/1.21/1.22 — correlation may live one (or more)
               FROM-subquery levels deeper than pCompArm's own clauses, e.g.
                 `b IN (SELECT x+1 FROM (SELECT DISTINCT f/(a*a) AS x FROM t3))`
@@ -14979,16 +14992,7 @@ var
             ResolveOuterRefsInList(pCompArm^.pGroupBy, p^.pSrc, pCompArm^.pSrc);
             ResolveOuterRefsInList(pCompArm^.pOrderBy, p^.pSrc, pCompArm^.pSrc);
             { 10.1.bug.131 — bare-TK_ID outer refs alongside TK_DOT. }
-            ResolveOuterIDsInList(pCompArm^.pEList,   p^.pSrc, pCompArm^.pSrc);
-            ResolveOuterIDs(pCompArm^.pWhere,         p^.pSrc, pCompArm^.pSrc);
-            ResolveOuterIDs(pCompArm^.pHaving,        p^.pSrc, pCompArm^.pSrc);
-            ResolveOuterIDsInList(pCompArm^.pGroupBy, p^.pSrc, pCompArm^.pSrc);
-            { select1-6.22 — compound ORDER BY: skip terms that resolve to any
-              arm of the compound (see CompoundOrderByRefsOuterID above). }
-            if (pCompArm = pInner) and (pCompArm^.pPrior <> nil) then
-              ResolveOuterIDsInCompoundOrderBy(pCompArm^.pOrderBy, pInner, p^.pSrc)
-            else
-              ResolveOuterIDsInList(pCompArm^.pOrderBy, p^.pSrc, pCompArm^.pSrc);
+            ResolveOuterIDsInSelect(pCompArm, p^.pSrc);
             { whereF-6.x — table-valued function args in pSrc may reference
               an OUTER column (json_each(x), json_each(t6.c), etc.).  Mirrors
               C's Walker descent into SrcItem.u1.pFuncArg via lookupName's
@@ -15360,6 +15364,7 @@ var
     alias-tag path is kept as a fallback for the case where no input
     column matches (resolver01-5.3 `GROUP BY mx`). }
   function ColumnInFromClause(zName: PAnsiChar): Boolean; forward;
+  procedure ResolveAliasInHaving(pE: PExpr); forward;
 
   procedure ResolveAliasOrderByCol(pList: PExprList; forGroupBy: Boolean);
   var
@@ -15382,7 +15387,11 @@ var
         Continue;
       iCol := ResolveAsName(p^.pEList, pE2);
       if iCol > 0 then
-        items[i].u.x.iOrderByCol := u16(iCol);
+        items[i].u.x.iOrderByCol := u16(iCol)
+      else
+        { resolve.c:658..698 — expressions such as GROUP BY z+0 and
+          ORDER BY +z can contain aliases below the root. }
+        ResolveAliasInHaving(items[i].pExpr);
     end;
   end;
 
@@ -15657,38 +15666,16 @@ var
       end;
   end;
 
-  { resolve.c:658..698 NC_UEList fallback for HAVING.  HAVING is a single
-    boolean expression rather than an ExprList, so the iOrderByCol pre-tag
-    used for ORDER BY / GROUP BY does not apply.  Walk pHaving's tree and
-    rewrite each bare TK_ID that (a) does not match any FROM column and
-    (b) matches a result-set ENAME_NAME alias into a copy of the matching
-    pEList expression, via resolveAlias (the C `resolveAlias` swap).  The
-    pEList items are already resolved (TK_COLUMN, etc.) by the time this
-    runs, so the swapped-in expr needs no further name resolution. }
-  procedure ResolveAliasInHaving(pE: PExpr); forward;
-
+  { resolve.c:619..658 — a visible rowid takes precedence over an alias
+    just like a declared column. }
   function ColumnInFromClause(zName: PAnsiChar): Boolean;
   var
-    pSrc:  PSrcList;
-    base:  PSrcItem;
-    pIt:   PSrcItem;
-    j:     i32;
+    pMatch: PSrcItem;
+    iCol: i32;
   begin
-    Result := False;
-    if (zName = nil) or (zName^ = #0) then Exit;
-    pSrc := p^.pSrc;
-    if pSrc = nil then Exit;
-    base := SrcListItems(pSrc);
-    for j := 0 to pSrc^.nSrc - 1 do
-    begin
-      pIt := PSrcItem(PByte(base) + j * SizeOf(TSrcItem));
-      if pIt^.pSTab = nil then Continue;
-      if sqlite3ColumnIndex(pIt^.pSTab, zName) >= 0 then
-      begin
-        Result := True;
-        Exit;
-      end;
-    end;
+    if (zName = nil) or (zName^ = #0) then Exit(False);
+    Result := ColumnInSrcList(p^.pSrc, zName, pMatch, iCol)
+           or ((sqlite3IsRowid(zName) <> 0) and SrcListHasVisibleRowid(p^.pSrc));
   end;
 
   { 9.4.divbug.70.c — ExprIsOrContainsAggregate is consulted by the alias
@@ -15743,7 +15730,6 @@ var
        and (pE^.u.zToken <> nil) and (pE^.u.zToken^ <> #0) then
     begin
       if ColumnInFromClause(pE^.u.zToken) then Exit;
-      if sqlite3IsRowid(pE^.u.zToken) <> 0 then Exit;
       iCol := ResolveAsName(p^.pEList, pE);
       if iCol > 0 then
       begin
@@ -15790,6 +15776,8 @@ var
     end;
   end;
 
+  { resolve.c:658..698 — substitute resolved result aliases in HAVING
+    and in expressions inside GROUP BY and ORDER BY. }
   procedure ResolveAliasInHaving(pE: PExpr);
   begin
     ResolveAliasInHavingEx(pE, False);
@@ -15881,7 +15869,6 @@ var
        and (pE^.u.zToken <> nil) and (pE^.u.zToken^ <> #0) then
     begin
       if ColumnInFromClause(pE^.u.zToken) then Exit;
-      if sqlite3IsRowid(pE^.u.zToken) <> 0 then Exit;
       iCol := ResolveAsName(p^.pEList, pE);
       if iCol > 0 then
       begin
@@ -16166,6 +16153,7 @@ begin
   { resolve.c:1948 sNC.ncFlags = NC_AllowAgg|NC_AllowWin; both flags default
     set at top-level SELECT resolution.  Cleared in C when descending into an
     aggregate function's FILTER subtree (resolve.c:1297 with !pWin). }
+  pInnerNC := nil;
   savedNcAllowAggWin := gNcAllowAggWin;
   gNcAllowAggWin := NC_AllowAgg or NC_AllowWin;
   { In C, selectExpander visits expression subqueries before the WITH
@@ -16305,23 +16293,6 @@ begin
     nErr=0 so the FIRST-resolved error (the result set) is preserved. }
   if (p^.pOrderBy <> nil) and (not deferOB) and (pParse^.nErr = 0) then
     ResolveAliasOrderByCol(p^.pOrderBy, False);
-
-  { 9.4.divbug.30 — port resolve.c:658..698 NC_UEList fallback for ORDER BY.
-    When an ORDER BY term is an expression *containing* a bare TK_ID alias
-    (e.g. `ORDER BY +x` where x is an AS-alias on a result column), the
-    integer/structural arms below don't catch it and ResolveExprList raises
-    "no such column: x".  The HAVING alias-rewriter already walks the tree
-    swapping alias TK_IDs for the underlying result-set expression; reuse
-    it here so bare aliases inside any ORDER BY sub-expression bind to the
-    alias target before name resolution (collate8-1.15). }
-  if (p^.pOrderBy <> nil) and (not deferOB) and (p^.pEList <> nil)
-     and (pParse^.nErr = 0) then
-  begin
-    items_ := ExprListItems(p^.pOrderBy);
-    for i_ := 0 to p^.pOrderBy^.nExpr - 1 do
-      if items_[i_].u.x.iOrderByCol = 0 then
-        ResolveAliasInHaving(items_[i_].pExpr);
-  end;
 
   if (not deferOB) and (pParse^.nErr = 0) then
     ResolveExprList(p^.pOrderBy);
