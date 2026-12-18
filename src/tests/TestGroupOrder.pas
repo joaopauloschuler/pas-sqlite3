@@ -158,6 +158,22 @@ begin
   RjRunDdl(db, 'INSERT INTO dst SELECT count(*) HAVING count(*)=1');
   RjExpect(db, 'T20 INSERT receives the aggregate row',
            'SELECT count(*),sum(v) FROM dst', '1|1', failures);
+  RjRunDdl(db, 'DELETE FROM dst');
+  RjRunDdl(db, 'INSERT INTO dst SELECT count(*)');
+  RjExpect(db, 'T21 bare aggregate INSERT keeps its SELECT',
+           'SELECT v FROM dst', '1', failures);
+  RjRunDdl(db, 'DELETE FROM dst');
+  RjRunDdl(db, 'INSERT INTO dst SELECT 2 UNION ALL SELECT sum(3)+1');
+  RjExpect(db, 'T22 INSERT recognizes an aggregate in a UNION ALL arm',
+           'SELECT v FROM dst ORDER BY v', '2;4', failures);
+  RjRunDdl(db, 'DELETE FROM dst');
+  RjRunDdl(db, 'INSERT INTO dst SELECT count(*) UNION ALL SELECT sum(7) HAVING 0');
+  RjExpect(db, 'T23 INSERT honors HAVING in a UNION ALL arm',
+           'SELECT v FROM dst', '1', failures);
+  RjRunDdl(db, 'DELETE FROM dst');
+  RjRunDdl(db, 'INSERT INTO dst SELECT 2 UNION ALL SELECT 1 WHERE 0');
+  RjExpect(db, 'T24 INSERT honors WHERE in a UNION ALL arm',
+           'SELECT v FROM dst', '2', failures);
 
   sqlite3_close(db);
 

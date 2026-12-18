@@ -17191,7 +17191,7 @@ begin
   Result := exprNodeHasAggFunc(pWalker, pExpr);
 end;
 
-function windowSelectHasAggregate(pParse: PParse; pSel: PSelect): Boolean;
+function selectListHasAggregate(pParse: PParse; pSel: PSelect): Boolean;
 var
   w: TWalker;
 begin
@@ -17363,7 +17363,7 @@ begin
         also marks pure windows SF_Aggregate because they have xFinalize. }
       if ((pSubq^.selFlags and SF_Aggregate) <> 0)
          and ((pSubq^.pGroupBy <> nil) or not selectEListHasWinFunc(pSubq^.pEList)
-              or windowSelectHasAggregate(pParse, pSubq)) then
+              or selectListHasAggregate(pParse, pSubq)) then
         pSubq^.pHaving := sqlite3ExprAnd(pParse, pSubq^.pHaving, pNew)
       else
         pSubq^.pWhere  := sqlite3ExprAnd(pParse, pSubq^.pWhere, pNew);
@@ -49567,7 +49567,11 @@ begin
      and (pSelect^.pHaving = nil)
      and (pSelect^.pOrderBy = nil)
      and (pSelect^.pLimit = nil)
-     and (pSelect^.pWin = nil) then
+     and (pSelect^.pWin = nil)
+     { SF_Aggregate is set later, during SELECT preparation. Keep the
+       SELECT wrapper so aggregates get their own accumulator and final
+       value in the coroutine (insert.c:953,1139..1156). }
+     and (not selectListHasAggregate(pParse, pSelect)) then
   begin
     { This bare no-FROM SELECT strip is a port-local optimization with no C
       equivalent (C keeps pSelect non-null for `INSERT...SELECT <exprs>`).
@@ -49762,7 +49766,12 @@ begin
         (insert.c:1139..1156 → sqlite3Select → multiSelectByMerge), which
         accumulates rows into the ORDER BY sorter and drains them sorted to
         the coroutine.  Reject the rows-chain so we fall through to that arm. }
-      if (pTmp^.pOrderBy <> nil) or (pTmp^.pLimit <> nil) then
+      { Each UNION ALL arm must emit exactly one unfiltered scalar row
+        before we can treat its result list as a VALUES row. }
+      if (pTmp^.pOrderBy <> nil) or (pTmp^.pLimit <> nil)
+         or (pTmp^.pWhere <> nil) or (pTmp^.pGroupBy <> nil)
+         or (pTmp^.pHaving <> nil)
+         or selectListHasAggregate(pParse, pTmp) then
         begin rowsOk := False; Break; end;
       Inc(nRows);
       pTmp := pTmp^.pPrior;
