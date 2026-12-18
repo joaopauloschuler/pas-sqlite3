@@ -646,6 +646,8 @@ regressions without human triage.
       - [X] **9.4.8.f.1.c** `altercol.test` (255/255) and `altertab.test` (129/129) join tcl-feature / pas-strict. RENAME COLUMN preserves view aliases (15.2, resolve.c:688–694), tracks single-quoted index terms (first 23.0, parse.y:1166–1168,1194) and updates table-level INTEGER primary keys on WITHOUT ROWID tables (18.1.1–2, build.c:2398–2400). DiagFeatureProbe 37/37 and TestExplainParity 1026/1026.
       - [ ] **9.4.8.f.1.d** `alterqf.test` fails 1.11 with “SQL logic error” when `sqlite_rename_quotefix` processes a trigger with a window function and a correlated subquery. C testfixture passes. The other 13 Pascal checks pass.
     - [ ] **9.4.8.f.2** sweep shard 2/5 — rows 47–92
+      - [X] **9.4.8.f.2.a** `func.test` 24.8–14 pass. `group_concat` and `string_agg` count empty inputs, skip NULLs and reset separator state when a sliding frame loses its last byte (func.c:2177–2322, printf.c:1223–1233). DiagWindow reports zero differences and TestExplainParity passes 1026/1026.
+      - [ ] **9.4.8.f.2.b** `func.test` remains tcl-internal with 23 of 15,031 checks failing, down from 28. Groups 13 and 32 need `test_auxdata` and `test_frombind`. Cases 12.2, 12.4, 12.6, 15.1 and 16.2 also differ. C testfixture passes all 15,031.
     - [ ] **9.4.8.f.3** sweep shard 3/5 — rows 93–138
     - [ ] **9.4.8.f.4** sweep shard 4/5 — rows 139–184
     - [ ] **9.4.8.f.5** sweep shard 5/5 — rows 185–229. Under `--category tcl-internal`, `windowpushd.test` passes 35/35 and `window1.test` still fails 5/347 checks (see **9.4.divbug.97.a**).

@@ -68447,52 +68447,21 @@ type
   TIntArr = array[0..(MaxInt div SizeOf(i32)) - 1] of i32;
   PGroupConcatCtx = ^TGroupConcatCtx;
   TGroupConcatCtx = record
-    z:               PAnsiChar;  { malloc'd buffer holding concatenated string }
-    nChar:           i32;        { length of accumulated text (bytes) }
-    nAlloc:          i32;        { allocated size of z (>= nChar+1 when z<>nil) }
-    accError:        i32;        { SQLITE_NOMEM / TOOBIG sticky error }
+    str:             TSqlite3Str;
     nAccum:          i32;        { number of strings presently concatenated }
     nFirstSepLength: i32;        { separator length used for the first append }
     pnSepLengths:    PIntArr;    { per-entry sep lengths once length varies }
   end;
 
-procedure groupConcatGrow(p: PGroupConcatCtx; nNeed: i32);
-var
-  nNew:  i32;
-  zNew:  PAnsiChar;
-begin
-  if p^.accError <> 0 then Exit;
-  if p^.nAlloc >= nNeed + 1 then Exit;
-  nNew := p^.nAlloc;
-  if nNew < 64 then nNew := 64;
-  while nNew < nNeed + 1 do nNew := nNew * 2;
-  zNew := PAnsiChar(sqlite3_realloc64(p^.z, u64(nNew)));
-  if zNew = nil then begin
-    p^.accError := SQLITE_NOMEM;
-    Exit;
-  end;
-  p^.z      := zNew;
-  p^.nAlloc := nNew;
-end;
-
-procedure groupConcatAppend(p: PGroupConcatCtx; zSrc: PAnsiChar; n: i32);
-begin
-  if (n <= 0) or (p^.accError <> 0) then Exit;
-  groupConcatGrow(p, p^.nChar + n);
-  if p^.accError <> 0 then Exit;
-  Move(zSrc^, (p^.z + p^.nChar)^, n);
-  Inc(p^.nChar, n);
-  (p^.z + p^.nChar)^ := #0;
-end;
-
 procedure groupConcatStep(pCtx: Psqlite3_context; argc: i32; argv: PPMem); cdecl;
 var
   p:        PGroupConcatCtx;
+  db:       PTsqlite3;
   zVal:     PAnsiChar;
   zSep:     PAnsiChar;
   nVal:     i32;
   nSep:     i32;
-  firstTerm:Boolean;
+  firstTerm:i32;
   pnsl:     PIntArr;
   i, nA:    i32;
 begin
@@ -68501,43 +68470,41 @@ begin
   p := PGroupConcatCtx(sqlite3_aggregate_context(pCtx, SizeOf(TGroupConcatCtx)));
   if p = nil then Exit;
 
-  { firstTerm: true if no prior xStep has appended.  C marks "uninitialised"
-    by str.mxAlloc==0; we use nAlloc==0 as the equivalent — sqlite3_aggregate_
-    context zero-fills on first call, so this flips to non-zero at the first
-    groupConcatGrow. }
-  firstTerm := (p^.nAlloc = 0) and (p^.nChar = 0);
+  { func.c:2190-2192. Even an empty non-NULL input starts the sequence,
+    before the accumulator needs any storage. }
+  db := sqlite3_context_db_handle(pCtx);
+  firstTerm := Ord(p^.str.mxAlloc = 0);
+  p^.str.mxAlloc := u32(db^.aLimit[SQLITE_LIMIT_LENGTH]);
 
   if argc = 1 then begin
-    zSep := ',';
-    nSep := 1;
-    if firstTerm then p^.nFirstSepLength := 1
-    else groupConcatAppend(p, zSep, nSep);
+    if firstTerm = 0 then sqlite3_str_appendchar(@p^.str, 1, ',')
+    else p^.nFirstSepLength := 1;
+  end else if firstTerm <> 0 then begin
+    p^.nFirstSepLength := sqlite3_value_bytes(Psqlite3_value((argv+1)^));
   end else begin
     zSep := sqlite3_value_text(Psqlite3_value((argv+1)^));
     nSep := sqlite3_value_bytes(Psqlite3_value((argv+1)^));
-    if firstTerm then begin
-      p^.nFirstSepLength := nSep;
-    end else begin
-      if zSep <> nil then groupConcatAppend(p, zSep, nSep)
-      else nSep := 0;
-      { Track separator length variation when needed (func.c:2212..2232). }
-      if (nSep <> p^.nFirstSepLength) or (p^.pnSepLengths <> nil) then begin
-        pnsl := p^.pnSepLengths;
-        if pnsl = nil then begin
-          pnsl := PIntArr(sqlite3_malloc64(u64((p^.nAccum + 1) * SizeOf(i32))));
-          if pnsl <> nil then begin
-            i := 0; nA := p^.nAccum - 1;
-            while i < nA do begin pnsl^[i] := p^.nFirstSepLength; Inc(i); end;
-          end;
-        end else begin
-          pnsl := PIntArr(sqlite3_realloc64(pnsl,
-            u64(p^.nAccum * SizeOf(i32))));
-        end;
+    if zSep <> nil then sqlite3_str_append(@p^.str, zSep, nSep)
+    else nSep := 0;
+    { Track separator length variation when needed (func.c:2212..2232). }
+    if (nSep <> p^.nFirstSepLength) or (p^.pnSepLengths <> nil) then begin
+      pnsl := p^.pnSepLengths;
+      if pnsl = nil then begin
+        pnsl := PIntArr(sqlite3_malloc64(u64((p^.nAccum + 1) * SizeOf(i32))));
         if pnsl <> nil then begin
-          if p^.nAccum > 0 then pnsl^[p^.nAccum - 1] := nSep;
-          p^.pnSepLengths := pnsl;
-        end else
-          p^.accError := SQLITE_NOMEM;
+          i := 0; nA := p^.nAccum - 1;
+          while i < nA do begin pnsl^[i] := p^.nFirstSepLength; Inc(i); end;
+        end;
+      end else begin
+        pnsl := PIntArr(sqlite3_realloc64(pnsl,
+          u64(p^.nAccum * SizeOf(i32))));
+      end;
+      if pnsl <> nil then begin
+        if p^.nAccum > 0 then pnsl^[p^.nAccum - 1] := nSep;
+        p^.pnSepLengths := pnsl;
+      end else begin
+        p^.str.accError := SQLITE_NOMEM;
+        sqlite3_str_reset(@p^.str);
       end;
     end;
   end;
@@ -68545,7 +68512,7 @@ begin
   Inc(p^.nAccum);
   zVal := sqlite3_value_text(Psqlite3_value(argv^));
   nVal := sqlite3_value_bytes(Psqlite3_value(argv^));
-  if zVal <> nil then groupConcatAppend(p, zVal, nVal);
+  if zVal <> nil then sqlite3_str_append(@p^.str, zVal, nVal);
 end;
 
 { groupConcatInverse — port of func.c:2248.  Removes the front-most
@@ -68572,21 +68539,18 @@ begin
         (p^.nAccum - 1) * SizeOf(i32));
     end;
   end else begin
-    { Single-length separator path: harmlessly over-deduct when we are
-      removing the last entry — z gets reset below either way. }
+    { Harmlessly over-deduct when removing the last entry. }
     Inc(nVS, p^.nFirstSepLength);
   end;
-  if nVS >= p^.nChar then
-    p^.nChar := 0
+  if nVS >= i32(p^.str.nChar) then
+    p^.str.nChar := 0
   else begin
-    Dec(p^.nChar, nVS);
-    Move((p^.z + nVS)^, p^.z^, p^.nChar);
+    Dec(p^.str.nChar, nVS);
+    Move(p^.str.zText[nVS], p^.str.zText^, p^.str.nChar);
   end;
-  if p^.z <> nil then (p^.z + p^.nChar)^ := #0;
-  if p^.nChar = 0 then begin
-    sqlite3_free(p^.z);
-    p^.z := nil;
-    p^.nAlloc := 0;
+  if p^.str.nChar = 0 then begin
+    { func.c:2284. Restart separator handling even if empty terms remain. }
+    p^.str.mxAlloc := 0;
     sqlite3_free(p^.pnSepLengths);
     p^.pnSepLengths := nil;
   end;
@@ -68601,15 +68565,15 @@ begin
     sqlite3_result_null(pCtx);
     Exit;
   end;
-  if p^.accError = SQLITE_NOMEM then
-    sqlite3_result_error_nomem(pCtx)
-  else if p^.accError = SQLITE_TOOBIG then
-    sqlite3_result_error_toobig(pCtx)
-  else if (p^.z = nil) or (p^.nChar = 0) then
-    sqlite3_result_null(pCtx)
+  { sqlite3ResultStrAccum (printf.c:1223). A context with no allocated
+    buffer still represents a non-NULL aggregate. }
+  if p^.str.accError <> 0 then begin
+    sqlite3_result_error_code(pCtx, p^.str.accError);
+    sqlite3_str_reset(@p^.str);
+  end else if p^.str.zText <> nil then
+    sqlite3_result_text(pCtx, p^.str.zText, p^.str.nChar, SQLITE_DYNAMIC)
   else
-    sqlite3_result_text(pCtx, p^.z, p^.nChar, SQLITE_TRANSIENT);
-  sqlite3_free(p^.z);          p^.z := nil;
+    sqlite3_result_text(pCtx, '', 0, SQLITE_STATIC);
   sqlite3_free(p^.pnSepLengths); p^.pnSepLengths := nil;
 end;
 
@@ -68625,16 +68589,15 @@ begin
     sqlite3_result_null(pCtx);
     Exit;
   end;
-  if p^.accError = SQLITE_NOMEM then
-    sqlite3_result_error_nomem(pCtx)
-  else if p^.accError = SQLITE_TOOBIG then
+  if p^.str.accError = SQLITE_TOOBIG then
     sqlite3_result_error_toobig(pCtx)
-  else if (p^.nAccum > 0) and (p^.nChar = 0) then
-    sqlite3_result_text(pCtx, '', 0, SQLITE_STATIC)
-  else if (p^.z = nil) or (p^.nChar = 0) then
-    sqlite3_result_null(pCtx)
+  else if p^.str.accError = SQLITE_NOMEM then
+    sqlite3_result_error_nomem(pCtx)
+  else if (p^.nAccum > 0) and (p^.str.nChar = 0) then
+    { func.c:2315. xValue counts the NUL byte, observable via hex(). }
+    sqlite3_result_text(pCtx, '', 1, SQLITE_STATIC)
   else
-    sqlite3_result_text(pCtx, p^.z, p^.nChar, SQLITE_TRANSIENT);
+    sqlite3_result_text(pCtx, sqlite3_str_value(@p^.str), p^.str.nChar, SQLITE_TRANSIENT);
 end;
 
 { Phase 6.9-bis 11g.2.f sub-progress 34 — printf() / format() SQL function.
