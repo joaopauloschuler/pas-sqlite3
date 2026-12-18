@@ -41871,6 +41871,15 @@ begin
   begin
     Result := SQLITE_ERROR; Exit;
   end;
+  { select.c:8283..8291 — keep the smaller of the scan and LIMIT
+    estimates. Recursive UNION queues also discard duplicate rows, so
+    the outer query should expect one eighth as many rows (LogEst 30). }
+  if sqlite3WhereOutputRowCount(pWInfo) < p^.nSelectRow then
+  begin
+    p^.nSelectRow := sqlite3WhereOutputRowCount(pWInfo);
+    if pDest^.eDest in [SRT_DistFifo, SRT_DistQueue] then
+      Dec(p^.nSelectRow, 30);
+  end;
   { select.c:8292..8294 — if the WHERE layer can satisfy DISTINCT, capture
     its mode.  WHERE_DISTINCT_UNIQUE means the scan emits each row once;
     WHERE_DISTINCT_ORDERED means consecutive duplicates can be detected
