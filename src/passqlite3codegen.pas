@@ -71904,6 +71904,15 @@ begin
             - dt.tz * 60000;
 end;
 
+{ date.c:458..460,468..474 — calendar modifiers that read back a JD
+  must reject an out-of-range value before using the cached fields.
+  As in computeYMD, an input with its original YMD still available
+  (no JD yet) does not require conversion. }
+function validJulianDay(iJD: i64): i32; inline;
+begin
+  Result := Ord((iJD >= 0) and (iJD <= Int64(464269060799999)));
+end;
+
 { date.c:260..298 — consume a pending timezone only when JD is needed.
   parseYyyyMmDd calls this for a nonzero offset. A time without a date
   leaves it to the first modifier that needs JD, or the end of isDate. }
@@ -71912,6 +71921,13 @@ var
   iJD: i64;
 begin
   if dt.validJD then Exit;
+  { date.c:266..272 — month zero means there are no cached date fields,
+    including after datetimeError has cleared them. }
+  if dt.mo = 0 then begin
+    dt.yr := 2000;
+    dt.mo := 1;
+    dt.dy := 1;
+  end;
   if dt.rawS or (dt.yr < -4713) or (dt.yr > 9999) then begin
     FillChar(dt, SizeOf(dt), 0);
     dt.isError := True;
@@ -72063,18 +72079,31 @@ var
   iJD: i64;
   t: cint64;
   tm: TCTm;
-  iYearDiff: i32;
+  iYearDiff, hasYMD: i32;
   x: TDateTime2;
 begin
+  hasYMD := Ord(not dt.validJD and (dt.mo <> 0) and (dt.tz = 0));
   computeJD(dt);
   iJD := Round(dt.jd * 86400000.0);
   if (iJD < 210866760000000) or (iJD > 213014145600000) then begin
     { year out of range; substitute an equivalent year per date.c:626..634 }
     x := dt;
-    fromJulianDay(x.jd, x.yr, x.mo, x.dy, x.hr, x.mi, x.s);
+    { date.c:466..512 — computeYMD_HMS keeps an input date, defaults
+      a missing JD to 2000-01-01, and clears fields if a computed JD
+      is outside the valid range. Compute the year offset afterwards. }
+    if not x.validJD then
+      computeJD(x)
+    else if hasYMD = 0 then begin
+      if validJulianDay(iJD) = 0 then
+        FillChar(x, SizeOf(x), 0)
+      else
+        fromJulianDay(x.jd, x.yr, x.mo, x.dy, x.hr, x.mi, x.s);
+    end;
     iYearDiff := (2000 + (x.yr mod 4)) - x.yr;
     Inc(x.yr, iYearDiff);
-    x.jd := toJulianDay(x.yr, x.mo, x.dy, x.hr, x.mi, x.s);
+    x.validJD := False;
+    x.rawS := False;
+    computeJD(x);
     t := Round(x.jd * 86400000.0) div 1000 - 210866760000;
   end else begin
     iYearDiff := 0;
@@ -72129,15 +72158,6 @@ begin
   dt.isUtc := 1;
   fromJulianDay(dt.jd, dt.yr, dt.mo, dt.dy, dt.hr, dt.mi, dt.s);
   Result := SQLITE_OK;
-end;
-
-{ date.c:458..460,468..474 — calendar modifiers that read back a JD
-  must reject an out-of-range value before using the cached fields.
-  As in computeYMD, an input with its original YMD still available
-  (no JD yet) does not require conversion. }
-function validJulianDay(iJD: i64): i32; inline;
-begin
-  Result := Ord((iJD >= 0) and (iJD <= Int64(464269060799999)));
 end;
 
 { date.c:730..1095 — parseModifier. Where C clears validYMD and validHMS
