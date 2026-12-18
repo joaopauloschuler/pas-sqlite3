@@ -637,7 +637,7 @@ begin
   md.db.pVfs       := sqlite3_vfs_find(nil);
   md.db.aLimit[0]  := SQLITE_MAX_LENGTH;
   md.db.aLimit[2]  := 2000;     { SQLITE_LIMIT_COLUMN }
-  md.db.aLimit[6]  := 127;      { SQLITE_LIMIT_FUNCTION_ARG }
+  md.db.aLimit[6]  := SQLITE_MAX_FUNCTION_ARG;
   md.db.aLimit[9]  := 32766;    { SQLITE_LIMIT_VARIABLE_NUMBER }
 
   { Program (cursor 0 = ephemeral rowid table; r[1]=value, r[2]=rowid, r[3]=record):

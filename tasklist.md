@@ -236,10 +236,14 @@ FPC porting traps that recur often enough to call out up-front:
     pageropt (15/15). Ported the SQLITE_TEST counters (pager.c, test1.c)
     and the omitted PAGER_GET_NOCONTENT arm (pager.c:5599..5614).
   - [ ] **6.41.4.b** Align remaining engine defaults with the linked library.
-    Check `aHardLimit`'s 127 function arguments against sqliteLimit.h's
-    1000, the zero initial page-cache allocation against global.c's 20,
+    Check the zero initial page-cache allocation against global.c's 20
     and uncapped hash growth against hash.c:117's 1024-byte cap. The
     worker-thread limit is 8 but the sorter still runs single-threaded.
+    - [X] Function arguments use `SQLITE_MAX_FUNCTION_ARG=1000` for
+      `aHardLimit`, registration, compile options and the Tcl fixture.
+      Scalar calls now check each argument for constant folding (expr.c:5414).
+      TestRegistration exercises 33, 128, 256 and 1000 arguments. Upstream
+      sqllimits1 passes 3116/3116 and func-26 passes all 6 registration cases.
   - [ ] **6.41.4.c** Implement direct overflow reads in `accessPayload`
     (btree.c:5257), then update both the registry and Tcl capability.
     The pager helper alone does not bypass the page cache.

@@ -42,6 +42,8 @@ var
 begin
   opts := sqlite3CompileOptions(n);
   Check(sqlite3_compileoption_used('sqlite_max_column') = 1, 'MAX_COLUMN');
+  Check(sqlite3_compileoption_used('MAX_FUNCTION_ARG=1000') = 1,
+        'MAX_FUNCTION_ARG=1000');
   Check(sqlite3_compileoption_used('ENABLE_PERCENTILE') = 1, 'ENABLE_PERCENTILE');
   Check(sqlite3_compileoption_used('OMIT_DEPRECATED') = 0, 'deprecated APIs');
   Check(sqlite3_compileoption_get(n) = nil, 'compileoption_get past end');

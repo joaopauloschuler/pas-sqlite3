@@ -102,7 +102,9 @@ The public functions `sqlite3_compileoption_get` and `sqlite3_compileoption_used
 share the pragma's sorted list with the SQL functions `sqlite_compileoption_get`
 and `sqlite_compileoption_used`. The registry in `src/passqlite3ctime.pas`
 uses the port's own defaults and FPC switches. The default Pascal build
-reports 51 entries.
+reports 51 entries. Both engines allow up to 1000 arguments per SQL function.
+`sqlite3_limit(db, SQLITE_LIMIT_FUNCTION_ARG, n)` can lower the limit for
+calls on a connection. Function registration keeps the compile-time maximum.
 
 | Setting | Pascal production build | Linked C library |
 | --- | --- | --- |
@@ -110,7 +112,6 @@ reports 51 entries.
 | WAL atomic intrinsics | 0, plain loads and stores | 1 |
 | Initial page-cache allocation | 0 pages | 20 pages |
 | Hash allocation soft limit | 0, uncapped | 1024 bytes |
-| Function arguments per connection | 127 | 1000 |
 | Maximum mmap size | 0 | `0x7fff0000` |
 | Direct overflow reads, shared cache, run-time extension loading | Unavailable | Available |
 | Double-quoted string defaults | `DQS=0` | Both enabled |

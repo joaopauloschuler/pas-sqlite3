@@ -5611,7 +5611,6 @@ var
   v:         PVdbe;
   z:         PAnsiChar;
   pFarg:     PExprList;
-  pItem:     PExprListItem;
   items:     PExprListItem;
   pDef:      PTFuncDef;
   db:        PTsqlite3;
@@ -5821,21 +5820,10 @@ begin
     end
     else
       r1 := sqlite3GetTempRange(pParse, n);
-    { Second pass: code each arg into r1+i.  Constant args go
-      through sqlite3ExprCodeRunJustOnce so they land once in the
-      Init-section trailer; non-constant args are coded inline. }
-    i := 0;
-    while i < n do
-    begin
-      pItem := PExprListItem(PByte(items) + i * SZ_EXPRLIST_ITEM);
-      pArg  := pItem^.pExpr;
-      if ((constMask and (u32(1) shl i)) <> 0)
-         and ((pParse^.parseFlags and PARSEFLAG_OkConstFactor) <> 0) then
-        sqlite3ExprCodeRunJustOnce(pParse, pArg, r1 + i)
-      else
-        sqlite3ExprCode(pParse, pArg, r1 + i);
-      Inc(i);
-    end;
+    { expr.c:5414 — constMask describes only the first 32 arguments.
+      Test each expression independently before factoring it into the
+      prologue. A variable shift past bit 31 can wrap on x86. }
+    sqlite3ExprCodeExprList(pParse, pFarg, r1, 0, SQLITE_ECEL_FACTOR);
   end
   else
     r1 := 0;

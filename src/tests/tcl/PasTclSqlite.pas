@@ -76,6 +76,7 @@ var
   { Backing storage for $SQLITE_MAX_COLUMN (test_config.c:811 LINKVAR).
     Required by e_createtable-3-9.x.  READ_ONLY on the Tcl side. }
   cv_max_column: cint;
+  cv_max_function_arg: cint;
 
 function TclObjTypeName(p: PTclObj): PAnsiChar;
 var
@@ -5577,6 +5578,10 @@ begin
   cv_max_column := SQLITE_MAX_COLUMN;
   Tcl_LinkVar(interp, PChar('SQLITE_MAX_COLUMN'),
               @cv_max_column, TCL_LINK_INT or TCL_LINK_READ_ONLY);
+  { test_config.c:816 LINKVAR( MAX_FUNCTION_ARG ). }
+  cv_max_function_arg := SQLITE_MAX_FUNCTION_ARG;
+  Tcl_LinkVar(interp, PChar('SQLITE_MAX_FUNCTION_ARG'),
+              @cv_max_function_arg, TCL_LINK_INT or TCL_LINK_READ_ONLY);
   rc := Tcl_PkgProvide(interp, PChar('sqlite3'), PChar(SQLITE_VERSION));
   Result := rc;
 end;

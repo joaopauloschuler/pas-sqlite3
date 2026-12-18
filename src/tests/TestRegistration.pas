@@ -64,6 +64,90 @@ begin Result := 0; end;
 procedure DummyDestroy(p: Pointer); cdecl;
 begin Inc(gDestroyCallCount); end;
 
+{ Exercise both sqlite3_context.argc and OP_AggStep.P5 with counts that
+  would overflow a signed or unsigned byte. }
+procedure LastArg(ctx: Psqlite3_context; argc: i32; argv: PPMem); cdecl;
+begin
+  if argc > 0 then sqlite3_result_value(ctx, argv[argc-1]);
+end;
+
+procedure CountArgsStep(ctx: Psqlite3_context; argc: i32; argv: PPMem); cdecl;
+var
+  total: Pi32;
+begin
+  total := sqlite3_aggregate_context(ctx, SizeOf(i32));
+  if total <> nil then Inc(total^, argc);
+end;
+
+procedure CountArgsFinal(ctx: Psqlite3_context); cdecl;
+var
+  total: Pi32;
+begin
+  total := sqlite3_aggregate_context(ctx, 0);
+  if total <> nil then sqlite3_result_int(ctx, total^);
+end;
+
+procedure TestFunctionArgs(db: PTsqlite3);
+const
+  counts: array[0..3] of i32 = (33, 128, 256, 1000);
+var
+  args, sql, label_: AnsiString;
+  n, rc: i32;
+  stmt: Pointer;
+
+  function Arguments(count: i32; const last: AnsiString): AnsiString;
+  var
+    i: i32;
+  begin
+    Result := '';
+    for i := 1 to count - 1 do Result := Result + '0,';
+    Result := Result + last;
+  end;
+
+begin
+  ExpectEq(sqlite3_limit(db, SQLITE_LIMIT_FUNCTION_ARG, -1), 1000,
+    'default argument limit');
+  ExpectEq(sqlite3_create_function(db, 'last_arg', 1001, SQLITE_UTF8, nil,
+    @LastArg, nil, nil), SQLITE_MISUSE, 'registration over hard limit');
+  ExpectEq(sqlite3_create_function(db, 'count_args', -1, SQLITE_UTF8, nil,
+    nil, @CountArgsStep, @CountArgsFinal), SQLITE_OK, 'variadic aggregate');
+  ExpectEq(sqlite3_exec(db, 'CREATE TABLE t(x); INSERT INTO t VALUES(7),(9)',
+    nil, nil, nil), SQLITE_OK, 'argument fixture');
+  for n in counts do begin
+    label_ := IntToStr(n) + ' arguments';
+    { Registration uses the compile-time maximum even if this connection
+      has a lower limit for SQL statements. }
+    sqlite3_limit(db, SQLITE_LIMIT_FUNCTION_ARG, n - 1);
+    ExpectEq(sqlite3_create_function(db, 'last_arg', n, SQLITE_UTF8, nil,
+      @LastArg, nil, nil), SQLITE_OK, 'register ' + label_);
+    { A column after 32 constant arguments must still vary per row. }
+    args := Arguments(n, 'x');
+    sql := 'SELECT sum(last_arg(' + args + ')), count_args(' + args + ') FROM t';
+    rc := sqlite3_prepare_v2(db, PAnsiChar(sql), -1, @stmt, nil);
+    ExpectEq(rc, SQLITE_ERROR, 'lowered limit rejects ' + label_);
+    sqlite3_finalize(stmt);
+    ExpectEq(sqlite3_limit(db, SQLITE_LIMIT_FUNCTION_ARG, n), n - 1,
+      'raise limit to ' + label_);
+    rc := sqlite3_prepare_v2(db, PAnsiChar(sql), -1, @stmt, nil);
+    ExpectEq(rc, SQLITE_OK, 'prepare ' + label_);
+    if rc = SQLITE_OK then begin
+      ExpectEq(sqlite3_step(stmt), SQLITE_ROW, 'execute ' + label_);
+      ExpectEq(sqlite3_column_int(stmt, 0), 16, 'scalar ' + label_);
+      ExpectEq(sqlite3_column_int(stmt, 1), 2*n, 'aggregate ' + label_);
+      sqlite3_finalize(stmt);
+    end;
+  end;
+  sqlite3_limit(db, SQLITE_LIMIT_FUNCTION_ARG, 1001);
+  ExpectEq(sqlite3_limit(db, SQLITE_LIMIT_FUNCTION_ARG, -1), 1000,
+    'hard argument limit');
+  sql := 'SELECT count_args(' + Arguments(1001, '0') + ')';
+  rc := sqlite3_prepare_v2(db, PAnsiChar(sql), -1, @stmt, nil);
+  ExpectEq(rc, SQLITE_ERROR, '1001 arguments rejected');
+  Expect(AnsiString(sqlite3_errmsg(db)) = 'too many arguments on function count_args',
+    'over-limit error message');
+  sqlite3_finalize(stmt);
+end;
+
 var
   db:  PTsqlite3;
   rc:  i32;
@@ -87,6 +171,8 @@ begin
   rc := sqlite3_create_function(db, 'myfunc', -2, SQLITE_UTF8, nil,
           @DummySFunc, nil, nil);
   ExpectEq(rc, SQLITE_MISUSE, 'T3 create_function bad nArg');
+
+  TestFunctionArgs(db);
 
   { Re-registering with v2 + xDestroy: prior call had no destructor. }
   rc := sqlite3_create_function_v2(db, 'myfunc', 1, SQLITE_UTF8, nil,
