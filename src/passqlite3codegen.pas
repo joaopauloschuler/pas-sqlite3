@@ -71735,6 +71735,8 @@ begin
   Inc(dt.yr, x);
   Dec(dt.mo, x * 12);
   computeFloor(dt);
+  dt.validJD := False;
+  dt.rawS := False;
   Result := Ord((dt.yr < -4713) or (dt.yr > 9999));
 end;
 
@@ -71902,12 +71904,36 @@ begin
             - dt.tz * 60000;
 end;
 
+{ date.c:260..298 — consume a pending timezone only when JD is needed.
+  parseYyyyMmDd calls this for a nonzero offset. A time without a date
+  leaves it to the first modifier that needs JD, or the end of isDate. }
+procedure computeJD(var dt: TDateTime2);
+var
+  iJD: i64;
+begin
+  if dt.validJD then Exit;
+  if dt.rawS or (dt.yr < -4713) or (dt.yr > 9999) then begin
+    FillChar(dt, SizeOf(dt), 0);
+    dt.isError := True;
+    Exit;
+  end;
+  iJD := Round(toJulianDay(dt.yr, dt.mo, dt.dy, 0, 0, 0.0) * 86400000.0)
+         + dateTimeMillis(dt);
+  dt.jd := Double(iJD) / 86400000.0;
+  dt.validJD := True;
+  if dt.tz <> 0 then begin
+    fromJulianDay(dt.jd, dt.yr, dt.mo, dt.dy, dt.hr, dt.mi, dt.s);
+    dt.tz := 0;
+    dt.isUtc := 1;
+    dt.isLocal := 0;
+  end;
+end;
+
 { date.c:parseYyyyMmDd and parseDateOrTime. }
 function parseDateTime(pCtx: Psqlite3_context; zStr: PAnsiChar;
   var dt: TDateTime2): Boolean;
 var
   zDate: PAnsiChar;
-  iJD: i64;
   rJD: Double;
 begin
   Result := False;
@@ -71964,19 +71990,11 @@ begin
     if (zDate^ <> #0) and (parseHhMmSs(zDate, dt) <> 0) then Exit;
     if zStr^ = '-' then dt.yr := -dt.yr;
     computeFloor(dt);
+    if dt.tz <> 0 then computeJD(dt);
   end else begin
     if parseHhMmSs(zStr, dt) <> 0 then Exit;
     dt.yr := 2000; dt.mo := 1; dt.dy := 1;
   end;
-  iJD := Round(toJulianDay(dt.yr, dt.mo, dt.dy, 0, 0, 0.0) * 86400000.0)
-         + dateTimeMillis(dt);
-  dt.jd := Double(iJD) / 86400000.0;
-  if dt.tz <> 0 then begin
-    fromJulianDay(dt.jd, dt.yr, dt.mo, dt.dy, dt.hr, dt.mi, dt.s);
-    dt.tz := 0;
-    dt.isUtc := 1;
-  end;
-  dt.validJD := True;
   Result := True;
 end;
 
@@ -72048,10 +72066,7 @@ var
   iYearDiff: i32;
   x: TDateTime2;
 begin
-  if not dt.validJD then begin
-    dt.jd := toJulianDay(dt.yr, dt.mo, dt.dy, dt.hr, dt.mi, dt.s);
-    dt.validJD := True;
-  end;
+  computeJD(dt);
   iJD := Round(dt.jd * 86400000.0);
   if (iJD < 210866760000000) or (iJD > 213014145600000) then begin
     { year out of range; substitute an equivalent year per date.c:626..634 }
@@ -72076,9 +72091,9 @@ begin
   dt.hr := tm.tm_hour;
   dt.mi := tm.tm_min;
   dt.s := tm.tm_sec + (iJD mod 1000) * 0.001;
-  dt.jd := toJulianDay(dt.yr, dt.mo, dt.dy, dt.hr, dt.mi, dt.s);
-  dt.validJD := True;
+  dt.validJD := False;
   dt.rawS := False;
+  dt.tz := 0;
   dt.isError := False;
   Result := SQLITE_OK;
 end;
@@ -72091,10 +72106,7 @@ var
   cnt: i32;
   nx: TDateTime2;
 begin
-  if not dt.validJD then begin
-    dt.jd := toJulianDay(dt.yr, dt.mo, dt.dy, dt.hr, dt.mi, dt.s);
-    dt.validJD := True;
-  end;
+  computeJD(dt);
   { iOrig is unix-epoch ms representation of dt's instant. }
   iOrig := Round((dt.jd - Double(2440587.5)) * Double(86400000.0));
   iGuess := iOrig;
@@ -72107,6 +72119,7 @@ begin
     nx.validJD := True;
     Result := toLocaltimeDT(nx, pCtx);
     if Result <> SQLITE_OK then Exit;
+    computeJD(nx);
     iErr := Round((nx.jd - Double(2440587.5)) * Double(86400000.0)) - iOrig;
     Inc(cnt);
   until (iErr = 0) or (cnt > 3);
@@ -72134,6 +72147,7 @@ begin
   if zMod = nil then Exit;
 
   if sqlite3_strnicmp(zMod, 'start of ', 9) = 0 then begin
+    if dt.rawS and not dt.validJD then Exit;
     unit_ := zMod + 9;
     if sqlite3StrICmp(unit_, 'day') = 0 then begin
       dt.hr := 0; dt.mi := 0; dt.s := 0;
@@ -72143,8 +72157,9 @@ begin
       dt.mo := 1; dt.dy := 1; dt.hr := 0; dt.mi := 0; dt.s := 0;
     end else
       Exit;
-    dt.jd := toJulianDay(dt.yr, dt.mo, dt.dy, dt.hr, dt.mi, dt.s);
-    dt.validJD := True;
+    dt.tz := 0;
+    dt.rawS := False;
+    dt.validJD := False;
     Result := True;
     Exit;
   end;
@@ -72157,6 +72172,10 @@ begin
     if (r < 0.0) or (r >= 7.0) then Exit;
     iVal := Trunc(r);
     if r <> iVal then Exit;
+    dt.tz := 0;
+    dt.rawS := False;
+    dt.validJD := False;
+    computeJD(dt);
     { Z = current weekday in 0..6; (jd + 1.5) at midnight = JD_noon + 1
       so Trunc(jd + 1.5) mod 7 yields the same value as
       ((iJD + 129600000)/86400000) % 7 in the C reference. }
@@ -72172,12 +72191,14 @@ begin
   { date.c:762..782 — both modifiers normalize the calendar fields.
     Only "ceiling" clears nFloor. }
   if sqlite3StrICmp(zMod, 'ceiling') = 0 then begin
+    computeJD(dt);
     fromJulianDay(dt.jd, dt.yr, dt.mo, dt.dy, dt.hr, dt.mi, dt.s);
     dt.nFloor := 0;
     Result := True; Exit;
   end;
 
   if sqlite3StrICmp(zMod, 'floor') = 0 then begin
+    computeJD(dt);
     dt.jd := dt.jd - dt.nFloor;
     fromJulianDay(dt.jd, dt.yr, dt.mo, dt.dy, dt.hr, dt.mi, dt.s);
     Result := True; Exit;
@@ -72265,9 +72286,6 @@ begin
     Result := True; Exit;
   end;
 
-  { computeJD rejects raw numbers outside the Julian-day range. }
-  if not dt.validJD then Exit;
-
   { date.c:972..1016 — signed YYYY-MM-DD or YYYYY-MM-DD, optionally
     followed by the same time offset accepted on its own. }
   zTime := zMod;
@@ -72288,7 +72306,8 @@ begin
         dadd := -dadd;
       end;
       if shiftCalendar(dt, iVal, nUnit) <> 0 then Exit;
-      dt.jd := toJulianDay(dt.yr, dt.mo, dt.dy, dt.hr, dt.mi, dt.s) + dadd;
+      computeJD(dt);
+      dt.jd := dt.jd + dadd;
       fromJulianDay(dt.jd, dt.yr, dt.mo, dt.dy, dt.hr, dt.mi, dt.s);
       dt.validJD := True;
       zTime := zMod + i + 6;
@@ -72306,6 +72325,7 @@ begin
     if parseHhMmSs(zTime, tx) <> 0 then Exit;
     offsetMs := (86400000 + dateTimeMillis(tx)) mod 86400000;
     if zMod^ = '-' then offsetMs := -offsetMs;
+    computeJD(dt);
     dt.jd := Double(Round(dt.jd * 86400000.0) + offsetMs) / 86400000.0;
     fromJulianDay(dt.jd, dt.yr, dt.mo, dt.dy, dt.hr, dt.mi, dt.s);
     dt.validJD := True;
@@ -72342,6 +72362,7 @@ begin
 
   rXform := 0.0;  { non-zero only for the month/year arms; gates the
                     fractional-part add (date.c:1067/1078 r-=(int)r; 1083). }
+  computeJD(dt);
   dt.nFloor := 0;
   if (nUnit = 6) and (sqlite3_strnicmp(unit_, 'second', 6) = 0) then begin
     dt.jd := dt.jd + r/86400.0;
@@ -72374,7 +72395,7 @@ begin
     rRounder = r<0 ? -0.5 : +0.5 ms.  e.g. "1.5 months" -> +1 month then
     +0.5*2592000 s = +15 days, giving 2003-10-22 -> 2003-12-07. }
   if rXform <> 0.0 then begin
-    dt.jd := toJulianDay(dt.yr, dt.mo, dt.dy, dt.hr, dt.mi, dt.s);
+    computeJD(dt);
     { C works in integer milliseconds: iJD += (i64)(rFrac*1000*rXform+rRounder).
       Mirror that: truncate the ms add toward zero, then fold into the JD. }
     if r < 0.0 then
@@ -72397,21 +72418,13 @@ end;
   0 <= iJD <= 464269060799999.  Returns False to signal SQL NULL. }
 function finalizeDate(var dt: TDateTime2; noModifiers: Boolean = False): Boolean;
 var
-  Y: i32;
   iJD: Int64;
   th, tmn: i32;
   ts: Double;
 begin
   Result := False;
+  computeJD(dt);
   if dt.isError then Exit;
-  { computeJD (date.c:263) returns early when validJD is already set, so the
-    Y-range / rawS error only fires when the value has NOT yet resolved to a
-    julian day.  A leftover raw number that landed in JD range (validJD=True,
-    rawS still 1) is therefore accepted — matching datetime(2459607.05). }
-  if not dt.validJD then begin
-    Y := dt.yr;
-    if dt.rawS or (Y < -4713) or (Y > 9999) then Exit;
-  end;
   iJD := Round(dt.jd * 86400000.0);
   if (iJD < 0) or (iJD > Int64(464269060799999)) then Exit;
   { date.c:isDate — after computeJD, a single-argument (no-modifier) YYYY-MM-DD
@@ -72667,6 +72680,9 @@ begin
     if (argc > 1) and (not applyModifiers(pCtx, argc, 1, argv, dt)) then begin
       if pCtx^.isError = 0 then sqlite3_result_null(pCtx); Exit;
     end;
+    if not finalizeDate(dt, argc = 1) then begin
+      sqlite3_result_null(pCtx); Exit;
+    end;
     jd := dt.jd;
   end;
   iJD := Round(jd * 86400000.0);
@@ -72911,11 +72927,11 @@ const
 begin
   if argc < 2 then begin sqlite3_result_null(pCtx); Exit; end;
   z := sqlite3_value_text(Psqlite3_value(argv^));
-  if (z = nil) or not parseDateTime(pCtx, z, d1) then begin
+  if (z = nil) or not parseDateTime(pCtx, z, d1) or not finalizeDate(d1, True) then begin
     if pCtx^.isError = 0 then sqlite3_result_null(pCtx); Exit;
   end;
   z := sqlite3_value_text(Psqlite3_value((argv+1)^));
-  if (z = nil) or not parseDateTime(pCtx, z, d2) then begin
+  if (z = nil) or not parseDateTime(pCtx, z, d2) or not finalizeDate(d2, True) then begin
     if pCtx^.isError = 0 then sqlite3_result_null(pCtx); Exit;
   end;
   if d1.jd >= d2.jd then begin
