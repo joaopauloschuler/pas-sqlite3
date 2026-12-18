@@ -15371,7 +15371,10 @@ var
     items := ExprListItems(pList);
     for i := 0 to pList^.nExpr - 1 do
     begin
-      if items[i].u.x.iOrderByCol <> 0 then Continue;
+      { resolve.c:1818 — a result position belongs to the current SELECT.
+        Clear it before the alias, integer and expression passes. A window
+        rewrite moves GROUP BY to a subquery with a different result list. }
+      items[i].u.x.iOrderByCol := 0;
       pE2 := sqlite3ExprSkipCollateAndLikely(items[i].pExpr);
       if pE2 = nil then Continue;
       if forGroupBy and (pE2^.op = TK_ID) and (pE2^.u.zToken <> nil)
