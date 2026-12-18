@@ -49,33 +49,28 @@ var
   db: PTsqlite3;
   failures: i32 = 0;
 
-{ ExpectError: prepare or step must fail (rc <> OK and <> ROW/DONE). }
-procedure ExpectError(const label_, sql: AnsiString);
+{ Invalid aggregate use must fail during preparation, before any write. }
+procedure ExpectError(const label_, sql, want: AnsiString);
 var
   pStmt: PVdbe;
   pTail: PAnsiChar;
   rcs: i32;
-  errored: Boolean;
+  msg: AnsiString;
 begin
   pStmt := nil;
   pTail := nil;
-  errored := False;
   rcs := sqlite3_prepare_v2(db, PAnsiChar(sql), -1, @pStmt, @pTail);
-  if rcs <> SQLITE_OK then errored := True;
-  if pStmt <> nil then begin
-    repeat
-      rcs := sqlite3_step(pStmt);
-      if (rcs <> SQLITE_ROW) and (rcs <> SQLITE_DONE) then errored := True;
-    until (rcs <> SQLITE_ROW);
-    sqlite3_finalize(pStmt);
-  end;
-  if errored then
-    WriteLn('PASS  ', label_, ' (rejected as expected)')
+  msg := AnsiString(sqlite3_errmsg(db));
+  if (rcs = SQLITE_ERROR) and (pStmt = nil) and (msg = want) then
+    WriteLn('PASS  ', label_, ' -> ', msg)
   else begin
-    WriteLn('FAIL  ', label_, ' (expected error, statement succeeded)');
+    WriteLn('FAIL  ', label_, ' (prepare rc=', rcs, ')');
     WriteLn('      sql:  ', sql);
+    WriteLn('      want: ', want);
+    WriteLn('      got:  ', msg);
     Inc(failures);
   end;
+  if pStmt <> nil then sqlite3_finalize(pStmt);
 end;
 
 begin
@@ -130,7 +125,8 @@ begin
 
   { --- bug.74: HAVING on non-aggregate must error --- }
   ExpectError('T10 HAVING on non-aggregate, no GROUP BY',
-              'SELECT grp FROM g HAVING grp = ''a''');
+              'SELECT grp FROM g HAVING grp = ''a''',
+              'HAVING clause on a non-aggregate query');
 
   { 9.4.divbug.97.d — without FROM, WHERE filters the implicit input
     row and HAVING filters the finalized aggregate result. }
@@ -174,6 +170,50 @@ begin
   RjRunDdl(db, 'INSERT INTO dst SELECT 2 UNION ALL SELECT 1 WHERE 0');
   RjExpect(db, 'T24 INSERT honors WHERE in a UNION ALL arm',
            'SELECT v FROM dst', '2', failures);
+
+  { window1-68.0. An ordinary aggregate in the final ORDER BY requires
+    GROUP BY or an aggregate in the result list. }
+  RjRunDdl(db, 'DELETE FROM dst');
+  ExpectError('T25 window sum with aggregate ORDER BY',
+              'INSERT INTO dst SELECT sum(val) OVER () FROM g ORDER BY count(val)',
+              'misuse of aggregate: count()');
+  ExpectError('T26 row_number with aggregate ORDER BY',
+              'INSERT INTO dst SELECT row_number() OVER () FROM g ORDER BY sum(val)',
+              'misuse of aggregate: sum()');
+  RjExpect(db, 'T27 rejected window inserts leave dst empty',
+           'SELECT count(*) FROM dst', '0', failures);
+  ExpectError('T28 aggregate in window used only in ORDER BY',
+              'SELECT row_number() OVER () FROM g ORDER BY count(val) OVER (ORDER BY sum(val))',
+              'misuse of aggregate: sum()');
+  RjExpect(db, 'T29 window in ORDER BY',
+           'SELECT sum(val) OVER () FROM g ORDER BY count(val) OVER ()',
+           '133;133;133;133;133', failures);
+  RjExpect(db, 'T30 aggregate in the result window specification',
+           'SELECT row_number() OVER (ORDER BY sum(val)) FROM g ORDER BY count(*)',
+           '1', failures);
+  RjExpect(db, 'T31 window and ordinary aggregate',
+           'SELECT row_number() OVER (),sum(val) FROM g ORDER BY count(*)',
+           '1|133', failures);
+  RjExpect(db, 'T32 grouped window with aggregate ORDER BY',
+           'SELECT row_number() OVER (ORDER BY grp) FROM g GROUP BY grp ORDER BY sum(val) DESC',
+           '3;2;1', failures);
+  RjExpect(db, 'T33 scalar subquery before an ordinary aggregate',
+           'SELECT (SELECT 1),sum(val) FROM g', '1|133', failures);
+  ExpectError('T34 HAVING alone cannot make an aggregate query',
+              'SELECT 1 HAVING count(*)', 'HAVING clause on a non-aggregate query');
+  ExpectError('T35 window alone cannot qualify HAVING',
+              'SELECT sum(val) OVER () FROM g HAVING count(*)',
+              'HAVING clause on a non-aggregate query');
+  { window1-75.1. The inner count refers to the outer query. }
+  ExpectError('T36 aggregate argument with an outer aggregate',
+              'SELECT count((SELECT count(g.val) ORDER BY sum(0) OVER (PARTITION BY 0))) FROM g',
+              'misuse of aggregate: count()');
+  ExpectError('T37 FILTER without OVER is an ordinary aggregate',
+              'SELECT row_number() OVER () FROM g ORDER BY sum(val) FILTER (WHERE val>1)',
+              'misuse of aggregate: sum()');
+  RjExpect(db, 'T38 ORDER BY subquery has its own aggregate scope',
+           'SELECT sum(val) OVER () FROM g ORDER BY (SELECT count(*) FROM g)',
+           '133;133;133;133;133', failures);
 
   sqlite3_close(db);
 

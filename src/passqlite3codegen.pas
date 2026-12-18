@@ -6029,6 +6029,21 @@ begin
   Result := rReg;
 end;
 
+{ expr.c:5320 and window.c:945 share the diagnostic. Only the former
+  uses %#T and records the expression offset. }
+procedure reportAggregateMisuse(pParse: PParse; pExpr: PExpr);
+var
+  zMsg: PAnsiChar;
+begin
+  if ExprHasProperty(pExpr, EP_IntValue) or (pExpr^.u.zToken = nil) then
+    sqlite3ErrorMsg(pParse, 'misuse of aggregate: ()')
+  else
+  begin
+    zMsg := sqlite3MPrintf(pParse^.db, 'misuse of aggregate: %s()', [pExpr^.u.zToken]);
+    sqlite3ErrorMsg(pParse, zMsg);
+    sqlite3DbFree(pParse^.db, zMsg);
+  end;
+end;
 
 function sqlite3ExprCodeTarget(pParse: PParse; pExpr: PExpr;
   target: i32): i32;
@@ -6858,17 +6873,8 @@ begin
         if (pExpr^.pAggInfo = nil) or (pExpr^.iAgg < 0)
            or (pExpr^.iAgg >= pExpr^.pAggInfo^.nFunc) then
         begin
-          { expr.c:5320 — "misuse of aggregate: %#T()" with pExpr.
-            %#T reads pExpr^.u.zToken (function name).  Synthesise the
-            same text via %s since the Pas %T port doesn't carry the
-            alt-form Expr-deref branch yet.  EP_IntValue guard mirrors
-            the assert above the C call. }
-          if ExprHasProperty(pExpr, EP_IntValue) or (pExpr^.u.zToken = nil) then
-            sqlite3ErrorMsg(pParse, sqlite3MPrintf(pParse^.db,
-              'misuse of aggregate: ()', []))
-          else
-            sqlite3ErrorMsg(pParse, sqlite3MPrintf(pParse^.db,
-              'misuse of aggregate: %s()', [pExpr^.u.zToken]));
+          reportAggregateMisuse(pParse, pExpr);
+          sqlite3RecordErrorOffsetOfExpr(pParse^.db, pExpr);
           sqlite3VdbeAddOp2(v, OP_Null, 0, target);
           done := True;
         end
@@ -11228,6 +11234,56 @@ begin
     pSel := pSel^.pPrior;
   end;
 end;
+
+{ resolve.c:1314..1353. OVER leaves a function as TK_FUNCTION. FILTER
+  without OVER still denotes an ordinary aggregate. The Pascal resolver
+  defers the conversion to TK_AGG_FUNCTION, so classification and marking
+  must apply the same FuncDef test. }
+function isOrdinaryAggregate(pParse: PParse; pExpr: PExpr): Boolean;
+var
+  db: PTsqlite3;
+  pDef: PTFuncDef;
+  n: i32;
+begin
+  if (pExpr^.op <> TK_FUNCTION) or (pExpr^.u.zToken = nil)
+     or exprIsWindowFunc(pExpr) then Exit(False);
+  n := 0;
+  if ExprUseXList(pExpr) and (pExpr^.x.pList <> nil) then
+    n := pExpr^.x.pList^.nExpr;
+  db := pParse^.db;
+  pDef := sqlite3FindFunction(db, pExpr^.u.zToken, n, db^.enc, 0);
+  if (pDef = nil) and (n <> 0) then
+    pDef := sqlite3FindFunction(db, pExpr^.u.zToken, -1, db^.enc, 0);
+  Result := (pDef <> nil) and Assigned(pDef^.xFinalize);
+end;
+
+function exprNodeHasAggFunc(pWalker: PWalker; pExpr: PExpr): i32; cdecl;
+begin
+  { A resolved aggregate with non-zero op2 belongs to an outer SELECT.
+    Keep walking window arguments and specifications for local aggregates. }
+  if ((pExpr^.op = TK_AGG_FUNCTION) and (pExpr^.op2 = 0))
+     or isOrdinaryAggregate(pWalker^.pParse, pExpr) then Exit(WRC_Abort);
+  Result := WRC_Continue;
+end;
+
+function selectListHasAggregate(pParse: PParse; pSel: PSelect): Boolean;
+var
+  w: TWalker;
+begin
+  FillChar(w, SizeOf(w), 0);
+  w.pParse := pParse;
+  w.xExprCallback := @exprNodeHasAggFunc;
+  { Skip nested SELECT scopes and continue with subsequent result columns. }
+  Result := sqlite3WalkExprList(@w, pSel^.pEList) = WRC_Abort;
+end;
+
+function selectIsAggregate(pParse: PParse; pSel: PSelect): Boolean;
+begin
+  Result := ((pSel^.selFlags and SF_Aggregate) <> 0)
+         or (pSel^.pGroupBy <> nil) or selectListHasAggregate(pParse, pSel);
+end;
+
+procedure markAggregateInExprList(pParse: PParse; pList: PExprList); forward;
 
 procedure sqlite3ResolveSelectNames(pParse: PParse; p: PSelect;
   pOuterNC: PNameContext);
@@ -15664,97 +15720,6 @@ var
     end;
   end;
 
-  { SelectIsAggregate — true if the SELECT is an aggregate query: it has
-    a GROUP BY clause, or its result-set / HAVING expressions contain an
-    aggregate function call.  Mirrors the SF_Aggregate decision made by
-    resolve.c:1956..1967 (pGroupBy || NC_HasAgg); the pas resolver does
-    not track NC_HasAgg so it is re-derived here from the expression
-    tree, the same way selectMarkAggregate does later. }
-  function SelectIsAggregate(pSel: PSelect): Boolean;
-  var
-    items: PExprListItem;
-    i:     i32;
-  begin
-    Result := True;
-    if pSel^.pGroupBy <> nil then Exit;
-    if (pSel^.pHaving <> nil)
-       and (ExprIsOrContainsAggregate(pSel^.pHaving) = 1) then Exit;
-    if pSel^.pEList <> nil then
-    begin
-      items := ExprListItems(pSel^.pEList);
-      for i := 0 to pSel^.pEList^.nExpr - 1 do
-        if ExprIsOrContainsAggregate(items[i].pExpr) = 1 then Exit;
-    end;
-    Result := False;
-  end;
-
-  { RewriteOrderByAggToAggFunc — for a non-aggregate query, mirror
-    resolve.c:1330 (pExpr->op = TK_AGG_FUNCTION) on aggregate-function
-    TK_FUNCTION nodes that appear in ORDER BY.  In C, ORDER BY is
-    resolved with NC_AllowAgg set, so `ORDER BY min(f1)` becomes a
-    TK_AGG_FUNCTION node whose pAggInfo is left NULL (the query is not
-    aggregate, so sqlite3ExprAnalyzeAggregates never wires it).  Codegen
-    then hits the TK_AGG_FUNCTION misuse arm (expr.c:5320) and raises
-    "misuse of aggregate: min()".  Without this rewrite the pas codegen
-    would code `min` as a scalar OP_Function and crash at run time when
-    minStep calls sqlite3_aggregate_context (9.4.divbug.1). }
-  procedure RewriteAggToAggFunc(pX: PExpr); forward;
-
-  procedure RewriteAggToAggFuncList(pList: PExprList);
-  var
-    items: PExprListItem;
-    i:     i32;
-  begin
-    if pList = nil then Exit;
-    items := ExprListItems(pList);
-    for i := 0 to pList^.nExpr - 1 do
-      RewriteAggToAggFunc(items[i].pExpr);
-  end;
-
-  procedure RewriteAggToAggFunc(pX: PExpr);
-  var
-    pDef: PTFuncDef;
-    n:    i32;
-  begin
-    if pX = nil then Exit;
-    if (pX^.op = TK_FUNCTION) and (pX^.u.zToken <> nil)
-       { Don't rewrite a window-function call (EP_WinFunc + non-FILTER
-         carrier) — resolve.c:1314 keeps op = TK_FUNCTION on the window
-         arm so sqlite3WindowRewrite + disallowAggregatesInOrderByCb don't
-         misfire (wherelimit2-6.1). }
-       and not (((pX^.flags and EP_WinFunc) <> 0)
-                and (pX^.y.pWin <> nil)
-                and (pX^.y.pWin^.eFrmType <> TK_FILTER)) then
-    begin
-      if ExprUseXList(pX) and (pX^.x.pList <> nil) then
-        n := pX^.x.pList^.nExpr
-      else
-        n := 0;
-      pDef := sqlite3FindFunction(pParse^.db, pX^.u.zToken, n,
-                                  pParse^.db^.enc, 0);
-      if (pDef = nil) and (n <> 0) then
-        pDef := sqlite3FindFunction(pParse^.db, pX^.u.zToken, -1,
-                                    pParse^.db^.enc, 0);
-      if (pDef <> nil) and Assigned(pDef^.xFinalize) then
-      begin
-        pX^.op  := TK_AGG_FUNCTION;
-        pX^.op2 := 0;
-      end;
-    end;
-    if not ExprHasProperty(pX, EP_TokenOnly or EP_Leaf) then
-    begin
-      RewriteAggToAggFunc(pX^.pLeft);
-      RewriteAggToAggFunc(pX^.pRight);
-      if not ExprHasProperty(pX, EP_xIsSelect) then
-        RewriteAggToAggFuncList(pX^.x.pList);
-    end;
-  end;
-
-  procedure RewriteOrderByAggToAggFunc(pList: PExprList);
-  begin
-    RewriteAggToAggFuncList(pList);
-  end;
-
   { 9.4.divbug.70.c — port of resolve.c:1245..1265 misuse detection for
     aggregates nested inside aggregate-function argument lists.  C clears
     NC_AllowAgg before resolving an aggregate's args; the pas resolver
@@ -15900,6 +15865,7 @@ var
   pSavedWith: PWith;
   isCompound: Boolean;
   deferOB:    Boolean;
+  isAgg:      Boolean;
   i_:         i32;          { 9.4.divbug.30 — ORDER BY alias walk index }
   items_:     PExprListItem; { 9.4.divbug.30 — ORDER BY alias walk items }
   pWinDef:    PWindow;       { altertab3-1.x — IN_RENAME_OBJECT window-def resolve }
@@ -15955,6 +15921,15 @@ begin
     function call that contains a nested aggregate in its argument list. }
   if pParse^.nErr = 0 then
     CheckNestedAggInList(p^.pEList);
+  { resolve.c:1956..1985. Decide before resolving HAVING, WHERE or ORDER BY.
+    An aggregate only in one of these clauses cannot qualify the SELECT. }
+  if pParse^.nErr <> 0 then Break;
+  isAgg := selectIsAggregate(pParse, p);
+  if (p^.pHaving <> nil) and not isAgg then
+  begin
+    sqlite3ErrorMsg(pParse, 'HAVING clause on a non-aggregate query');
+    Break;
+  end;
   { resolve.c:2001..2012 — under IN_RENAME_OBJECT only, resolve the
     ORDER BY and PARTITION BY expression lists of every WINDOW definition
     on this SELECT (Select->pWinDefn).  Normal name resolution works on
@@ -16013,7 +15988,7 @@ begin
     (tkt1514-1.1 / tkt3508-1.1); in a non-aggregate query emit
     "misuse of aggregate function NAME()" directly (select1-2.x). }
   if (pParse^.nErr = 0) and (p^.pWhere <> nil) then
-    MarkOrRejectAggInWhere(p^.pWhere, SelectIsAggregate(p));
+    MarkOrRejectAggInWhere(p^.pWhere, isAgg);
   { 9.4.divbug.72 — vector-size consistency check on the WHERE clause.
     Mirrors resolve.c:1420..1453's per-step comparison/BETWEEN check that
     Pas's lean ResolveExpr lacks; without it `WHERE (b,b) <= 1` slips
@@ -16071,8 +16046,8 @@ begin
     (expr.c:5320) raises "misuse of aggregate: <name>()" instead of
     coding a scalar OP_Function that crashes minStep at run time. }
   if (p^.pOrderBy <> nil) and (not deferOB) and (pParse^.nErr = 0)
-     and (not SelectIsAggregate(p)) then
-    RewriteOrderByAggToAggFunc(p^.pOrderBy);
+     and (not isAgg) then
+    markAggregateInExprList(pParse, p^.pOrderBy);
 
   { Integer-arm tagging + structural-compare match + alias rewrite for
     ORDER BY / GROUP BY (resolve.c:1793..1834).  The structural-compare
@@ -17050,10 +17025,7 @@ begin
   Result := 1;
 end;
 
-{ selectEListHasWinFunc — return True when any expression in pList carries a
-  window function (EP_WinFunc).  Used by pushDownWhereTerms to route a pushed
-  WHERE term to the subquery's pWhere (not pHaving) for window queries, which
-  C never tags SF_Aggregate (resolve.c sets NC_HasWin instead of NC_HasAgg). }
+{ Recover an unlinked window for the push-down restrictions. }
 function selectEListHasWinFunc(pList: PExprList): Boolean;
 
   function exprHasWin(pE: PExpr): Boolean;
@@ -17127,79 +17099,6 @@ begin
     Result := exprWin(items[i].pExpr);
     if Result <> nil then Exit;
   end;
-end;
-
-{ exprListHasAggFunc — True if any expression in pList contains a genuine
-  aggregate-function call (TK_AGG_FUNCTION).  Used by the window arm to decide
-  whether the window-rewrite sub-SELECT must keep SF_Aggregate so its
-  aggregate-no-GROUP-BY codegen runs (`sum(min(t)) OVER ()`, window4-11.7/11.8).
-  Mirrors the C invariant: pSub keeps SF_Aggregate only when it really holds an
-  aggregate, not when SF_Aggregate was spuriously OR'd from a window func. }
-function exprListHasAggFunc(pList: PExprList): Boolean;
-
-  function exprHasAgg(pE: PExpr): Boolean;
-  var
-    items: PExprListItem;
-    i: i32;
-  begin
-    Result := False;
-    if pE = nil then Exit;
-    { An aggregate whose Expr.op2 (nesting depth) is non-zero was promoted to
-      an ENCLOSING query level (resolve.c:1337..1352 / analyzeAggregate's
-      `walkerDepth==op2` gate); it does NOT belong to *this* sub-SELECT — its
-      accumulator is computed by the outer query and read here as a precomputed
-      value.  Counting it would wrongly mark the window-rewrite sub-SELECT as an
-      aggregate query, so its no-FROM constant row would be coded by the
-      aggregate arm (which emits no SRT_EphemTab row) instead of the no-FROM
-      fast path → empty window source → NULL result.  This is the
-      `UPDATE t2 SET a=(SELECT max(t1.x) OVER(PARTITION BY sum(t1.y))) FROM t1`
-      case (rowvalue-30.2): the sum() partition aggregate is bound to the outer
-      UPDATE-FROM query (op2=1).  Only own-level aggregates (op2=0) count. }
-    if (pE^.op = TK_AGG_FUNCTION) and (pE^.op2 = 0) then
-    begin Result := True; Exit; end;
-    if exprHasAgg(pE^.pLeft) then begin Result := True; Exit; end;
-    if exprHasAgg(pE^.pRight) then begin Result := True; Exit; end;
-    if ((pE^.flags and EP_xIsSelect) = 0)
-       and ExprUseXList(pE) and (pE^.x.pList <> nil) then
-    begin
-      items := ExprListItems(pE^.x.pList);
-      for i := 0 to pE^.x.pList^.nExpr - 1 do
-        if exprHasAgg(items[i].pExpr) then begin Result := True; Exit; end;
-    end;
-  end;
-
-var
-  items: PExprListItem;
-  i: i32;
-begin
-  Result := False;
-  if pList = nil then Exit;
-  items := ExprListItems(pList);
-  for i := 0 to pList^.nExpr - 1 do
-    if exprHasAgg(items[i].pExpr) then begin Result := True; Exit; end;
-end;
-
-function exprNodeHasAggFunc(pWalker: PWalker; pExpr: PExpr): i32; cdecl; forward;
-
-{ resolve.c:1314..1353 distinguishes OVER from an aggregate at this level.
-  Keep walking the arguments and window specification, which may themselves
-  contain aggregates. A FILTER without OVER is an ordinary aggregate. }
-function windowAggregateCheck(pWalker: PWalker; pExpr: PExpr): i32; cdecl;
-begin
-  if exprIsWindowFunc(pExpr) then Exit(WRC_Continue);
-  if (pExpr^.op = TK_AGG_FUNCTION) and (pExpr^.op2 = 0) then Exit(WRC_Abort);
-  Result := exprNodeHasAggFunc(pWalker, pExpr);
-end;
-
-function selectListHasAggregate(pParse: PParse; pSel: PSelect): Boolean;
-var
-  w: TWalker;
-begin
-  FillChar(w, SizeOf(w), 0);
-  w.pParse := pParse;
-  w.xExprCallback := @windowAggregateCheck;
-  { Leave xSelectCallback unset to exclude nested SELECT scopes. }
-  Result := sqlite3WalkExprList(@w, pSel^.pEList) = WRC_Abort;
 end;
 
 { pushDownWhereTerms — port of select.c:5125..5286.  Try to copy constant
@@ -17358,12 +17257,9 @@ begin
         Dec(nChng);
         Break;
       end;
-      { resolve.c:1961, select.c:5277. GROUP BY or an aggregate in the
-        result set requires HAVING, even with windows. selectMarkAggregate
-        also marks pure windows SF_Aggregate because they have xFinalize. }
-      if ((pSubq^.selFlags and SF_Aggregate) <> 0)
-         and ((pSubq^.pGroupBy <> nil) or not selectEListHasWinFunc(pSubq^.pEList)
-              or selectListHasAggregate(pParse, pSubq)) then
+      { select.c:5277. A pushed predicate filters aggregate results in
+        HAVING, including those used as inputs to a window function. }
+      if (pSubq^.selFlags and SF_Aggregate) <> 0 then
         pSubq^.pHaving := sqlite3ExprAnd(pParse, pSubq^.pHaving, pNew)
       else
         pSubq^.pWhere  := sqlite3ExprAnd(pParse, pSubq^.pWhere, pNew);
@@ -36015,41 +35911,10 @@ begin
   Result := eRet;
 end;
 
-{ markAggregateExprNode — Walker callback that rewrites TK_FUNCTION
-  nodes whose resolved FuncDef carries xFinalize (aggregate) to
-  TK_AGG_FUNCTION.  Pas's resolver does not do this rewrite today
-  (selectMarkAggregate only sets the SF_Aggregate flag), so the agg
-  codegen path runs this pre-analyzeAggList to give analyzeAggregate
-  TK_AGG_FUNCTION nodes to walk. }
 function markAggregateExprNode(pWalker: PWalker; pExpr: PExpr): i32; cdecl;
-var
-  pDef: PTFuncDef;
-  db:   PTsqlite3;
-  n:    i32;
 begin
-  if (pExpr^.op = TK_FUNCTION) and (pExpr^.u.zToken <> nil)
-     { Don't rewrite window functions to TK_AGG_FUNCTION — resolve.c:1314
-       routes EP_WinFunc/pWin expressions through the window arm
-       (sqlite3WindowLink) and leaves op = TK_FUNCTION so
-       sqlite3WindowRewrite + disallowAggregatesInOrderByCb (window.c:942)
-       don't misfire "misuse of aggregate" on `ORDER BY rank()OVER()` etc.
-       (wherelimit2-6.1).  TK_FILTER eFrmType is the FILTER-only carrier
-       on a plain aggregate, which DOES need the rewrite. }
-     and not (((pExpr^.flags and EP_WinFunc) <> 0)
-              and (pExpr^.y.pWin <> nil)
-              and (pExpr^.y.pWin^.eFrmType <> TK_FILTER)) then
-  begin
-    if ExprUseXList(pExpr) and (pExpr^.x.pList <> nil) then
-      n := pExpr^.x.pList^.nExpr
-    else
-      n := 0;
-    db := pWalker^.pParse^.db;
-    pDef := sqlite3FindFunction(db, pExpr^.u.zToken, n, db^.enc, 0);
-    if (pDef = nil) and (n <> 0) then
-      pDef := sqlite3FindFunction(db, pExpr^.u.zToken, -1, db^.enc, 0);
-    if (pDef <> nil) and Assigned(pDef^.xFinalize) then
-      pExpr^.op := TK_AGG_FUNCTION;
-  end;
+  if isOrdinaryAggregate(pWalker^.pParse, pExpr) then
+    pExpr^.op := TK_AGG_FUNCTION;
   Result := WRC_Continue;
 end;
 
@@ -36853,57 +36718,13 @@ begin
   pWalker^.xSelectCallback := @sqlite3SelectWalkNoop;
 end;
 
-{ exprNodeHasAggFunc — Walker callback that sets w.eCode := 1 the first
-  time it sees a TK_FUNCTION whose resolved FuncDef is an aggregate
-  (xFinalize<>nil), then aborts.  Used by selectMarkAggregate below to
-  set SF_Aggregate on SELECTs that contain aggregate calls in their
-  result list — the C resolver does this in resolve.c:resolveExprStep,
-  not yet ported.  Without this flag the WHERE-loop branch of
-  sqlite3Select would code the aggregate FuncDef as a scalar
-  OP_Function, which crashes at runtime (xSFunc points to a step
-  routine that requires an aggregate context). }
-function exprNodeHasAggFunc(pWalker: PWalker; pExpr: PExpr): i32; cdecl;
-var
-  pDef: PTFuncDef;
-  db:   PTsqlite3;
-  n:    i32;
-begin
-  if (pExpr^.op = TK_FUNCTION) and (pExpr^.u.zToken <> nil) then
-  begin
-    if ExprUseXList(pExpr) and (pExpr^.x.pList <> nil) then
-      n := pExpr^.x.pList^.nExpr
-    else
-      n := 0;
-    db := pWalker^.pParse^.db;
-    pDef := sqlite3FindFunction(db, pExpr^.u.zToken, n, db^.enc, 0);
-    if (pDef = nil) and (n <> 0) then
-      pDef := sqlite3FindFunction(db, pExpr^.u.zToken, -1, db^.enc, 0);
-    if (pDef <> nil) and Assigned(pDef^.xFinalize) then
-    begin
-      pWalker^.eCode := 1;
-      Result := WRC_Abort;
-      Exit;
-    end;
-  end;
-  Result := WRC_Continue;
-end;
-
+{ resolve.c:1956..1967. Only GROUP BY and ordinary aggregates from the
+  result list establish an aggregate query. Preserve aggregates already
+  assigned here by an inner SELECT (resolve.c:1337..1352). }
 procedure selectMarkAggregate(pParse: PParse; p: PSelect);
-var
-  w: TWalker;
 begin
   if p = nil then Exit;
-  if (p^.selFlags and SF_Aggregate) <> 0 then Exit;
-  FillChar(w, SizeOf(w), 0);
-  w.eCode           := 0;
-  w.pParse          := pParse;
-  w.xExprCallback   := @exprNodeHasAggFunc;
-  w.xSelectCallback := @sqlite3SelectWalkFail;
-  if p^.pEList <> nil then
-    sqlite3WalkExprList(@w, p^.pEList);
-  if (w.eCode = 0) and (p^.pHaving <> nil) then
-    sqlite3WalkExpr(@w, p^.pHaving);
-  if w.eCode = 1 then
+  if selectIsAggregate(pParse, p) then
     p^.selFlags := p^.selFlags or SF_Aggregate;
 end;
 
@@ -37364,7 +37185,6 @@ var
   iBreakW:      i32;
   regGosubW:    i32;
   pSubSel:      PSelect;
-  selFlagsSavedW: u32;
   { Window outer-ORDER-BY subset gate (6.26) — sorter open + push +
     sort tail.  Mirrors the pushOntoSorter / generateSortTail slice in
     the regular SELECT path. }
@@ -37599,20 +37419,6 @@ begin
     later markAggregateInExprList calls re-run idempotently. }
   if (p^.selFlags and SF_Aggregate) <> 0 then
     markAggregateInExprList(pParse, p^.pEList);
-  { resolve.c:1980..1986 — HAVING without GROUP BY and without any aggregate
-    function is an error.  C raises this during resolveSelectStep; Pas's
-    resolver doesn't track NC_HasAgg, so do the check here after
-    selectMarkAggregate has set SF_Aggregate based on agg funcs in pEList /
-    pHaving.  pGroupBy alone also implies aggregate semantics in C
-    (resolve.c:1961). }
-  if (p^.pHaving <> nil)
-     and (p^.pGroupBy = nil)
-     and ((p^.selFlags and SF_Aggregate) = 0) then
-  begin
-    sqlite3ErrorMsg(pParse, PAnsiChar('HAVING clause on a non-aggregate query'));
-    Result := SQLITE_ERROR;
-    Exit;
-  end;
   { Mirror select.c:7682..7684 — emit OP_ResultRow column names early (BEFORE
     the outer-join strength-reduction / flatten FROM-scan loop below), so that
     a result column that refers directly to a view/sub-query column keeps that
@@ -37914,6 +37720,9 @@ begin
         single-source flatten will absorb (gate mirrors codegen.pas:38324..38359). }
       bWillFlatten := (pSubFC <> nil)
          and (p^.pPrior = nil) and (pTabList^.nSrc = 1)
+         { select.c:4317, restriction (25). Pure windows block flattening
+           even though they have no ordinary aggregate. }
+         and (p^.pWin = nil) and (pSubFC^.pWin = nil)
          and ((p^.selFlags and SF_Aggregate) = 0)
          and (pItem^.pSTab <> nil)
          and ((pSubFC^.selFlags and SF_Aggregate) = 0)
@@ -39997,23 +39806,9 @@ begin
     else
       sqlite3VdbeAddOp2(v, OP_OpenEphemeral, iCsr, 1);
     sqlite3SelectDestInit(@innerDest, SRT_EphemTab, iCsr);
-    { Window-rewrite OR'd SF_Aggregate from outer (window.c:1086) onto pSub.
-      Pas's selectMarkAggregate conflates window funcs into SF_Aggregate, so a
-      PURE window query (e.g. `sum(x) OVER ()`, x a column) leaves pSub with a
-      spurious SF_Aggregate and no real aggregate in its result list — the
-      agg-no-GROUP-BY arm would then wrongly collapse the scan to a single
-      group.  Strip SF_Aggregate for the materialise in that case.  BUT when
-      pSub genuinely holds an aggregate (a window function whose argument is an
-      aggregate, e.g. `sum(min(t)) OVER ()` with no GROUP BY — window4-11.7/
-      11.8), the aggregate must be computed by the agg-no-GROUP-BY arm (which
-      now handles SRT_EphemTab), so SF_Aggregate must be KEPT or `min(t)` lands
-      at codegen with no AggInfo → "misuse of aggregate".  Restore the saved
-      flags after the materialise either way. }
+    { window.c:1086 transfers the original SF_Aggregate to the inner
+      SELECT along with its GROUP BY and HAVING clauses. }
     pSubSel := pItem^.u4.pSubq^.pSelect;
-    selFlagsSavedW := pSubSel^.selFlags;
-    if (pSubSel^.pGroupBy = nil)
-       and (not exprListHasAggFunc(pSubSel^.pEList)) then
-      pSubSel^.selFlags := pSubSel^.selFlags and (not u32(SF_Aggregate));
     { CO-ROUTINE (subquery-N) EQP narrator — values-15.4/16.3/16.5/16.7.
       sqlite3WindowRewrite wraps the original FROM in a single-source
       subquery; C codes that FROM term as a co-routine via
@@ -40035,11 +39830,9 @@ begin
     if sqlite3Select(pParse, pSubSel, @innerDest) <> SQLITE_OK then
     begin
       pParse^.addrExplain := ctAddrExplain;
-      pSubSel^.selFlags := selFlagsSavedW;
       Result := SQLITE_ERROR; Exit;
     end;
     pParse^.addrExplain := ctAddrExplain;
-    pSubSel^.selFlags := selFlagsSavedW;
 
     sqlite3WindowCodeInit(pParse, p);
 
@@ -73980,9 +73773,7 @@ begin
   if (pExpr^.op = TK_AGG_FUNCTION) and (pExpr^.pAggInfo = nil) then
   begin
     Assert(not ExprHasProperty(pExpr, EP_IntValue));
-    sqlite3ErrorMsg(pWalker^.pParse,
-      sqlite3MPrintf(pWalker^.pParse^.db,
-        'misuse of aggregate: %s()', [pExpr^.u.zToken]));
+    reportAggregateMisuse(pWalker^.pParse, pExpr);
   end;
   Result := WRC_Continue;
 end;
@@ -74041,6 +73832,11 @@ begin
   if pTab = nil then
   begin Result := sqlite3ErrorToParser(db, SQLITE_NOMEM); Exit; end;
 
+  { window.c:988..991 expects resolved aggregate nodes in ORDER BY.
+    The expression walker includes window arguments and specifications. }
+  markAggregateInExprList(pParse, p^.pEList);
+  markAggregateInExprList(pParse, p^.pOrderBy);
+  markAggregateInExpr(pParse, p^.pHaving);
   sqlite3AggInfoPersistWalkerInit(@w, pParse);
   sqlite3WalkSelect(@w, p);
   if (p^.selFlags and SF_Aggregate) = 0 then
@@ -74049,32 +73845,6 @@ begin
     w.xSelectCallback := nil;
     sqlite3WalkExprList(@w, p^.pOrderBy);
   end;
-
-  { window4-4.1..4.3: C's resolver (resolve.c:1330) flips every non-window
-    aggregate call to TK_AGG_FUNCTION at name-resolution time, so the
-    selectWindowRewriteEList walk below pushes those aggregates down into the
-    synthetic sub-SELECT (where pGroupBy/SF_Aggregate also move).  The Pas
-    resolver defers that flip to the agg-codegen path (markAggregateExprNode),
-    which never runs for the window case — leaving `max(c)` etc. as plain
-    TK_FUNCTION nodes that selectWindowRewriteExprCb skips, so they survive in
-    the outer pEList and codegen later raises "unknown function: max()".  Mark
-    them here, ahead of the rewrite, matching the resolved shape C feeds in.
-    markAggregateExprNode skips genuine window functions (EP_WinFunc). }
-  markAggregateInExprList(pParse, p^.pEList);
-  markAggregateInExprList(pParse, p^.pOrderBy);
-  markAggregateInExpr(pParse, p^.pHaving);
-  { rowvalue-30.1: aggregate functions can also appear inside a window's
-    PARTITION BY / ORDER BY (e.g. `max(x) OVER (PARTITION BY sum(y))`).  C's
-    resolver flips those to TK_AGG_FUNCTION at name-resolution time, so they
-    get pushed into the synthetic sub-SELECT's pEList (via the pSublist append
-    below) and computed by its aggregate machinery.  Pas defers the flip, so
-    mark them here too — otherwise the appended `sum(y)` stays TK_FUNCTION,
-    exprListHasAggFunc on pSub's pEList reports no aggregate, the window
-    materialise strips SF_Aggregate, and the partition aggregate is never
-    computed (UPDATE …(a,b)=(SELECT max(x) OVER(PARTITION BY sum(...)))
-    leaves the target NULL). }
-  markAggregateInExprList(pParse, pMWin^.pPartition);
-  markAggregateInExprList(pParse, pMWin^.pOrderBy);
 
   p^.pSrc     := nil;
   p^.pWhere   := nil;
@@ -76330,13 +76100,7 @@ begin
   p := pX^.x.pSelect;
   if p^.pPrior <> nil                    then Exit(nil); { compound SELECT }
   if (p^.selFlags and (SF_Distinct or SF_Aggregate)) <> 0 then Exit(nil);
-  { C's assert(p->pGroupBy==0) relies on resolve.c:1961 having already set
-    SF_Aggregate for any GROUP BY (pGroupBy||NC_HasAgg).  The pas resolver
-    does not track NC_HasAgg; selectMarkAggregate sets SF_Aggregate only
-    when an aggregate *function* appears in the result/HAVING, NOT for a
-    bare GROUP BY.  So a `... GROUP BY a` IN-RHS still has SF_Aggregate
-    clear here and would wrongly be treated as an index-reuse candidate
-    (in3-1.9).  Reject any GROUP BY explicitly to match C's intent. }
+  { This IN-RHS test can run before selectMarkAggregate (in3-1.9). }
   if p^.pGroupBy <> nil                  then Exit(nil);
   if p^.pLimit <> nil                    then Exit(nil);
   if p^.pWhere <> nil                    then Exit(nil);
