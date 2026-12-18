@@ -276,6 +276,25 @@ begin
         'CREATE TABLE t(a, b); INSERT INTO t VALUES(7, 8)',
         'ALTER TABLE t RENAME COLUMN a TO aa',
         'SELECT aa FROM t');
+  // altercol.test 15.0–15.2. Resolving d to a must leave WHERE d intact.
+  Probe('RENAME COLUMN preserves a view alias',
+        'CREATE TABLE xxx(a, b, c); CREATE VIEW vvv AS SELECT a AS d FROM xxx WHERE d=0',
+        'ALTER TABLE xxx RENAME a TO xyz',
+        'SELECT sql=''CREATE VIEW vvv AS SELECT xyz AS d FROM xxx WHERE d=0'' ' +
+        'FROM sqlite_schema WHERE name=''vvv''');
+  // First altercol.test 23.0. Check the index SQL as well as the table.
+  Probe('RENAME COLUMN updates a single-quoted index term',
+        'CREATE TABLE t1(''a''"b",c); CREATE INDEX i1 ON t1(''a''); ' +
+        'INSERT INTO t1 VALUES(1,2), (3,4)',
+        'ALTER TABLE t1 RENAME COLUMN a TO x',
+        'SELECT count(*) FROM sqlite_schema WHERE sql IN ' +
+        '(''CREATE TABLE t1("x" "b",c)'',''CREATE INDEX i1 ON t1("x")'')');
+  // altertab.test 18.1.0–18.1.2. A table-level IPK becomes an index.
+  Probe('RENAME COLUMN updates a WITHOUT ROWID integer primary key',
+        'CREATE TABLE t0 (c0 INTEGER, PRIMARY KEY(c0)) WITHOUT ROWID',
+        'ALTER TABLE t0 RENAME COLUMN c0 TO c1',
+        'SELECT sql=''CREATE TABLE t0 (c1 INTEGER, PRIMARY KEY(c1)) WITHOUT ROWID'' ' +
+        'FROM sqlite_schema WHERE name=''t0''');
   // 7.1.9 — ADD COLUMN end-to-end: SELECT new column should yield DEFAULT.
   Probe('ALTER TABLE add column + SELECT new col',
         'CREATE TABLE t(a); INSERT INTO t VALUES(1)',

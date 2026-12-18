@@ -16385,6 +16385,10 @@ begin
         pExpr^.y.pWin^.pOwner := pExpr;
     end;
     sqlite3ExprDeferredDelete(pParse, pDup);
+    { resolve.c:688..694 — the copied expression may now be a TK_COLUMN,
+      but the SQL at this position still names the result alias. }
+    if InRenameObject(pParse) then
+      sqlite3RenameTokenRemap(pParse, nil, pExpr);
   end;
 end;
 
@@ -54737,6 +54741,11 @@ begin
         pTab^.tabFlags := pTab^.tabFlags and not TF_WithoutRowid;
         Exit;
       end;
+      { build.c:2398..2400 — return the PRIMARY KEY column token saved
+        by sqlite3AddPrimaryKey to the new index expression. }
+      if InRenameObject(pParse) then
+        sqlite3RenameTokenRemap(pParse, ExprListItems(pListPk)[0].pExpr,
+                                 @pTab^.iPKey);
       ExprListItems(pListPk)[0].fg.sortFlags := pParse^.iPkSortOrder;
       pTab^.iPKey := -1;
       sqlite3CreateIndex(pParse, nil, nil, nil, pListPk,
