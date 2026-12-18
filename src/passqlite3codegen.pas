@@ -3430,6 +3430,7 @@ uses
   Unix, BaseUnix, ctypes,
   Math,
   passqlite3printf,
+  passqlite3percentile,
   passqlite3json,
   passqlite3jsoneach,
   passqlite3carray,
@@ -70028,6 +70029,7 @@ begin
   InitBuiltinAgg;
   sqlite3InsertBuiltinFuncs(@aBuiltinFuncs, Length(aBuiltinFuncs));
   sqlite3InsertBuiltinFuncs(@aBuiltinAgg,   Length(aBuiltinAgg));
+  sqlite3PercentileFunctions;  { func.c:3365..3378 — SQLITE_ENABLE_PERCENTILE }
   sqlite3AlterFunctions;
   sqlite3AnalyzeFunctions;
   sqlite3WindowFunctions;

@@ -21,11 +21,7 @@ interface
 
 uses
   passqlite3types,
-  passqlite3util,
-  passqlite3os,
-  passqlite3vdbe,
-  passqlite3codegen,
-  passqlite3main;
+  passqlite3util;
 
 function sqlite3PercentileInit(db: PTsqlite3): i32;
 
@@ -42,6 +38,9 @@ procedure sqlite3PercentileFunctions;
 implementation
 
 uses
+  passqlite3os,
+  passqlite3vdbe,
+  passqlite3codegen,
   passqlite3printf;
 
 const
