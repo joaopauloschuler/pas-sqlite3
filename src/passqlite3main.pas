@@ -413,10 +413,7 @@ function sqlite3_libversion_number: i32; cdecl;
 function sqlite3_sourceid: PAnsiChar; cdecl;
 function sqlite3_threadsafe: i32; cdecl;
 
-{ ctime.c-equivalent compile-time option enquiry.  The Pas port keeps the
-  options table empty (matches a build with no extra ENABLE_/OMIT_ macros
-  beyond the upstream defaults the port mirrors); the API surface is
-  exposed regardless so client code that probes feature gates compiles. }
+{ ctime.c and main.c:5158..5199 — compile-option diagnostics. }
 function sqlite3CompileOptions(out pnOpt: i32): PPAnsiChar;
 function sqlite3_compileoption_used(zOptName: PAnsiChar): i32; cdecl;
 function sqlite3_compileoption_get(N: i32): PAnsiChar; cdecl;
@@ -541,6 +538,7 @@ function sqlite3_test_control(op: i32; db: PTsqlite3): i32; cdecl; overload;
 function sqlite3_test_control(op: i32; db: PTsqlite3; a: i32): i32; cdecl; overload;
 function sqlite3_test_control(op: i32; db: PTsqlite3; pN: Pi32): i32; cdecl; overload;
 function sqlite3_test_control(op: i32; mode: i32; pVal: Pu32): i32; cdecl; overload;
+function sqlite3_test_control(op: i32; mode: i32; xAlt: Tsqlite3Localtime): i32; cdecl; overload;
 function sqlite3_test_control(op: i32; pVal: Pi32): i32; cdecl; overload;
 function sqlite3_test_control(op: i32; db: PTsqlite3; zDbName: PAnsiChar;
                               mode: i32; tnum: i32): i32; cdecl; overload;
@@ -646,6 +644,7 @@ function sqlite3CantopenError(lineno: i32): i32;
 implementation
 
 uses
+  passqlite3ctime,
   passqlite3printf,  { Phase 6.9-bis step 11g.1 — sqlite3MPrintf in OP_ParseSchema worker }
   passqlite3dbpage,  { sqlite3DbpageRegister — built-in extension (main.c:3614) }
   passqlite3dbstat,  { sqlite3DbstatRegister — built-in extension (main.c:3614) }
@@ -656,35 +655,20 @@ uses
   Order matches SQLITE_LIMIT_* indices in passqlite3codegen.
   ---------------------------------------------------------------------- }
 const
-  SQLITE_MAX_LENGTH                = 1000000000;
-  SQLITE_MAX_SQL_LENGTH            = 1000000000;
-  SQLITE_MAX_COLUMN_LIMIT          = 2000;
-  SQLITE_MAX_EXPR_DEPTH_LIMIT      = 1000;
-  SQLITE_MAX_COMPOUND_SELECT       = 500;
-  SQLITE_MAX_VDBE_OP               = 250000000;
-  SQLITE_MAX_FUNCTION_ARG          = 127;
-  SQLITE_MAX_ATTACHED              = 10;
-  SQLITE_MAX_LIKE_PATTERN_LENGTH   = 50000;
-  SQLITE_MAX_VARIABLE_NUMBER       = 32766;
-  SQLITE_MAX_TRIGGER_DEPTH         = 1000;
-  SQLITE_MAX_WORKER_THREADS_LIMIT  = 8;
-  SQLITE_DEFAULT_WORKER_THREADS    = 0;
-
-const
   SQLITE_MAX_PARSER_DEPTH = 1000;
   aHardLimit: array[0..12] of i32 = (
     SQLITE_MAX_LENGTH,
     SQLITE_MAX_SQL_LENGTH,
-    SQLITE_MAX_COLUMN_LIMIT,
-    SQLITE_MAX_EXPR_DEPTH_LIMIT,
+    passqlite3types.SQLITE_MAX_COLUMN,
+    passqlite3types.SQLITE_MAX_EXPR_DEPTH,
     SQLITE_MAX_COMPOUND_SELECT,
     SQLITE_MAX_VDBE_OP,
-    SQLITE_MAX_FUNCTION_ARG,
+    SQLITE_MAX_FUNCTION_ARG_LIMIT,
     SQLITE_MAX_ATTACHED,
     SQLITE_MAX_LIKE_PATTERN_LENGTH,
     SQLITE_MAX_VARIABLE_NUMBER,
     SQLITE_MAX_TRIGGER_DEPTH,
-    SQLITE_MAX_WORKER_THREADS_LIMIT,
+    SQLITE_MAX_WORKER_THREADS,
     SQLITE_MAX_PARSER_DEPTH
   );
 
@@ -972,7 +956,7 @@ begin
 
   db^.autoCommit  := 1;
   db^.nextAutovac := -1;
-  db^.szMmap      := 0;
+  db^.szMmap      := SQLITE_DEFAULT_MMAP_SIZE;
   db^.nextPagesize := 0;
   db^.init.azInit := nil;
 
@@ -3653,76 +3637,21 @@ begin
   Result := sqlite3ReportError(SQLITE_CANTOPEN, lineno, 'cannot open file');
 end;
 
-{ ctime.c:55..808 — names of compile-time options used to build the
-  library.  Pas-port registry: honest to this port's actual default
-  build configuration (src/tests/build.sh without opt-in env vars,
-  per passqlite3.inc).  Names follow the upstream convention: stored
-  WITHOUT the SQLITE_ prefix, sorted A-Z, with "=VALUE" suffixes for
-  options whose value is meaningful.
-
-  Default build facts:
-    - THREADSAFE=1            mutex layer ported, serialized
-    - ENABLE_MATH_FUNCTIONS   math funcs ported in unconditionally
-    - OMIT_DEPRECATED         deprecated APIs not ported
-    - OMIT_LOAD_EXTENSION     run-time extension loading not ported
-    - COMPILER=fpc            Free Pascal Compiler build
-
-  Opt-in symbols (SQLITE_DEBUG, SQLITE_ENABLE_STMT_SCANSTATUS) are off
-  in the default build, so they are not listed here.
-
-  IMPORTANT: keep this list in lockstep with azCompileOpt2 in
-  passqlite3codegen.pas (codegen cannot `uses passqlite3main`). }
-const
-  sqlite3azCompileOpt: array[0..5] of PAnsiChar = (
-    'COMPILER=fpc',
-    'DIRECT_OVERFLOW_READ',
-    'ENABLE_MATH_FUNCTIONS',
-    'OMIT_DEPRECATED',
-    'OMIT_LOAD_EXTENSION',
-    'THREADSAFE=1'
-  );
-
+{ Keep the public main unit entry points.  Codegen uses the same
+  implementation directly, avoiding a dependency on this unit. }
 function sqlite3CompileOptions(out pnOpt: i32): PPAnsiChar;
 begin
-  pnOpt := Length(sqlite3azCompileOpt);
-  Result := @sqlite3azCompileOpt[0];
+  Result := passqlite3ctime.sqlite3CompileOptions(pnOpt);
 end;
 
-{ main.c:5158 — verbatim port. }
 function sqlite3_compileoption_used(zOptName: PAnsiChar): i32; cdecl;
-var
-  i, n, nOpt: i32;
-  azOpt: PPAnsiChar;
-  zCur: PAnsiChar;
 begin
-  if zOptName = nil then begin Result := 0; Exit; end;
-  azOpt := sqlite3CompileOptions(nOpt);
-  if sqlite3_strnicmp(zOptName, PAnsiChar('SQLITE_'), 7) = 0 then
-    Inc(zOptName, 7);
-  n := sqlite3Strlen30(zOptName);
-  for i := 0 to nOpt - 1 do begin
-    zCur := azOpt[i];
-    if (zCur <> nil)
-       and (sqlite3_strnicmp(zOptName, zCur, n) = 0)
-       and (sqlite3IsIdChar(u8((zCur + n)^)) = 0)
-    then begin
-      Result := 1; Exit;
-    end;
-  end;
-  Result := 0;
+  Result := passqlite3ctime.sqlite3_compileoption_used(zOptName);
 end;
 
-{ main.c:5191 — verbatim port. }
 function sqlite3_compileoption_get(N: i32): PAnsiChar; cdecl;
-var
-  nOpt: i32;
-  azOpt: PPAnsiChar;
 begin
-  azOpt := sqlite3CompileOptions(nOpt);
-  if (N >= 0) and (N < nOpt) then
-    Result := azOpt[N]
-  else
-    Result := nil;
+  Result := passqlite3ctime.sqlite3_compileoption_get(N);
 end;
 
 function sqlite3_last_insert_rowid(db: PTsqlite3): i64; cdecl;
@@ -5569,11 +5498,13 @@ begin
       if (db <> nil) and (pPtr32i <> nil) then pPtr32i^ := i32(db^.dbOptFlags);
     end;
 
-    { main.c:4499 — LOCALTIME_FAULT(int onoff[, xAlt]).  We ignore the
-      xAlt callback (test-only). }
+    { main.c:4499 — LOCALTIME_FAULT(int onoff[, xAlt]). }
     SQLITE_TESTCTRL_LOCALTIME_FAULT_OP: begin
       sqlite3GlobalConfig.bLocaltimeFault := iArg1;
-      sqlite3GlobalConfig.xAltLocaltime := nil;
+      if iArg1 = 2 then
+        sqlite3GlobalConfig.xAltLocaltime := Tsqlite3Localtime(pArg2)
+      else
+        sqlite3GlobalConfig.xAltLocaltime := nil;
     end;
 
     { main.c:4515 — INTERNAL_FUNCTIONS(sqlite3 *db) — toggle bit. }
@@ -5662,6 +5593,11 @@ end;
 function sqlite3_test_control(op: i32; mode: i32; pVal: Pu32): i32; cdecl;
 begin
   Result := testCtrlImpl(op, mode, Pointer(pVal), nil, nil);
+end;
+
+function sqlite3_test_control(op: i32; mode: i32; xAlt: Tsqlite3Localtime): i32; cdecl;
+begin
+  Result := testCtrlImpl(op, mode, Pointer(xAlt), nil, nil);
 end;
 
 function sqlite3_test_control(op: i32; pVal: Pi32): i32; cdecl;

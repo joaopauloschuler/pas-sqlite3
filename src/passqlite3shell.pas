@@ -65,7 +65,6 @@ uses
   passqlite3sha1,
   passqlite3uuid,
   passqlite3ieee754,
-  passqlite3percentile,
   passqlite3rot13,
   passqlite3uint,
   passqlite3base64,
@@ -1296,10 +1295,6 @@ begin
     ieee754_to_blob() / ieee754_from_blob() / ieee754_to_int() /
     ieee754_from_int() / ieee754_inc() from ext/misc/ieee754.c. }
   sqlite3IeeeInit(p^.db);
-  { Phase 10.1.63 — median(), percentile(), percentile_cont(),
-    percentile_disc() aggregate / window functions from
-    ext/misc/percentile.c. }
-  sqlite3PercentileInit(p^.db);
   { Phase 10.1.64 — rot13() function + rot13 collation
     (ext/misc/rot13.c), uint collation (ext/misc/uint.c),
     base64() function (ext/misc/base64.c). }

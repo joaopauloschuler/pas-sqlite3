@@ -53,54 +53,74 @@ Run the dependency checker:
 src/tests/build.sh
 ```
 
-This will:
+The script prepares the C reference library, compiles the Pascal programs
+into `bin/` and runs the regression gate. Use `SKIP_REGRESSION=1` for a
+build only. Some specialized tests also launch an existing upstream shell
+at `../sqlite3/sqlite3`.
 
-1. Build `libsqlite3.so` from `../sqlite3/` via upstream's own build system
-   (with `SQLITE_DEBUG`, `SQLITE_ENABLE_EXPLAIN_COMMENTS`, and
-   `SQLITE_ENABLE_API_ARMOR` for differential-testing fidelity).
-2. Compile all Pascal test binaries into `bin/`.
+### C reference library
 
-### Compile-time feature parity with the oracle
+`src/tests/build_oracle.sh` runs upstream `configure --enable-shared
+--disable-amalgamation` in a temporary directory under `bin/`, then
+`make libsqlite3.so`. The library uses the individual SQLite objects and
+`-O2 -fPIC -UNDEBUG -DSQLITE_DEBUG -DSQLITE_ENABLE_EXPLAIN_COMMENTS
+-DSQLITE_ENABLE_API_ARMOR`. The Pascal debug switch is independent.
+The build leaves `../sqlite3/` untouched. Upstream's default make target
+would generate the amalgamation even with this configure switch.
 
-Because correctness is defined **differentially against the C oracle**, the
-Pascal port and the Tcl harness must expose the *same compile-time feature set*
-as the oracle build. A mismatch makes tests fail (or pass) for the wrong
-reason, even when the engine itself is correct.
+The helper checks the recipe, GCC executable, SQLite version, build files,
+split sources and library checksum before reusing `bin/libsqlite3.so`.
+It repairs both relative links in `src/` (`libsqlite3.so` and
+`libsqlite3.so.0`) on each run. To force a fresh C build, remove
+`bin/libsqlite3.stamp` and run `src/tests/build_oracle.sh`.
 
-Inspect the oracle's flags at any time with:
+### Compile-time feature parity
+
+Inspect the library loaded by the Pascal bindings after building the tests.
+The smoke program writes the SQLite version and source ID to stderr and
+one `sqlite3_compileoption_get()` entry per line to stdout.
 
 ```bash
-../sqlite3/sqlite3 :memory: "SELECT name FROM pragma_compile_options;"
+LD_LIBRARY_PATH=src/ bin/TestSmoke --compile-options
 ```
 
-As of 3.53.0 the oracle build **enables** `ENABLE_FTS3`/`FTS4`, `ENABLE_RTREE`,
-`ENABLE_PERCENTILE`, `ENABLE_OFFSET_SQL_FUNC`, `ENABLE_DBPAGE_VTAB`,
-`ENABLE_DBSTAT_VTAB`, `ENABLE_BYTECODE_VTAB`, `ENABLE_STMTVTAB`,
-`ENABLE_UNKNOWN_SQL_FUNCTION`, `ENABLE_MATH_FUNCTIONS`, `STRICT_SUBTYPE`,
-`DQS=0`; and **does not** define `ENABLE_PREUPDATE_HOOK`, `ENABLE_SNAPSHOT`,
-`ENABLE_SESSION`, `ENABLE_MEMORY_MANAGEMENT`, `ENABLE_UNLOCK_NOTIFY`,
-`ENABLE_COLUMN_METADATA`, `ENABLE_NULL_TRIM`, `ENABLE_FTS5`, or
-`ENABLE_UPDATE_DELETE_LIMIT`. The core on-disk defaults (`auto_vacuum=0`,
-`page_size=4096`, `encoding=UTF-8`, `journal=delete`, `cache_size=-2000`,
-`synchronous=2`) match the port.
+Choose the reference that matches the test. For example, the local SQLite
+3.53.0 builds have these differences.
 
-Two mechanisms keep the harness aligned:
+| Consumer | C reference | Selected compile options |
+| --- | --- | --- |
+| Pascal differential tests using `csqlite3.pas` | `bin/libsqlite3.so` | `DEBUG`, `ENABLE_API_ARMOR`, `ENABLE_EXPLAIN_COMMENTS`, `ENABLE_MATH_FUNCTIONS`, `ENABLE_PERCENTILE`, `DEFAULT_PAGE_SIZE=4096` |
+| Shell and specialized FTS tests | `../sqlite3/sqlite3` | Adds `DQS=0`, `STRICT_SUBTYPE`, `ENABLE_FTS3`, `ENABLE_FTS4`, `ENABLE_RTREE` and shell virtual tables |
+| Upstream Tcl tests | `../sqlite3/testfixture` | `TEST`, `NO_SYNC`, `ENABLE_CARRAY`, `DEFAULT_PAGE_SIZE=1024` |
 
-- **`ifcapable` flags** live in `src/tests/tcl/tester_min.tcl` (mirroring
-  upstream `test_config.c`). Any capability **not** explicitly pinned there
-  defaults to `1`, so a feature the oracle *omits* must be pinned to `0` or its
-  tests will run a feature path the engine lacks (symptom: `... was omitted at
-  compile-time`, `no such function`, or a wrong-branch result). Currently
-  pinned to `0`: `columnmetadata`, `null_trim`, `preupdate`, `snapshot`,
-  `session`, `memorymanage`, `unlock_notify`, `fts3`/`fts5`, `stat4`, … Before
-  "fixing" a compile-flag-gated test, check `sqlite_compileoption_used` on the
-  real oracle `.so` rather than implementing the feature.
-- **Engine defines** live in `src/passqlite3.inc`. Keep these in lockstep with
-  the oracle. **Known divergence:** the port's parser is built
-  `SQLITE_UDL_CAPABLE_PARSER`, so it *accepts* `DELETE/UPDATE … LIMIT` whereas
-  the oracle (no `ENABLE_UPDATE_DELETE_LIMIT`) rejects it as a syntax error —
-  this diverges `e_delete`, `upfrom2`, `wherelimit2`. See `tasklist.md` 6.40 for
-  the full feature-gap inventory.
+Upstream `main.mk` builds the regular shell with its own embedded engine and
+`SHELL_OPT`. The development target `sqlite3d` uses split objects. For
+library parity, use the smoke output above.
+
+Inspect the Pascal build with `bin/passqlite3 :memory: "PRAGMA compile_options"`.
+The public functions `sqlite3_compileoption_get` and `sqlite3_compileoption_used`
+share the pragma's sorted list with the SQL functions `sqlite_compileoption_get`
+and `sqlite_compileoption_used`. The registry in `src/passqlite3ctime.pas`
+uses the port's own defaults and FPC switches. The default Pascal build
+reports 51 entries.
+
+| Setting | Pascal production build | Linked C library |
+| --- | --- | --- |
+| Compiler and diagnostics | FPC, debug and API armor off by default | GCC, debug, API armor and EXPLAIN comments |
+| WAL atomic intrinsics | 0, plain loads and stores | 1 |
+| Initial page-cache allocation | 0 pages | 20 pages |
+| Hash allocation soft limit | 0, uncapped | 1024 bytes |
+| Function arguments per connection | 127 | 1000 |
+| Maximum mmap size | 0 | `0x7fff0000` |
+| Direct overflow reads, shared cache, run-time extension loading | Unavailable | Available |
+| Double-quoted string defaults | `DQS=0` | Both enabled |
+| Additional Pascal features | Carray, dbpage, dbstat, FTS3/4, SQL normalization, sqlite_offset, UPDATE/DELETE LIMIT | Absent |
+
+The Tcl recipe adds `TEST` and `NO_SYNC`, sets the default page size to
+1024 and makes FTS3 parentheses a run-time setting. It enables double-quoted
+strings per connection. The harness also tracks test capabilities separately
+in `src/tests/tcl/tester_min.tcl`. See `tasklist.md` 6.40 and 6.41 for feature
+gaps.
 
 ---
 
@@ -110,20 +130,9 @@ Two mechanisms keep the harness aligned:
 LD_LIBRARY_PATH=src/ bin/TestSmoke
 ```
 
-Expected output:
-
-```
-sqlite3 version : 3.53.0
-csq_open_v2     : OK
-csq_prepare_v2  : OK
-csq_step        : SQLITE_ROW
-column value    : 1
-csq_step (done) : SQLITE_DONE
-csq_finalize    : OK
-csq_close       : OK
-
-TestSmoke PASSED.
-```
+The smoke test checks the three required debug, API armor and EXPLAIN
+options, then runs `SELECT 1` in memory. A successful run ends with
+`PASS: TestSmoke (all steps)`.
 
 ---
 
@@ -192,12 +201,18 @@ design); promotion to a hard CI gate is tracked under `9.1.5`.
 
 ### Upstream Tcl test suite (`bin/TclTestDriver`)
 
-#### Current status
-```
-$ bin/TclTestDriver --timeout 2400000 --fail-log-dir bin/tcl-failure-logs
-...
-Total: 948 pass / 11 fail / 0 skip / 959 total in 29647113 ms
-```
+#### Reading results
+
+The driver writes one `PASS|FAIL|SKIP <path> <subtests> <duration_ms>` line
+per selected file to stdout. **PASS requires at least one reported subtest.**
+A clean exit with zero subtests or no summary is a `SKIP`, as can happen
+when `ifcapable` disables the file. Errors and timeouts remain `FAIL` even
+when the final subtest count is unavailable. Counts and diagnostics go to
+stderr.
+
+The [historical run](tcl-failed-tests.md) recorded 948 passes in 959 files.
+Of those, 857 reported subtests and 91 reported zero. The log checker
+counts those 91 as skips. A full rerun is still pending.
 
 #### How the integration works
 
@@ -238,26 +253,33 @@ Key points:
 - The bridge is built **separately** by `src/tests/build_tcl_lib.sh` (with
   `-dSQLITE_TEST`), **not** by `src/tests/build.sh`.  Re-run it after any
   engine edit, or the sweep silently tests a stale `.so`.
-- Each test's verdict is tracked in `src/tests/tcl/STATUS.txt` as
-  `pas-strict` (must pass — the CI gate), `pas-soft` (a documented, tracked
-  divergence), or `pas-skip` (not yet exercisable).
-  `src/tests/tcl/check_status_regression.sh` fails only when a `pas-strict`
-  test regresses.
+- `src/tests/tcl/STATUS.txt` controls the strict gate. The default exit code
+  is 1 on any `FAIL`. With `--gate strict`, only `FAIL` on a `pas-strict` row
+  is a regression. The driver and `src/tests/tcl/check_status_regression.sh`
+  warn about skipped strict files. `pas-soft` (tracked divergences) and
+  `pas-skip` (deferred files) are non-blocking. Both still run when selected.
 
 The minimal build → run → gate sequence:
 
 ```bash
 ./src/tests/build_tcl_lib.sh          # → bin/libpassqlite3tcl.so  (rerun after engine edits)
 ./src/tests/build_tcl_driver.sh       # → bin/TclTestDriver
-bin/TclTestDriver --filter select1    # run a subset (or omit --filter for all)
-bin/TclTestDriver --filter select1 | src/tests/tcl/check_status_regression.sh /dev/stdin
+bin/TclTestDriver --filter select1 --gate strict
 ```
 
-#### Running the full sweep
+#### Running the default feature sweep
 
-`TclTestDriver` walks `src/tests/tcl/MANIFEST.txt` (~959 entries) and runs
-each `.test` file under a **20 s per-test watchdog**.  Read this before
-launching a run — picking the wrong invocation costs 25+ minutes.
+`TclTestDriver` selects the 961 `tcl-feature` entries in
+`src/tests/tcl/MANIFEST.txt` by default. The other 211 `tcl-internal` and
+17 `tcl-perf` entries require explicit selection. The per-file watchdog
+defaults to 30 seconds with longer budgets for designated tests.
+`--timeout MS` overrides all budgets.
+
+Regenerate the inventory with `sh src/tests/tcl/inventory.sh`. When the
+SQLite checkout includes its Fossil manifest, only listed upstream tests
+are imported. Otherwise the script scans `test/*.test`. It also keeps the
+local `preupdate.test` port and preserves the `tcl-feature` promotions of
+`alter.test` and `date.test`.
 
 - **Run the shards sequentially — never in parallel.**
   Running shards (or multiple `Test*` binaries) concurrently exhausts
@@ -276,26 +298,39 @@ for s in 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
     --shard $s/16 --fail-log-dir bin/tcl-failure-logs \
     > bin/shard-$s.log 2> bin/shard-$s.err
 done
-cat bin/shard-*.log | src/tests/tcl/check_status_regression.sh /dev/stdin
+src/tests/tcl/check_status_regression.sh bin/shard-*.log
 ```
 
-#### Running a single `.test` file
+#### Selecting files
 
-To iterate on one test, pass `--filter SUBSTR` — only manifest entries
-whose path contains `SUBSTR` are run.  Combine with `--limit 1` if the
-substring still matches more than one entry:
+`--category` accepts a manifest tag or `all` for all three categories.
+Within that selection,
+`--filter SUBSTR` matches a case-sensitive substring of the basename.
+An explicit filter with no matches exits 2, including under `--gate strict`.
+Selection then applies `--pct P` (an evenly spaced sample rounded up),
+`--limit N` (the first N), and finally `--shard I/N` (a contiguous,
+zero-based slice). A shard can legitimately be empty.
 
 ```bash
-./src/tests/build_tcl_lib.sh
-./src/tests/build_tcl_driver.sh
-bin/TclTestDriver --filter select1            # every entry matching "select1"
-bin/TclTestDriver --filter select1 --limit 1  # just the first match
+bin/TclTestDriver --filter autoindex5.test
+bin/TclTestDriver --category tcl-internal --filter window1.test
+bin/TclTestDriver --category tcl-perf --filter autoindex1.test
+bin/TclTestDriver --category all --filter autoindex --limit 2
+```
+
+For a backlog group in task **9.4.8.f**, select the exact paths by their
+status citation. These groups span both opt-in categories. The following
+example runs the first group and leaves failures visible.
+
+```bash
+awk -F '\t' 'NR==FNR { if ($3=="9.4.8.f.1") wanted[$2]=1; next }
+             $2 in wanted' src/tests/tcl/STATUS.txt src/tests/tcl/MANIFEST.txt > bin/tcl-f1.txt
+bin/TclTestDriver --category all --manifest bin/tcl-f1.txt
 ```
 
 Other flags accepted by the driver (see `src/tests/TclTestDriver.pas`):
 
 - `--manifest PATH` — point at an alternate manifest
-- `--shard I/N` — slice the (post-filter) entry list; `I` is 0-based
 - `--fail-log-dir DIR` — write a per-test log on FAIL
 - `--build PROFILE` — load an alternate engine `.so`
   (e.g. `threadsafe`, `memdebug`)

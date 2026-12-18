@@ -159,7 +159,10 @@ end;
 
 const
   CT_T2  : array[0..0] of AnsiString = ('CREATE TABLE t(a INTEGER PRIMARY KEY, b)');
-  CT_TQ  : array[0..0] of AnsiString = ('CREATE TABLE t(a, b UNIQUE)');
+  UPSERT_PK: array[0..1] of AnsiString =
+    ('CREATE TABLE t(a INTEGER PRIMARY KEY, b)', 'INSERT INTO t VALUES(1,''x'')');
+  UPSERT_WR: array[0..1] of AnsiString =
+    ('CREATE TABLE t(a INT PRIMARY KEY, b) WITHOUT ROWID', 'INSERT INTO t VALUES(1,10)');
   CT_SRC : array[0..1] of AnsiString = ('CREATE TABLE s(x,y)',
                                         'CREATE TABLE d(x,y)');
   CT_TBL : array[0..0] of AnsiString = ('CREATE TABLE t(a,b)');
@@ -167,23 +170,103 @@ const
 begin
   WriteLn('=== DiagDml ===');
 
-  // --- UPSERT ---
+  // sqlite3_prepare_v2 compiles one statement. Seed the conflict separately.
   Probe('upsert do nothing on pk',
-        CT_T2,
-        'INSERT INTO t VALUES(1,''x''); INSERT INTO t VALUES(1,''y'') ON CONFLICT(a) DO NOTHING',
+        UPSERT_PK,
+        'INSERT INTO t VALUES(1,''y'') ON CONFLICT(a) DO NOTHING',
         'SELECT count(*) FROM t WHERE b=''x''');
   Probe('upsert do update on pk',
-        CT_T2,
-        'INSERT INTO t VALUES(1,''x''); INSERT INTO t VALUES(1,''y'') ON CONFLICT(a) DO UPDATE SET b=''z''',
+        UPSERT_PK,
+        'INSERT INTO t VALUES(1,''y'') ON CONFLICT(a) DO UPDATE SET b=''z''',
         'SELECT (b=''z'') FROM t WHERE a=1');
   Probe('upsert do update with excluded',
-        CT_T2,
-        'INSERT INTO t VALUES(1,''x''); INSERT INTO t VALUES(1,''y'') ON CONFLICT(a) DO UPDATE SET b=excluded.b',
+        UPSERT_PK,
+        'INSERT INTO t VALUES(1,''y'') ON CONFLICT(a) DO UPDATE SET b=excluded.b',
         'SELECT (b=''y'') FROM t WHERE a=1');
   Probe('upsert do nothing on unique',
-        CT_TQ,
-        'INSERT INTO t VALUES(1,''k''); INSERT INTO t VALUES(2,''k'') ON CONFLICT(b) DO NOTHING',
+        ['CREATE TABLE t(a, b UNIQUE)', 'INSERT INTO t VALUES(1,''k'')'],
+        'INSERT INTO t VALUES(2,''k'') ON CONFLICT(b) DO NOTHING',
         'SELECT count(*) FROM t');
+  Probe('upsert missing excluded column',
+        ['CREATE TABLE t(k INT PRIMARY KEY, v TEXT)', 'INSERT INTO t VALUES(1,''old'')'],
+        'INSERT INTO t VALUES(1,''new'') ON CONFLICT(k) DO UPDATE SET v=excluded.missing',
+        'SELECT v=''old'' FROM t');
+  Probe('upsert missing excluded column in WHERE',
+        UPSERT_PK,
+        'INSERT INTO t VALUES(1,20) ON CONFLICT DO UPDATE SET b=20 WHERE excluded.missing',
+        'SELECT b=''x'' FROM t');
+  Probe('upsert schema qualifier bypasses excluded',
+        UPSERT_PK,
+        'INSERT INTO t VALUES(1,20) ON CONFLICT DO UPDATE SET b=main.excluded.b',
+        'SELECT b=''x'' FROM t');
+  Probe('upsert excluded IPK and rowid aliases',
+        UPSERT_PK,
+        'INSERT INTO t VALUES(1,20) ON CONFLICT DO UPDATE SET b=' +
+        'excluded.a+excluded.rowid+excluded._rowid_+excluded.oid',
+        'SELECT b FROM t');
+  Probe('upsert excluded rowid unavailable',
+        UPSERT_WR,
+        'INSERT INTO t VALUES(1,20) ON CONFLICT DO UPDATE SET b=excluded.rowid',
+        'SELECT b FROM t');
+  Probe('upsert excluded stored column without rowid',
+        UPSERT_WR,
+        'INSERT INTO t VALUES(1,20) ON CONFLICT DO UPDATE SET b=excluded.b',
+        'SELECT b FROM t');
+  Probe('upsert virtual and stored columns use register storage order',
+        ['CREATE TABLE t(a INT PRIMARY KEY, x AS (a*2), y AS (a*3) STORED, b)',
+         'INSERT INTO t VALUES(1,10)'],
+        'INSERT INTO t VALUES(1,66) ON CONFLICT DO UPDATE ' +
+        'SET b=excluded.x+excluded.y+excluded.b',
+        'SELECT b FROM t');
+  Probe('upsert target named excluded shadows declared columns only',
+        ['CREATE TABLE excluded(a INT PRIMARY KEY,b)', 'INSERT INTO excluded VALUES(1,10)'],
+        'INSERT INTO excluded VALUES(1,20) ON CONFLICT DO UPDATE ' +
+        'SET b=excluded.b+(SELECT excluded.rowid)',
+        'SELECT b FROM excluded');
+  Probe('upsert correlated excluded column reads each proposed row',
+        UPSERT_PK,
+        'INSERT INTO t VALUES(1,20),(1,30) ON CONFLICT DO UPDATE ' +
+        'SET b=(SELECT (SELECT excluded.b) UNION ALL SELECT 99)',
+        'SELECT b FROM t');
+  Probe('upsert subquery alias shadows excluded column',
+        UPSERT_PK,
+        'INSERT INTO t VALUES(1,20) ON CONFLICT DO UPDATE ' +
+        'SET b=(SELECT excluded.b FROM (SELECT 30 AS b) AS excluded)',
+        'SELECT b FROM t');
+  Probe('upsert later source with same alias shadows excluded column',
+        ['CREATE TABLE t(a INTEGER PRIMARY KEY,b)', 'INSERT INTO t VALUES(1,10)',
+         'CREATE TABLE u(x)', 'INSERT INTO u VALUES(1)',
+         'CREATE TABLE w(b)', 'INSERT INTO w VALUES(30)'],
+        'INSERT INTO t VALUES(1,20) ON CONFLICT DO UPDATE ' +
+        'SET b=(SELECT excluded.b FROM u AS excluded,w AS excluded)',
+        'SELECT b FROM t');
+  Probe('upsert excluded column after rename in trigger',
+        ['CREATE TABLE s(k,v)', 'CREATE TABLE t(a INT PRIMARY KEY,b)',
+         'INSERT INTO t VALUES(1,10)',
+         'CREATE TRIGGER tr AFTER INSERT ON s BEGIN ' +
+         'INSERT INTO t VALUES(new.k,new.v) ON CONFLICT(a) DO UPDATE ' +
+         'SET b=excluded.b WHERE excluded.b>0; END',
+         'ALTER TABLE t RENAME COLUMN b TO "big b"'],
+        'INSERT INTO s VALUES(1,20)',
+        'SELECT "big b" FROM t');
+  Probe('upsert rename preserves local alias when column binds to proposed row',
+        ['CREATE TABLE s(k,v)', 'CREATE TABLE t(a INTEGER PRIMARY KEY,b)',
+         'INSERT INTO t VALUES(1,10)', 'CREATE TABLE w(x)', 'INSERT INTO w VALUES(8)',
+         'CREATE TRIGGER tr AFTER INSERT ON s BEGIN ' +
+         'INSERT INTO t VALUES(new.k,new.v) ON CONFLICT(a) DO UPDATE ' +
+         'SET b=(SELECT excluded.b FROM w AS excluded); END',
+         'ALTER TABLE t RENAME TO target'],
+        'INSERT INTO s VALUES(1,42)',
+        'SELECT b FROM target');
+  Probe('upsert rename follows the local column behind an excluded alias',
+        ['CREATE TABLE s(k,v)', 'CREATE TABLE t(a INTEGER PRIMARY KEY,b)',
+         'INSERT INTO t VALUES(1,10)',
+         'CREATE TRIGGER tr AFTER INSERT ON s BEGIN ' +
+         'INSERT INTO t VALUES(new.k,new.v) ON CONFLICT(a) DO UPDATE ' +
+         'SET b=(SELECT excluded.b FROM t AS excluded); END',
+         'ALTER TABLE t RENAME COLUMN b TO "big b"'],
+        'INSERT INTO s VALUES(1,42)',
+        'SELECT "big b" FROM t');
 
   // --- RETURNING ---
   Probe('insert returning rowid',

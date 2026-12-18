@@ -41,7 +41,7 @@ uses
   SysUtils,
   StrUtils,
   Strings,
-  Process,
+  TestFts3Common,
   passqlite3types,
   passqlite3util,
   passqlite3os,
@@ -140,33 +140,13 @@ begin
   Result := (t1 - t0) * 24 * 60 * 60 * 1000;  { days -> ms }
 end;
 
-{ Write a script to a temp .sql file and run the oracle reading it from
-  stdin (via sh -c redirection, so embedded dot-commands work). }
-function OracleRunScript(const script: string; out outp: AnsiString): Boolean;
-var
-  fn: string;
-  f: TextFile;
-begin
-  fn := GetTempDir + 'pas_fts3perf_' + IntToStr(GetProcessID) + '.sql';
-  AssignFile(f, fn);
-  Rewrite(f);
-  Write(f, script);
-  CloseFile(f);
-  outp := '';
-  Result := RunCommand('/bin/sh',
-    ['-c', '../sqlite3/sqlite3 :memory: < ' + fn], outp);
-  DeleteFile(fn);
-end;
-
-{ Time the C oracle doing the same N inserts, returning ms/row (or -1). }
+{ Time the C oracle doing the same N inserts, returning ms/row. }
 function OracleMsPerRow(N, nWords: Integer): Double;
 var
   script: string;
   i: Integer;
   t0, t1: TDateTime;
-  outp: AnsiString;
 begin
-  Result := -1;
   { No explicit transaction: each insert autocommits, so the oracle flushes
     pending terms each row too -- mirrors the port's autocommit inserts. }
   script := 'CREATE VIRTUAL TABLE t USING fts4(content);' + #10;
@@ -174,7 +154,7 @@ begin
     script := script + 'INSERT INTO t(content) VALUES(''' +
               MakeDoc(i, nWords) + ''');' + #10;
   t0 := Now;
-  if not OracleRunScript(script, outp) then Exit;
+  RunFtsOracle(script, '', False);
   t1 := Now;
   Result := ((t1 - t0) * 24 * 60 * 60 * 1000) / N;
 end;
@@ -185,7 +165,6 @@ function OracleAuxContent(N, nWords: Integer): string;
 var
   script: string;
   i: Integer;
-  outp: AnsiString;
 begin
   script := 'CREATE VIRTUAL TABLE t USING fts4(content);' + #10;
   for i := 1 to N do
@@ -194,9 +173,7 @@ begin
   script := script + 'CREATE VIRTUAL TABLE terms USING fts4aux(t);' + #10 +
             '.mode list' + #10 + '.separator "|"' + #10 +
             'SELECT term, documents, occurrences FROM terms WHERE col=''*'';' + #10;
-  if not OracleRunScript(script, outp) then Exit('ORACLE_ERR');
-  outp := StringReplace(Trim(string(outp)), #13, '', [rfReplaceAll]);
-  Result := StringReplace(string(outp), #10, '', [rfReplaceAll]);
+  Result := RunFtsOracle(script, '');
 end;
 
 { Run the port over N inserts on a fresh in-memory db, print the perf line,

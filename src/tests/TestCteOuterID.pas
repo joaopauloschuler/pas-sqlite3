@@ -1,7 +1,7 @@
 {
   SPDX-License-Identifier: blessing
 
-  TestCteOuterID — regression for 10.1.bug.131.
+  TestCteOuterID — regressions for 10.1.bug.131 and 9.4.divbug.97.c.
 
   Bare-TK_ID (unqualified column) outer references from inside a
   correlated EXISTS / scalar subquery used to fail with
@@ -49,6 +49,87 @@ begin
   OracleCheckScalar(db,
     'SELECT (SELECT count(*) FROM T u WHERE a=u.a) FROM T t WHERE t.a=1',
     '2', 'inner `a` shadows outer (inner-scope wins, all rows)');
+
+  { resolve.c:658..700 — consult the current result aliases before
+    advancing to either the columns or the aliases of an outer SELECT. }
+  OracleCheckScalar(db,
+    'SELECT 2 AS z WHERE (SELECT 1 AS z WHERE z=1)',
+    '2', 'scalar WHERE uses inner alias');
+  OracleCheckScalar(db,
+    'SELECT 2 AS z WHERE (SELECT 1 AS z WHERE z=2)',
+    '', 'scalar WHERE does not see shadowed alias');
+  OracleCheckScalar(db,
+    'SELECT 2 AS z WHERE EXISTS(SELECT 1 AS Z WHERE z=1)',
+    '2', 'EXISTS matches inner alias case-insensitively');
+  OracleCheckScalar(db,
+    'SELECT sum(a) FROM T WHERE EXISTS(SELECT 1 AS a WHERE a=1)',
+    '3', 'inner alias shadows outer column');
+  OracleCheckScalar(db,
+    'SELECT 3 AS a WHERE EXISTS(SELECT 1 AS a FROM T WHERE a=2)',
+    '3', 'local column precedes both aliases');
+  OracleCheckScalar(db,
+    'SELECT 3 AS z WHERE (SELECT count(*) AS z FROM T HAVING z=2)',
+    '3', 'HAVING sees inner aggregate alias');
+  OracleCheckScalar(db,
+    'SELECT 2 AS z WHERE (SELECT a AS z FROM T GROUP BY z+0 HAVING z=1)',
+    '2', 'GROUP BY expression sees inner alias');
+  OracleCheckScalar(db,
+    'SELECT 3 AS z WHERE (SELECT b AS z FROM T ORDER BY z DESC LIMIT 1)=20',
+    '3', 'ORDER BY uses inner result position');
+  OracleCheckScalar(db,
+    'SELECT sum(a) FROM T WHERE (SELECT 1 AS rowid WHERE rowid=1)',
+    '3', 'inner alias shadows outer rowid');
+  OracleCheckScalar(db,
+    'SELECT 2 AS rowid WHERE (SELECT 2 AS rowid FROM T WHERE rowid=1)',
+    '2', 'visible local rowid precedes alias');
+  OracleCheckScalar(db,
+    'SELECT 3 AS z WHERE (SELECT 1 AS z WHERE (SELECT z)=1)',
+    '3', 'nearest visible alias wins across three SELECTs');
+  OracleCheckScalar(db,
+    'SELECT 3 AS a WHERE (SELECT (SELECT a) AS a FROM T WHERE a=2)=2',
+    '3', 'middle column shadows outer alias inside result expression');
+  OracleCheckScalar(db,
+    'SELECT 2 AS z WHERE (SELECT 1 AS z WHERE (SELECT z FROM (SELECT z))=1)',
+    '2', 'FROM subquery sees nearest visible alias');
+  OracleCheckScalar(db,
+    'SELECT 3 AS z WHERE (SELECT 1 AS z WHERE 0 UNION ALL SELECT 1 WHERE z=3)',
+    '3', 'alias visibility is separate for each compound arm');
+  OracleCheckScalar(db,
+    'SELECT sum(a) FROM T WHERE (SELECT 1 AS a WHERE (SELECT a)=1)',
+    '3', 'middle alias shadows outermost column');
+  OracleCheckScalar(db,
+    'SELECT sum(a) FROM T WHERE (SELECT 1 AS a WHERE a=1 AND b=20)',
+    '2', 'unshadowed column still correlates each outer row');
+  OracleCheckScalar(db,
+    'SELECT sum(a) FROM T WHERE (SELECT a+1 AS a WHERE a=3)',
+    '2', 'alias definition can still reference outer column');
+  OracleCheckScalar(db,
+    'SELECT 3 AS z WHERE (SELECT z-1 AS z WHERE z=2)',
+    '3', 'alias definition can still reference outer alias');
+
+  { Local names in a FROM subquery or CTE may be unknown until expansion. }
+  OracleCheckScalar(db,
+    'SELECT 9 AS rowid WHERE (SELECT 1 FROM (SELECT rowid AS y FROM T) WHERE y=2)',
+    '9', 'FROM subquery sees local rowid');
+  OracleCheckScalar(db,
+    'SELECT 9 AS rowid WHERE (SELECT 1 FROM (SELECT rowid AS y FROM T) WHERE y=9)',
+    '', 'FROM subquery ignores shadowed outer rowid alias');
+  OracleCheckScalar(db,
+    'SELECT 9 AS a WHERE (SELECT 1 FROM (SELECT a AS y FROM (SELECT * FROM T)) WHERE y=2)',
+    '9', 'expanded star supplies local column');
+  OracleCheckScalar(db,
+    'SELECT 9 AS a WHERE (SELECT 1 FROM (SELECT a AS y FROM'
+    + ' (SELECT a FROM T UNION ALL SELECT 1 AS c)) WHERE y=2)',
+    '9', 'leftmost compound arm supplies local name');
+  OracleCheckScalar(db,
+    'SELECT 9 AS rowid WHERE (WITH k AS (SELECT rowid AS y FROM T) SELECT 1 FROM k WHERE y=2)',
+    '9', 'CTE sees local rowid');
+  OracleCheckScalar(db,
+    'SELECT sum(a) FROM T WHERE (SELECT 1 FROM (SELECT rowid AS y FROM T) WHERE y=2)',
+    '3', 'local rowid shadows outer table rowid');
+  OracleCheckScalar(db,
+    'SELECT sum(a) FROM T WHERE (SELECT rowid)=2',
+    '2', 'unshadowed rowid still correlates each outer row');
 
   { Hero case: WITH RECURSIVE … step references the CTE column from
     inside an EXISTS nested inside printf().  The recursion fires only

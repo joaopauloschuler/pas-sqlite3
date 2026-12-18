@@ -260,7 +260,7 @@ const
   SQLITE_MAX_SRCLIST     = 200;    { build.c:4768 — max FROM-clause terms }
 
   { DBFLAG_* flags (sqliteInt.h) }
-  DBFLAG_InternalFunc = u32($0008);
+  DBFLAG_InternalFunc = u32($0020);  { sqliteInt.h:1891 }
 
   { SQLITE_PREPARE_FROM_DDL flag — sqlite3.h:4486 public value }
   SQLITE_PREPARE_FROM_DDL = $20;
@@ -2516,7 +2516,8 @@ function  sqlite3ResolveExprListNames(pNC: PNameContext;
 procedure sqlite3ResolveSelectNames(pParse: PParse; p: PSelect;
   pOuterNC: PNameContext);
 { Forward decls needed by sqlite3ResolveSelectNames nested procs: }
-procedure sqlite3SelectExpand(pParse: PParse; pSelect: PSelect);
+procedure sqlite3SelectExpand(pParse: PParse; pSelect: PSelect;
+  pOuterNC: PNameContext = nil);
 procedure sqlite3SelectAddTypeInfo(pParse: PParse; pSelect: PSelect);
 function  sqlite3ResolveSelfReference(pParse: PParse; pTab: PTable2;
   type_: i32; pExpr: PExpr; pList: PExprList): i32;
@@ -3430,6 +3431,8 @@ uses
   Unix, BaseUnix, ctypes,
   Math,
   passqlite3printf,
+  passqlite3ctime,
+  passqlite3percentile,
   passqlite3json,
   passqlite3jsoneach,
   passqlite3carray,
@@ -9665,6 +9668,47 @@ begin
   end;
 end;
 
+{ resolve.c:1130..1138,1215..1225,1268..1279 — common TK_FUNCTION
+  lookup for SELECT and standalone expressions. Only a failed lookup
+  needs an arity-independent retry. A matching internal function is
+  hidden from ordinary SQL even though it has the right arity. }
+function resolveFunctionName(pParse: PParse; pExpr: PExpr; nArg: i32): PTFuncDef;
+var
+  db: PTsqlite3;
+  zName, zMsg: PAnsiChar;
+  pOtherArity: PTFuncDef;
+begin
+  db := pParse^.db;
+  zName := pExpr^.u.zToken;
+  pOtherArity := nil;
+  Result := sqlite3FindFunction(db, zName, nArg, db^.enc, 0);
+  if Result = nil then
+    pOtherArity := sqlite3FindFunction(db, zName, -2, db^.enc, 0)
+  else if ((Result^.funcFlags and SQLITE_FUNC_INTERNAL) <> 0)
+          and (pParse^.nested = 0)
+          and ((db^.mDbFlags and DBFLAG_InternalFunc) = 0) then
+    Result := nil
+  else
+    Exit;
+
+  { The rename pass only needs token positions (resolve.c:1234). }
+  if InRenameObject(pParse) then Exit;
+  { resolve.c:1240..1244 — the fallback definition still participates in
+    the window-function check before the wrong-argument-count diagnostic. }
+  if (pOtherArity <> nil) and not Assigned(pOtherArity^.xValue)
+     and exprIsWindowFunc(pExpr) then
+    zMsg := sqlite3MPrintf(db, '%s() may not be used as a window function', [zName])
+  else if pOtherArity <> nil then
+    zMsg := sqlite3MPrintf(db, 'wrong number of arguments to function %s()', [zName])
+  else if db^.init.busy = 0 then
+    zMsg := sqlite3MPrintf(db, 'no such function: %s', [zName])
+  else
+    Exit;
+  sqlite3ErrorMsg(pParse, zMsg);
+  sqlite3DbFree(db, zMsg);
+  sqlite3RecordErrorOffsetOfExpr(db, pExpr);
+end;
+
 { flagUnresolvedTKID — Phase 7.4e companion.  After the SrcList-bound and
   trigger-NEW/OLD passes, any surviving TK_ID is genuinely unresolved.
   Mirror resolve.c:lookupName tail (resolve.c:784..795): try the
@@ -9678,7 +9722,6 @@ procedure flagUnresolvedTKID(pParse: PParse; pE: PExpr; ncIsDDL: Boolean);
 var
   i:      i32;
   pList_: PExprList;
-  pFnDef: PTFuncDef;
   dqsOK:  Boolean;
   dbFlags: u64;
 begin
@@ -9800,25 +9843,8 @@ begin
     if (pE^.u.zToken <> nil) and ExprUseXList(pE) then
     begin
       if pE^.x.pList <> nil then i := pE^.x.pList^.nExpr else i := 0;
-      pFnDef := sqlite3FindFunction(pParse^.db, pE^.u.zToken, i,
-                                    pParse^.db^.enc, 0);
-      if pFnDef = nil then
-      begin
-        pFnDef := sqlite3FindFunction(pParse^.db, pE^.u.zToken, -2,
-                                      pParse^.db^.enc, 0);
-        if pParse^.db^.init.busy = 0 then
-        begin
-          if pFnDef = nil then
-            sqlite3ErrorMsg(pParse, sqlite3MPrintf(pParse^.db,
-              'no such function: %s', [pE^.u.zToken]))
-          else
-            sqlite3ErrorMsg(pParse, sqlite3MPrintf(pParse^.db,
-              'wrong number of arguments to function %s()',
-              [pE^.u.zToken]));
-          sqlite3RecordErrorOffsetOfExpr(pParse^.db, pE);
-          Exit;
-        end;
-      end;
+      resolveFunctionName(pParse, pE, i);
+      if pParse^.nErr <> 0 then Exit;
     end;
   end;
   if ExprHasProperty(pE, EP_TokenOnly or EP_Leaf) then Exit;
@@ -9873,8 +9899,8 @@ begin
   end;
 end;
 
-{ triggerColIndex — return the resolved column index of zCol in the RETURNING
-  modified table, or -2 if it does not resolve there.  Folds in the rowid
+{ triggerColIndex — resolve zCol for RETURNING or UPSERT, returning -2
+  if it does not resolve against the target table.  Folds in the rowid
   alias (-1) and the INTEGER-PRIMARY-KEY collapse to -1, matching
   resolve.c:560..569. }
 function triggerColIndex(pTab: PTable2; zCol: PAnsiChar): i32;
@@ -9895,9 +9921,11 @@ begin
 end;
 
 { srcItemMatchesName — True if any source in pSrc is named zName (by alias
-  when aliased, otherwise by table name). }
+  when aliased, otherwise by table name).  With zCol, look for a source
+  that also exposes that column. Multiple sources can share an alias. }
 function srcItemMatchesName(pSrc: PSrcList; zName: PAnsiChar;
-  out pItemOut: PSrcItem): Boolean;
+  out pItemOut: PSrcItem; zCol: PAnsiChar = nil;
+  pAliasSeen: PBoolean = nil): Boolean;
 var
   base, pIt: PSrcItem;
   j: i32;
@@ -9909,12 +9937,14 @@ begin
   begin
     pIt := PSrcItem(PByte(base) + j * SizeOf(TSrcItem));
     if pIt^.zAlias <> nil then begin
-      if sqlite3StrICmp(pIt^.zAlias, zName) = 0 then
-      begin pItemOut := pIt; Result := True; Exit; end;
-    end else if pIt^.pSTab <> nil then begin
-      if sqlite3StrICmp(pIt^.pSTab^.zName, zName) = 0 then
-      begin pItemOut := pIt; Result := True; Exit; end;
-    end;
+      if sqlite3StrICmp(pIt^.zAlias, zName) <> 0 then Continue;
+      if pAliasSeen <> nil then pAliasSeen^ := True;
+    end else if (pIt^.pSTab = nil)
+             or (sqlite3StrICmp(pIt^.pSTab^.zName, zName) <> 0) then Continue;
+    if (zCol <> nil) and ((pIt^.pSTab = nil)
+       or (triggerColIndex(pIt^.pSTab, zCol) = -2)) then Continue;
+    pItemOut := pIt;
+    Exit(True);
   end;
 end;
 
@@ -10051,97 +10081,87 @@ begin
   end;
 end;
 
-{ resolveUpsertExcludedRefs — walk pE rewriting any excluded.<col> qualified
-  references against pUpsert->pUpsertSrc->a[0].pSTab.  Mirrors resolve.c
-  lookupName's NC_UUpsert arm (resolve.c:547..588).
-
-  C resolve.c:522 only enters this arm when the qualified name failed to
-  match any table in pSrcList (`cnt==0`).  Hence if the *outer* SrcList
-  contains a real table aliased/named "excluded" (the very case
-  upsert3-200 exercises — `CREATE TABLE excluded(...)`), the standard
-  resolver wins and `excluded.c` reads the existing row's c rather than
-  the proposed-insert register.  Bug 9.4.divbug.74 was an unconditional
-  rewrite that bypassed that precedence. }
-procedure resolveUpsertExcludedRefs(pNC: PNameContext; pE: PExpr); forward;
-
-function upsertExcludedShadowed(pSrc: PSrcList): Boolean;
+{ resolve.c:522..586 — an actual source column named excluded.X wins
+  over the proposed row (upsert3-200).  A rowid alias is considered only
+  after the proposed row, even when the target is itself named excluded. }
+function resolveUpsertExcludedRef(pWalker: PWalker; pE: PExpr): i32; cdecl;
+const
+  EXCLUDED_TABLE_NUMBER = 2;  { resolve.c:22 }
 var
-  i:      i32;
-  sItems: PSrcItem;
-  zNm:    PAnsiChar;
+  pNC: PNameContext;
+  pUps: PUpsert;
+  pItem: PSrcItem;
+  pTab: PTable2;
+  zCol: PAnsiChar;
+  iCol: i32;
+  aliasSeen: Boolean;
 begin
-  Result := False;
-  if (pSrc = nil) or (pSrc^.nSrc <= 0) then Exit;
-  sItems := SrcListItems(pSrc);
-  if sItems = nil then Exit;
-  for i := 0 to pSrc^.nSrc - 1 do
+  if pE^.op <> TK_DOT then Exit(WRC_Continue);
+  { A three-part name has a database qualifier.  Never reinterpret its
+    inner TK_DOT as an unqualified reference to the proposed row. }
+  Result := WRC_Prune;
+  if (pE^.pLeft = nil) or (pE^.pLeft^.op <> TK_ID)
+     or (pE^.pRight = nil) or (pE^.pRight^.op <> TK_ID)
+     or (sqlite3StrICmp(pE^.pLeft^.u.zToken, 'excluded') <> 0) then Exit;
+
+  pNC := pWalker^.u.pNC;
+  zCol := pE^.pRight^.u.zToken;
+  aliasSeen := False;
+  { A nearer SELECT may bind the name, including its own visible rowid. }
+  while (pNC^.ncFlags and NC_UUpsert) = 0 do
   begin
-    if sItems[i].zAlias <> nil then
-      zNm := sItems[i].zAlias
-    else
-      zNm := sItems[i].zName;
-    if (zNm <> nil) and (sqlite3StrICmp(zNm, 'excluded') = 0) then
+    if srcItemMatchesName(pNC^.pSrcList, 'excluded', pItem, zCol, @aliasSeen) then
     begin
-      Result := True;
+      { ALTER walks the tree before the inner SELECT is compiled.
+        Bind the local reference now so its column token follows the
+        matching source, even if it is the table being renamed. }
+      if InRenameObject(pWalker^.pParse) then
+        resolveExprAgainstSrcList(pWalker^.pParse, pNC^.pSrcList, pE, pNC^.ncFlags);
       Exit;
     end;
+    pNC := pNC^.pNext;
   end;
-end;
-
-procedure resolveUpsertExcludedRefs(pNC: PNameContext; pE: PExpr);
-var
-  pUps:  PUpsert;
-  pItem: PSrcItem;
-  iCol:  i32;
-  pList: PExprList;
-  i:     i32;
-  items: PExprListItem;
-begin
-  if (pE = nil) or (pNC = nil) then Exit;
+  if srcItemMatchesName(pNC^.pSrcList, 'excluded', pItem)
+     and (pItem^.pSTab <> nil)
+     and (sqlite3ColumnIndex(pItem^.pSTab, zCol) >= 0) then Exit;
   pUps := pNC^.uNC.pUpsert;
-  if (pUps = nil) or (pUps^.pUpsertSrc = nil) then Exit;
-  if (pE^.op = TK_DOT)
-     and (pE^.pLeft <> nil) and (pE^.pLeft^.op = TK_ID)
-     and (pE^.pRight <> nil) and (pE^.pRight^.op = TK_ID)
-     and (sqlite3StrICmp(pE^.pLeft^.u.zToken, 'excluded') = 0)
-     and (not upsertExcludedShadowed(pNC^.pSrcList)) then
+  if pUps^.pUpsertSrc = nil then Exit;
+  pTab := SrcListItems(pUps^.pUpsertSrc)^.pSTab;
+  if pTab = nil then Exit;
+  iCol := triggerColIndex(pTab, zCol);
+  if iCol = -2 then Exit;  { leave TK_DOT for the normal no-such-column error }
+
+  if InRenameObject(pWalker^.pParse) then
   begin
-    pItem := SrcListItems(pUps^.pUpsertSrc);
-    if (pItem <> nil) and (pItem^.pSTab <> nil) then
-    begin
-      iCol := sqlite3ColumnIndex(pItem^.pSTab, pE^.pRight^.u.zToken);
-      if (iCol < 0) and (sqlite3IsRowid(pE^.pRight^.u.zToken) <> 0)
-         and HasRowid(pItem^.pSTab) then
-        iCol := -1
-      else if (iCol >= 0) and (pItem^.pSTab^.iPKey = iCol) then
-        iCol := -1;
-      if (iCol >= -1) and (iCol < pItem^.pSTab^.nCol) then
-      begin
-        { Mirror resolve.c:574..587 — collapse excluded.<col> directly to
-          TK_REGISTER pointing at pUps->regData + storage(iCol). }
-        pE^.op      := TK_REGISTER;
-        pE^.op2     := TK_COLUMN;
-        pE^.iColumn := i16(iCol);
-        pE^.y.pTab  := pItem^.pSTab;
-        { sqlite3TableColumnToStorage(pTab, iCol) collapses VIRTUAL gen
-          cols so the storage offset stays dense (gencol1-20.2). }
-        pE^.iTable  := pUps^.regData + i32(
-                         sqlite3TableColumnToStorage(pItem^.pSTab, i16(iCol)));
-        pE^.pLeft   := nil;
-        pE^.pRight  := nil;
-        Exit;
-      end;
-    end;
-  end;
-  if pE^.pLeft  <> nil then resolveUpsertExcludedRefs(pNC, pE^.pLeft);
-  if pE^.pRight <> nil then resolveUpsertExcludedRefs(pNC, pE^.pRight);
-  if not ExprUseXSelect(pE) and (pE^.x.pList <> nil) then
+    { resolve.c:1101..1105 — preserve both source tokens for ALTER. }
+    sqlite3RenameTokenRemap(pWalker^.pParse, pE, pE^.pRight);
+    sqlite3RenameTokenRemap(pWalker^.pParse, @pE^.y.pTab, pE^.pLeft);
+    { resolve.c:432..434 — an alias consumes the qualifier token even
+      when its source lacks the column and lookup reaches the UPSERT. }
+    if aliasSeen then
+      sqlite3RenameTokenRemap(pWalker^.pParse, nil, @pE^.y.pTab);
+    pE^.op      := TK_COLUMN;
+    pE^.iTable  := EXCLUDED_TABLE_NUMBER;
+    pE^.iColumn := i16(iCol);
+    pE^.y.pTab  := pTab;
+  end
+  else
   begin
-    pList := pE^.x.pList;
-    items := ExprListItems(pList);
-    for i := 0 to pList^.nExpr - 1 do
-      resolveUpsertExcludedRefs(pNC, items[i].pExpr);
+    pE^.op     := TK_REGISTER;
+    pE^.iTable := pUps^.regData + sqlite3TableColumnToStorage(pTab, i16(iCol));
   end;
+  sqlite3ExprDelete(pWalker^.pParse^.db, pE^.pLeft);
+  sqlite3ExprDelete(pWalker^.pParse^.db, pE^.pRight);
+  pE^.pLeft  := nil;
+  pE^.pRight := nil;
+  ExprSetProperty(pE, EP_Leaf);
+  { resolve.c:845..853 — mark every intervening subquery correlated. }
+  pNC := pWalker^.u.pNC;
+  repeat
+    Inc(pNC^.nRef);
+    if (pNC^.ncFlags and NC_UUpsert) <> 0 then Break;
+    pNC := pNC^.pNext;
+  until pNC = nil;
 end;
 
 { bareColInSrcList — return True (and the matching SrcItem + column index)
@@ -10503,19 +10523,26 @@ end;
   d WHERE d.a=t.a)` would parse-error with "no such column: t.a"
   because the inner SelectPrep runs against `T d` only. }
 procedure resolveSubqueryOuterRefs(pParse: PParse; pOuterSrc: PSrcList;
-  pE: PExpr);
+  pE: PExpr; pUpsertWalker: PWalker);
 var
   i:      i32;
-  pInner: PSelect;
+  pInner, pArm: PSelect;
+  pSavedWith: PWith;
   bCorr:  Boolean;
+  innerNC: TNameContext;
+
+  procedure WalkInnerExpr(pExpr: PExpr);
+  begin
+    if pUpsertWalker <> nil then sqlite3WalkExpr(pUpsertWalker, pExpr);
+    resolveSubqueryOuterRefs(pParse, pOuterSrc, pExpr, pUpsertWalker);
+  end;
 
   procedure WalkInnerList(pList: PExprList);
   var k: i32;
   begin
     if pList = nil then Exit;
     for k := 0 to pList^.nExpr - 1 do
-      resolveSubqueryOuterRefs(pParse, pOuterSrc,
-                               ExprListItems(pList)[k].pExpr);
+      WalkInnerExpr(ExprListItems(pList)[k].pExpr);
   end;
 
 begin
@@ -10544,40 +10571,63 @@ begin
           pInner^.selFlags := pInner^.selFlags or SF_PasBareStar;
         sqlite3SelectExpand(pParse, pInner);
       end;
-      bCorr :=
-        exprListHasOuterDot(pInner^.pEList,   pOuterSrc, pInner^.pSrc) or
+      bCorr := False;
+      { Recurse into inner clause expressions to handle deeper nested
+        subqueries (e.g. UPDATE t SET b=(SELECT (SELECT … t.a …) FROM …)).
+        They expand here, so use the WITH chain established for pInner. }
+      pSavedWith := pParse^.pWith;
+      if pInner^.pWith <> nil then pParse^.pWith := pInner^.pWith;
+      pArm := pInner;
+      repeat
+        { Resolve excluded.X after the arm's local sources are expanded.
+          LIMIT and OFFSET have an independent name context. }
+        if pUpsertWalker <> nil then
+        begin
+          FillChar(innerNC, SizeOf(innerNC), 0);
+          innerNC.pNext := pUpsertWalker^.u.pNC;
+          innerNC.pSrcList := pArm^.pSrc;
+          pUpsertWalker^.u.pNC := @innerNC;
+        end;
+        WalkInnerList(pArm^.pEList);
+        WalkInnerExpr(pArm^.pWhere);
+        WalkInnerExpr(pArm^.pHaving);
+        WalkInnerList(pArm^.pGroupBy);
+        WalkInnerList(pArm^.pOrderBy);
+        if pUpsertWalker = nil then Break;
+        pUpsertWalker^.u.pNC := innerNC.pNext;
+        if innerNC.nRef > 0 then bCorr := True;
+        pArm := pArm^.pPrior;
+      until pArm = nil;
+      pParse^.pWith := pSavedWith;
+      { Resolve ordinary outer references after the proposed row.  This
+        preserves the rowid precedence when the target is named excluded. }
+      if exprListHasOuterDot(pInner^.pEList,   pOuterSrc, pInner^.pSrc) or
         exprHasOuterDot   (pInner^.pWhere,    pOuterSrc, pInner^.pSrc) or
         exprHasOuterDot   (pInner^.pHaving,   pOuterSrc, pInner^.pSrc) or
         exprListHasOuterDot(pInner^.pGroupBy, pOuterSrc, pInner^.pSrc) or
-        exprListHasOuterDot(pInner^.pOrderBy, pOuterSrc, pInner^.pSrc);
-      if bCorr then
+        exprListHasOuterDot(pInner^.pOrderBy, pOuterSrc, pInner^.pSrc) then
       begin
+        bCorr := True;
         resolveOuterDotInList(pInner^.pEList,   pOuterSrc, pInner^.pSrc);
         resolveOuterDotInExpr(pInner^.pWhere,   pOuterSrc, pInner^.pSrc);
         resolveOuterDotInExpr(pInner^.pHaving,  pOuterSrc, pInner^.pSrc);
         resolveOuterDotInList(pInner^.pGroupBy, pOuterSrc, pInner^.pSrc);
         resolveOuterDotInList(pInner^.pOrderBy, pOuterSrc, pInner^.pSrc);
-        { Mark as correlated so codegen re-evaluates per outer row instead
-          of treating it as an invariant scalar.  Without this, the inner
-          OP_Once short-circuit caches a stale value. }
+      end;
+      if bCorr then
+      begin
+        { Re-evaluate the subquery for each outer row. }
         ExprSetProperty(pE, EP_VarSelect);
         pInner^.selFlags := pInner^.selFlags or SF_Correlated;
       end;
-      { Recurse into inner clause expressions to handle deeper nested
-        subqueries (e.g. UPDATE t SET b=(SELECT (SELECT … t.a …) FROM …)). }
-      WalkInnerList(pInner^.pEList);
-      resolveSubqueryOuterRefs(pParse, pOuterSrc, pInner^.pWhere);
-      resolveSubqueryOuterRefs(pParse, pOuterSrc, pInner^.pHaving);
-      WalkInnerList(pInner^.pGroupBy);
-      WalkInnerList(pInner^.pOrderBy);
     end;
   end
   else if pE^.x.pList <> nil then
     for i := 0 to pE^.x.pList^.nExpr - 1 do
       resolveSubqueryOuterRefs(pParse, pOuterSrc,
-                               ExprListItems(pE^.x.pList)[i].pExpr);
-  resolveSubqueryOuterRefs(pParse, pOuterSrc, pE^.pLeft);
-  resolveSubqueryOuterRefs(pParse, pOuterSrc, pE^.pRight);
+                               ExprListItems(pE^.x.pList)[i].pExpr, pUpsertWalker);
+  resolveSubqueryOuterRefs(pParse, pOuterSrc, pE^.pLeft, pUpsertWalker);
+  resolveSubqueryOuterRefs(pParse, pOuterSrc, pE^.pRight, pUpsertWalker);
 end;
 
 { 9.4.divbug.87.039 — rewriteTrueFalseAndTruth: always-on companion to
@@ -10868,6 +10918,8 @@ end;
 
 function sqlite3ResolveExprNames(pNC: PNameContext; pExpr: PExpr): i32;
 var
+  w: TWalker;
+  pUpsertWalker: PWalker;
   nErrSweep: i32;   { window1-7.1.5 — nErr snapshot to tell a fresh bad-column
                       sweep error apart from a pre-existing one }
 begin
@@ -10889,11 +10941,19 @@ begin
       resolveTriggerNewOld(pNC^.pParse, pExpr);
     if (pNC^.pParse <> nil) and ((pNC^.ncFlags and NC_UBaseReg) <> 0) then
       resolveBareIdToTrigger(pNC^.pParse, pNC^.uNC.iBaseReg, pExpr, nil);
+    pUpsertWalker := nil;
     if ((pNC^.ncFlags and NC_UUpsert) <> 0) and (pNC^.uNC.pUpsert <> nil) then
-      resolveUpsertExcludedRefs(pNC, pExpr);
+    begin
+      FillChar(w, SizeOf(w), 0);
+      w.pParse := pNC^.pParse;
+      w.u.pNC := pNC;
+      w.xExprCallback := @resolveUpsertExcludedRef;
+      pUpsertWalker := @w;
+      sqlite3WalkExpr(@w, pExpr);
+    end;
     resolveExprAgainstSrcList(pNC^.pParse, pNC^.pSrcList, pExpr, pNC^.ncFlags);
     if (pNC^.pParse <> nil) and (pNC^.pSrcList <> nil) then
-      resolveSubqueryOuterRefs(pNC^.pParse, pNC^.pSrcList, pExpr)
+      resolveSubqueryOuterRefs(pNC^.pParse, pNC^.pSrcList, pExpr, pUpsertWalker)
     else if pNC^.pParse <> nil then
     begin
       { No outer FROM clause: resolveSubqueryOuterRefs (and the SELECT-prep
@@ -11183,6 +11243,9 @@ end;
 
 procedure sqlite3ResolveSelectNames(pParse: PParse; p: PSelect;
   pOuterNC: PNameContext);
+var
+  sSelectNC: TNameContext;  { Current arm, visible to subqueries }
+  pInnerNC: PNameContext;  { Inner SELECTs traversed during pre-binding }
 
   procedure ResolveExprList(pList: PExprList); forward;
   procedure ResolveTabFuncArgs(pSrcL: PSrcList); forward;
@@ -11738,6 +11801,42 @@ procedure sqlite3ResolveSelectNames(pParse: PParse; p: PSelect;
     end;
   end;
 
+  function ResolveAsName(pEList: PExprList; pE: PExpr): i32; forward;
+
+  { resolve.c:658..700,1948..1979 — outer-reference walks run before the
+    inner resolver. Leave names from nearer contexts untouched so that
+    resolver can check its own FROM columns first, then substitute its
+    resolved result expression. Each walk exposes an arm's aliases only
+    after its result list, including to subqueries in later clauses. }
+  procedure PushInnerContext(var sNC: TNameContext; pArm: PSelect);
+  begin
+    sNC.pNext := pInnerNC;
+    sNC.pSrcList := pArm^.pSrc;
+    sNC.uNC.pEList := nil;
+    pInnerNC := @sNC;
+  end;
+
+  function NameInInnerContext(pE: PExpr; pInnerSrc: PSrcList): Boolean;
+  var
+    pNC: PNameContext;
+  begin
+    { The caller checks the immediate FROM list. In a deeper expression
+      subquery, intervening SELECTs can also supply columns or aliases. }
+    pNC := pInnerNC;
+    while pNC <> nil do
+    begin
+      if (pNC^.pSrcList <> pInnerSrc)
+         and (BareColMaybeInner(pNC^.pSrcList, pE^.u.zToken)
+          or ((sqlite3IsRowid(pE^.u.zToken) <> 0) and SrcListHasVisibleRowid(pNC^.pSrcList))) then
+        Exit(True);
+      if ResolveAsName(pNC^.uNC.pEList, pE) <> 0 then Exit(True);
+      pNC := pNC^.pNext;
+    end;
+    Result := False;
+  end;
+
+  function SelectRefsOuterID(pArm: PSelect; pOuterSrc: PSrcList): Boolean; forward;
+
   function ExprRefsOuterID(pW: PExpr; pOuterSrc: PSrcList;
                            pInnerSrc: PSrcList): Boolean; forward;
 
@@ -11764,16 +11863,11 @@ procedure sqlite3ResolveSelectNames(pParse: PParse; p: PSelect;
     if pW^.op = TK_ID then
     begin
       if (pW^.u.zToken = nil) or (pOuterSrc = nil) then Exit;
+      if NameInInnerContext(pW, pInnerSrc) then Exit;
       if ColumnInSrcList(pInnerSrc, pW^.u.zToken, pInItem, iInCol) then Exit;
       if ColumnInSrcList(pOuterSrc, pW^.u.zToken, pOutItem, iOutCol) then
       begin Result := True; Exit; end;
-      { autoindex5-2.2 — bare rowid climbing to an outer VisibleRowid source
-        (resolve.c:471..503 cntTab climb).  Only when the inner scope has no
-        VisibleRowid source of its own (otherwise the inner resolver binds it). }
-      if (sqlite3IsRowid(pW^.u.zToken) <> 0)
-         and (not SrcListHasVisibleRowid(pInnerSrc))
-         and SrcListHasVisibleRowid(pOuterSrc) then
-      begin Result := True; Exit; end;
+      { A rowid match is checked after expansion by ResolveOuterName. }
       Exit;
     end;
     if pW^.op = TK_DOT then Exit;
@@ -11804,21 +11898,7 @@ procedure sqlite3ResolveSelectNames(pParse: PParse; p: PSelect;
     begin
       { tkt-3a77c9714e-3.0 — mirror ResolveOuterIDs's subquery descent so
         correlation through an IN-RHS / scalar-subquery is detected. }
-      if ExprListRefsOuterID(pW^.x.pSelect^.pEList,
-                             pOuterSrc, pW^.x.pSelect^.pSrc) then
-      begin Result := True; Exit; end;
-      if ExprRefsOuterID(pW^.x.pSelect^.pWhere,
-                         pOuterSrc, pW^.x.pSelect^.pSrc) then
-      begin Result := True; Exit; end;
-      if ExprRefsOuterID(pW^.x.pSelect^.pHaving,
-                         pOuterSrc, pW^.x.pSelect^.pSrc) then
-      begin Result := True; Exit; end;
-      if ExprListRefsOuterID(pW^.x.pSelect^.pGroupBy,
-                             pOuterSrc, pW^.x.pSelect^.pSrc) then
-      begin Result := True; Exit; end;
-      if ExprListRefsOuterID(pW^.x.pSelect^.pOrderBy,
-                             pOuterSrc, pW^.x.pSelect^.pSrc) then
-      begin Result := True; Exit; end;
+      Result := SelectRefsOuterID(pW^.x.pSelect, pOuterSrc);
     end;
   end;
 
@@ -11895,6 +11975,27 @@ procedure sqlite3ResolveSelectNames(pParse: PParse; p: PSelect;
     end;
   end;
 
+  function SelectRefsOuterID(pArm: PSelect; pOuterSrc: PSrcList): Boolean;
+  var
+    sNC: TNameContext;
+  begin
+    PushInnerContext(sNC, pArm);
+    Result := ExprListRefsOuterID(pArm^.pEList, pOuterSrc, pArm^.pSrc);
+    sNC.uNC.pEList := pArm^.pEList;
+    Result := Result
+           or ExprRefsOuterID(pArm^.pWhere, pOuterSrc, pArm^.pSrc)
+           or ExprRefsOuterID(pArm^.pHaving, pOuterSrc, pArm^.pSrc)
+           or ExprListRefsOuterID(pArm^.pGroupBy, pOuterSrc, pArm^.pSrc);
+    if not Result then
+    begin
+      if pArm^.pPrior <> nil then
+        Result := CompoundOrderByRefsOuterID(pArm^.pOrderBy, pArm, pOuterSrc)
+      else
+        Result := ExprListRefsOuterID(pArm^.pOrderBy, pOuterSrc, pArm^.pSrc);
+    end;
+    pInnerNC := sNC.pNext;
+  end;
+
   procedure ResolveOuterIDsInList(pList: PExprList; pOuterSrc: PSrcList;
                                   pInnerSrc: PSrcList);
   var k_: i32;
@@ -11903,6 +12004,23 @@ procedure sqlite3ResolveSelectNames(pParse: PParse; p: PSelect;
     for k_ := 0 to pList^.nExpr - 1 do
       ResolveOuterIDs(ExprListItems(pList)[k_].pExpr,
                       pOuterSrc, pInnerSrc);
+  end;
+
+  procedure ResolveOuterIDsInSelect(pArm: PSelect; pOuterSrc: PSrcList);
+  var
+    sNC: TNameContext;
+  begin
+    PushInnerContext(sNC, pArm);
+    ResolveOuterIDsInList(pArm^.pEList, pOuterSrc, pArm^.pSrc);
+    sNC.uNC.pEList := pArm^.pEList;
+    ResolveOuterIDs(pArm^.pWhere, pOuterSrc, pArm^.pSrc);
+    ResolveOuterIDs(pArm^.pHaving, pOuterSrc, pArm^.pSrc);
+    ResolveOuterIDsInList(pArm^.pGroupBy, pOuterSrc, pArm^.pSrc);
+    if pArm^.pPrior <> nil then
+      ResolveOuterIDsInCompoundOrderBy(pArm^.pOrderBy, pArm, pOuterSrc)
+    else
+      ResolveOuterIDsInList(pArm^.pOrderBy, pOuterSrc, pArm^.pSrc);
+    pInnerNC := sNC.pNext;
   end;
 
   procedure ResolveOuterIDs(pW: PExpr; pOuterSrc: PSrcList;
@@ -11917,6 +12035,7 @@ procedure sqlite3ResolveSelectNames(pParse: PParse; p: PSelect;
     begin
       if (pW^.u.zToken = nil) or (pOuterSrc = nil) then Exit;
       { Inner scope wins — leave for the inner resolver to bind. }
+      if NameInInnerContext(pW, pInnerSrc) then Exit;
       if ColumnInSrcList(pInnerSrc, pW^.u.zToken, pInItem, iInCol) then Exit;
       { tkt-54844eea3f-1.2 — do not rebind to the outer scope when the bare
         column might belong to a still-unexpanded inner FROM table.  The
@@ -11936,21 +12055,8 @@ procedure sqlite3ResolveSelectNames(pParse: PParse; p: PSelect;
           pOutItem^.colUsed := pOutItem^.colUsed or (Bitmask(1) shl (BMS - 1));
         Exit;
       end;
-      { autoindex5-2.2 — rowid climbs to the nearest outer VisibleRowid source
-        when the inner scope has none (resolve.c:471..503 + 619..638). }
-      if (sqlite3IsRowid(pW^.u.zToken) <> 0)
-         and (not SrcListHasVisibleRowid(pInnerSrc)) then
-      begin
-        pOutItem := FirstVisibleRowidItem(pOuterSrc);
-        if pOutItem <> nil then
-        begin
-          pW^.op      := TK_COLUMN;
-          pW^.iTable  := pOutItem^.iCursor;
-          pW^.iColumn := i16(-1);
-          pW^.y.pTab  := pOutItem^.pSTab;
-          pW^.affExpr := AnsiChar(SQLITE_AFF_INTEGER);
-        end;
-      end;
+      { An unexpanded local table may supply rowid. Leave pseudo-column
+        lookup for ResolveOuterName, after local name resolution. }
       Exit;
     end;
     if pW^.op = TK_DOT then Exit;
@@ -11988,14 +12094,7 @@ procedure sqlite3ResolveSelectNames(pParse: PParse; p: PSelect;
       pInner := pW^.x.pSelect;
       while pInner <> nil do
       begin
-        ResolveOuterIDsInList(pInner^.pEList,
-                              pOuterSrc, pInner^.pSrc);
-        ResolveOuterIDs(pInner^.pWhere,
-                        pOuterSrc, pInner^.pSrc);
-        ResolveOuterIDs(pInner^.pHaving,
-                        pOuterSrc, pInner^.pSrc);
-        ResolveOuterIDsInList(pInner^.pGroupBy,
-                              pOuterSrc, pInner^.pSrc);
+        ResolveOuterIDsInSelect(pInner, pOuterSrc);
         { select1-18.3 / with2-10.1 — this scalar / IN-RHS subquery may itself
           have FROM-subqueries whose interiors carry a bare outer reference to
           the OUTERmost pSrc (e.g. `c` two FROM-subquery levels down inside a
@@ -12006,8 +12105,6 @@ procedure sqlite3ResolveSelectNames(pParse: PParse; p: PSelect;
         WalkDeepFromSubqueries(pInner, pOuterSrc);
         pInner := pInner^.pPrior;
       end;
-      ResolveOuterIDsInCompoundOrderBy(pW^.x.pSelect^.pOrderBy,
-                                       pW^.x.pSelect, pOuterSrc);
       { whereF-6.1 — bare TK_ID outer ref inside a TVF arg
         (`json_each(x)` where x is an outer column). }
       if pW^.x.pSelect^.pSrc <> nil then
@@ -12025,232 +12122,76 @@ procedure sqlite3ResolveSelectNames(pParse: PParse; p: PSelect;
     end;
   end;
 
-  { resolver01-7.1/7.2 — NC_UEList outer result-alias fallback.
-    Mirrors the lookupName NameContext-chain walk (resolve.c:658..698):
-    after the inner SrcList scan fails (cnt==0) the loop advances
-    pNC=pNC->pNext, incrementing nSubquery, and for any outer NameContext
-    carrying NC_UEList it scans pNC->uNC.pEList for an ENAME_NAME alias
-    matching the bare column and calls resolveAlias(pParse,pEList,j,pExpr,
-    nSubquery).  The outer NameContext established for the outer query's
-    WHERE/HAVING/etc carries NC_UEList = the outer p->pEList (resolve.c:
-    1978..1988), and the inner result-set list is resolved with that NC as
-    sNC.pNext (resolve.c:1950..1953) — so a correlated subquery's bare
-    result expression can bind to the outer query's result-set alias.
-
-      SELECT 2 AS x WHERE (SELECT x AS y WHERE 3>y);
-
-    The inner `x` matches no inner FROM column (none) and no outer FROM
-    column (none) but matches the outer pEList alias `x`, so it is swapped
-    for a copy of the outer `2` with nSubquery=1.  The inner `WHERE 3>y`
-    binds `y` against the inner select's own pEList via ResolveAliasInWhere.
-
-    This pre-resolution runs against the OUTER p^.pEList before the inner
-    per-Select resolver; it only fires for bare TK_IDs that bind neither in
-    the inner FROM nor the outer FROM, so it cannot mask a real column. }
-  { window1-43.x — forward decl (definition at the HAVING-alias block below)
-    so the subquery-alias arm can reject "misuse of aliased window function"
-    per resolve.c:679..683. }
   function ExprIsOrContainsAggregate(pX: PExpr): i32; forward;
-  procedure ResolveOuterAliasIDsDepth(pW: PExpr; pInnerSrc: PSrcList;
-             pOuterEList: PExprList; pAliasSrc: PSrcList; nSub: i32); forward;
-  procedure WalkAliasDeepFromSubqueries(pSel: PSelect; pOuterEList: PExprList;
-             pAliasSrc: PSrcList; nSub: i32); forward;
 
-  procedure ResolveOuterAliasIDsInListDepth(pList: PExprList;
-             pInnerSrc: PSrcList; pOuterEList: PExprList; pAliasSrc: PSrcList;
-             nSub: i32);
-  var k_: i32;
-  begin
-    if pList = nil then Exit;
-    for k_ := 0 to pList^.nExpr - 1 do
-      ResolveOuterAliasIDsDepth(ExprListItems(pList)[k_].pExpr,
-                                pInnerSrc, pOuterEList, pAliasSrc, nSub);
-  end;
-
-  { Public entry points used by the top-level subquery-prep block keep the
-    original signature (nSubquery=1, the inner subquery is one level out from
-    the matched alias).  pOuterSrc is threaded down as pAliasSrc: the FROM
-    list of the SAME NameContext that owns pOuterEList.  lookupName scans
-    that NC's pSrcList (resolve.c:445..620) BEFORE its NC_UEList alias arm
-    (resolve.c:658..698), so a bare name matching a real outer FROM column
-    must NOT be swapped for the alias (shell5-5.1: `nlz` inside the
-    recursive-step EXISTS binds Lzn.nlz, not the alias `nlz+1 AS nlz`). }
-  procedure ResolveOuterAliasIDs(pW: PExpr; pOuterSrc, pInnerSrc: PSrcList;
-                                 pOuterEList: PExprList);
-  begin
-    ResolveOuterAliasIDsDepth(pW, pInnerSrc, pOuterEList, pOuterSrc, 1);
-  end;
-
-  procedure ResolveOuterAliasIDsInList(pList: PExprList;
-             pOuterSrc, pInnerSrc: PSrcList; pOuterEList: PExprList);
-  begin
-    ResolveOuterAliasIDsInListDepth(pList, pInnerSrc, pOuterEList, pOuterSrc, 1);
-  end;
-
-  { Descend into every clause / CTE body / FROM-subquery of pSel, scanning for
-    bare TK_IDs that bind to the OUTER result-set alias pOuterEList.  nSub is
-    the subquery distance from pSel's clauses up to pOuterEList (>=1).  Mirrors
-    the lookupName pNC->pNext climb (resolve.c:658..698) that increments
-    nSubquery per NameContext level: an outer result alias is visible from
-    arbitrarily-deep correlated subqueries / CTE bodies. }
-  procedure WalkAliasDeepFromSubqueries(pSel: PSelect; pOuterEList: PExprList;
-             pAliasSrc: PSrcList; nSub: i32);
+  { resolve.c:619..700 — consult enclosing rowids and result aliases only
+    after the current SELECT's columns and visible rowid. FROM subqueries
+    and CTEs can expose names unknown until expansion has populated their
+    tables and expanded wildcards. }
+  function ResolveOuterName(pE: PExpr): Boolean;
   var
-    pWth_:  PWith;
-    pBase_: PCte;
-    pBody_: PSelect;
-    base_d: PSrcItem;
-    pIt_d:  PSrcItem;
-    iC_, j_d: i32;
-    pDeep_: PSelect;
+    pNC, pRef: PNameContext;
+    pItem: PExprListItem;
+    pMatch: PSrcItem;
+    iCol, nSub: i32;
   begin
-    if (pSel = nil) or (pOuterEList = nil) then Exit;
-    { Sibling/nested CTE bodies of pSel's own WITH clause (e.g. with2-10.1's
-      `WITH t1(a) AS (VALUES(c))`, where c is the outer alias). }
-    pWth_ := pSel^.pWith;
-    if (pWth_ <> nil) and (pWth_^.nCte > 0) then
+    Result := False;
+    pNC := pOuterNC;
+    nSub := 1;
+    while (pNC <> nil) and (pNC^.pWinSelect <> nil) do
     begin
-      pBase_ := PCte(PByte(pWth_) + SZ_WITH_HEADER);
-      for iC_ := 0 to pWth_^.nCte - 1 do
+      { An alias never supersedes a column of its own SELECT (shell5-5.1).
+        The outer-column passes handle declared columns separately. }
+      if ColumnInSrcList(pNC^.pSrcList, pE^.u.zToken, pMatch, iCol) then Exit;
+      if sqlite3IsRowid(pE^.u.zToken) <> 0 then
       begin
-        pBody_ := pBase_[iC_].pSelect;
-        while pBody_ <> nil do
+        pMatch := FirstVisibleRowidItem(pNC^.pSrcList);
+        if pMatch <> nil then
         begin
-          if (pBody_^.selFlags and SF_HasTypeInfo) = 0 then
-          begin
-            ResolveOuterAliasIDsInListDepth(pBody_^.pEList,   pBody_^.pSrc, pOuterEList, pAliasSrc, nSub);
-            ResolveOuterAliasIDsDepth(pBody_^.pWhere,         pBody_^.pSrc, pOuterEList, pAliasSrc, nSub);
-            ResolveOuterAliasIDsDepth(pBody_^.pHaving,        pBody_^.pSrc, pOuterEList, pAliasSrc, nSub);
-            ResolveOuterAliasIDsInListDepth(pBody_^.pGroupBy, pBody_^.pSrc, pOuterEList, pAliasSrc, nSub);
-            ResolveOuterAliasIDsInListDepth(pBody_^.pOrderBy, pBody_^.pSrc, pOuterEList, pAliasSrc, nSub);
-            WalkAliasDeepFromSubqueries(pBody_, pOuterEList, pAliasSrc, nSub);
-          end;
-          pBody_ := pBody_^.pPrior;
+          pE^.op      := TK_COLUMN;
+          pE^.iTable  := pMatch^.iCursor;
+          pE^.iColumn := i16(-1);
+          pE^.y.pTab  := pMatch^.pSTab;
+          pE^.affExpr := AnsiChar(SQLITE_AFF_INTEGER);
+          pMatch^.fg.fgBits2 := pMatch^.fg.fgBits2 or $80;  { rowidUsed }
+          Break;
         end;
       end;
-    end;
-    { FROM-subqueries of pSel: one level deeper, so nSub+1. }
-    if pSel^.pSrc = nil then Exit;
-    base_d := SrcListItems(pSel^.pSrc);
-    for j_d := 0 to pSel^.pSrc^.nSrc - 1 do
-    begin
-      pIt_d := PSrcItem(PByte(base_d) + j_d * SizeOf(TSrcItem));
-      if (pIt_d^.fg.fgBits and SRCITEM_FG_IS_SUBQUERY) = 0 then Continue;
-      if pIt_d^.u4.pSubq = nil then Continue;
-      pDeep_ := pIt_d^.u4.pSubq^.pSelect;
-      while pDeep_ <> nil do
+      if (pNC^.ncFlags and NC_UEList) <> 0 then
       begin
-        ResolveOuterAliasIDsInListDepth(pDeep_^.pEList,   pDeep_^.pSrc, pOuterEList, pAliasSrc, nSub + 1);
-        ResolveOuterAliasIDsDepth(pDeep_^.pWhere,         pDeep_^.pSrc, pOuterEList, pAliasSrc, nSub + 1);
-        ResolveOuterAliasIDsDepth(pDeep_^.pHaving,        pDeep_^.pSrc, pOuterEList, pAliasSrc, nSub + 1);
-        ResolveOuterAliasIDsInListDepth(pDeep_^.pGroupBy, pDeep_^.pSrc, pOuterEList, pAliasSrc, nSub + 1);
-        ResolveOuterAliasIDsInListDepth(pDeep_^.pOrderBy, pDeep_^.pSrc, pOuterEList, pAliasSrc, nSub + 1);
-        WalkAliasDeepFromSubqueries(pDeep_, pOuterEList, pAliasSrc, nSub + 1);
-        pDeep_ := pDeep_^.pPrior;
-      end;
-    end;
-  end;
-
-  procedure ResolveOuterAliasIDsDepth(pW: PExpr; pInnerSrc: PSrcList;
-             pOuterEList: PExprList; pAliasSrc: PSrcList; nSub: i32);
-  var
-    j_:                i32;
-    itemsE:            PExprListItem;
-    pOrig:             PExpr;
-    zAs:               PAnsiChar;
-    pSub_:             PSelect;
-  begin
-    if pW = nil then Exit;
-    if pW^.op = TK_ID then
-    begin
-      if (pW^.u.zToken = nil) or (pOuterEList = nil) then Exit;
-      if (pW^.flags and EP_IntValue) <> 0 then Exit;
-      { Inner scope wins; an outer FROM column is handled by ResolveOuterIDs.
-        Mirror lookupName's `cnt==0` gate (resolve.c:658): the outer
-        result-set alias is consulted ONLY when the bare name matches no real
-        column in the inner FROM scope.  Use BareColMaybeInner (not
-        ColumnInSrcList) so an UNEXPANDED inner FROM-item — its pSTab still nil
-        because this pre-resolve pass runs before sqlite3ResolveSelectNames —
-        is matched by NAME via the schema / its result-column list.  Otherwise
-        e.g. `(SELECT b FROM t4)` nested in a HAVING subquery has t4 unexpanded,
-        ColumnInSrcList misses t4.b, and the outer alias `b` wrongly shadows the
-        inner table's real column (in-23.0). }
-      if BareColMaybeInner(pInnerSrc, pW^.u.zToken) then Exit;
-      { 9.4.divbug.93.a / shell5-5.1 — the alias's OWN NameContext FROM wins
-        over the alias too.  lookupName scans pNC->pSrcList (resolve.c:
-        445..620) before that same NC's NC_UEList alias arm (resolve.c:
-        658..698), so a bare name matching a real column of the alias-owner's
-        FROM binds as a correlated column, never the alias.  Recursive-step
-        `SELECT nlz+1 AS nlz FROM Lzn WHERE EXISTS(... nlz ...)`: the EXISTS's
-        `nlz` is Lzn.nlz, not a copy of `nlz+1` (which double-increments and
-        stops the recursion one step early).  Binding is left to the
-        ResolveOuterIDs / inner-resolver passes. }
-      if BareColMaybeInner(pAliasSrc, pW^.u.zToken) then Exit;
-      { resolve.c:664..698 — scan outer NC_UEList pEList for an ENAME_NAME
-        alias match. }
-      itemsE := ExprListItems(pOuterEList);
-      for j_ := 0 to pOuterEList^.nExpr - 1 do
-      begin
-        zAs := itemsE[j_].zEName;
-        if (zAs <> nil)
-           and ((itemsE[j_].fg.eBits and $03) = ENAME_NAME)
-           and (sqlite3StrICmp(zAs, pW^.u.zToken) = 0) then
+        iCol := ResolveAsName(pNC^.uNC.pEList, pE);
+        if iCol > 0 then
         begin
-          pOrig := itemsE[j_].pExpr;
-          { resolve.c:679..683 — an alias whose target contains a window
-            function may only be referenced from the SAME NameContext
-            (pNC==pTopNC).  This resolver runs exclusively for references
-            INSIDE a subquery (nSub>=1), i.e. pNC!=pTopNC always, so any
-            window-containing alias here is "misuse of aliased window
-            function" (window1-43.1.2 / 43.2.5 / 43.2.6:
-            `... count() OVER() AS m ... ORDER BY (SELECT m)`). }
-          if ExprIsOrContainsAggregate(pOrig) = 2 then
+          pItem := @ExprListItems(pNC^.uNC.pEList)[iCol - 1];
+          if ExprIsOrContainsAggregate(pItem^.pExpr) = 2 then
           begin
-            sqlite3ErrorMsg(pParse,
-              PAnsiChar('misuse of aliased window function '
-                        + AnsiString(zAs)));
-            Exit;
+            sqlite3ErrorMsg(pParse, PAnsiChar('misuse of aliased window function '
+                                            + AnsiString(pItem^.zEName)));
+            Exit(True);
           end;
-          { resolve.c:684..687 — row value misused guard. }
-          if sqlite3ExprVectorSize(pOrig) <> 1 then
+          if sqlite3ExprVectorSize(pItem^.pExpr) <> 1 then
           begin
             sqlite3ErrorMsg(pParse, 'row value misused');
-            Exit;
+            Exit(True);
           end;
-          { nSub = subquery levels from pW up to the alias's NameContext. }
-          resolveAlias(pParse, pOuterEList, j_, pW, nSub);
-          Exit;
+          resolveAlias(pParse, pNC^.uNC.pEList, iCol - 1, pE, nSub);
+          Break;
         end;
       end;
-      Exit;
+      pNC := pNC^.pNext;
+      Inc(nSub);
     end;
-    if pW^.op = TK_DOT then Exit;
-    if ExprHasProperty(pW, EP_TokenOnly or EP_Leaf) then Exit;
-    ResolveOuterAliasIDsDepth(pW^.pLeft,  pInnerSrc, pOuterEList, pAliasSrc, nSub);
-    ResolveOuterAliasIDsDepth(pW^.pRight, pInnerSrc, pOuterEList, pAliasSrc, nSub);
-    if (pW^.flags and EP_xIsSelect) = 0 then
-      ResolveOuterAliasIDsInListDepth(pW^.x.pList, pInnerSrc, pOuterEList, pAliasSrc, nSub)
-    else if pW^.x.pSelect <> nil then
+    if (pNC = nil) or (pNC^.pWinSelect = nil) then Exit;
+    { resolve.c:845..852 — record correlation through every intervening
+      SELECT, including through a FROM subquery. }
+    pRef := pOuterNC;
+    while pRef <> nil do
     begin
-      { with2-10.1 — the alias may be referenced inside a nested correlated
-        subquery / its CTE body, one subquery level deeper.  Descend into the
-        subquery's own clauses (against its own pSrc) and CTE bodies / FROM-
-        subqueries, incrementing nSub.  Mirrors the per-level pNC->pNext climb. }
-      pSub_ := pW^.x.pSelect;
-      while pSub_ <> nil do
-      begin
-        if (pSub_^.selFlags and SF_HasTypeInfo) = 0 then
-        begin
-          ResolveOuterAliasIDsInListDepth(pSub_^.pEList,   pSub_^.pSrc, pOuterEList, pAliasSrc, nSub + 1);
-          ResolveOuterAliasIDsDepth(pSub_^.pWhere,         pSub_^.pSrc, pOuterEList, pAliasSrc, nSub + 1);
-          ResolveOuterAliasIDsDepth(pSub_^.pHaving,        pSub_^.pSrc, pOuterEList, pAliasSrc, nSub + 1);
-          ResolveOuterAliasIDsInListDepth(pSub_^.pGroupBy, pSub_^.pSrc, pOuterEList, pAliasSrc, nSub + 1);
-          ResolveOuterAliasIDsInListDepth(pSub_^.pOrderBy, pSub_^.pSrc, pOuterEList, pAliasSrc, nSub + 1);
-          WalkAliasDeepFromSubqueries(pSub_, pOuterEList, pAliasSrc, nSub + 1);
-        end;
-        pSub_ := pSub_^.pPrior;
-      end;
+      Inc(pRef^.nRef);
+      if pRef = pNC then Break;
+      pRef := pRef^.pNext;
     end;
+    Result := True;
   end;
 
   { 9.4.divbug.87.019 — recursive deep walk of FROM-subquery interiors.
@@ -12263,19 +12204,9 @@ procedure sqlite3ResolveSelectNames(pParse: PParse; p: PSelect;
     alongside ResolveOuterIDs, so the scalar/IN-RHS subquery recursion can
     descend into FROM-subqueries.) }
 
-  { with2-10.1 / with3-4.0 / with3-4.2 — pre-bind outer-column references that
-    live inside a CTE body.  resolveFromTermToCte (codegen.pas:30544) preps
-    each CTE body EAGERLY during sqlite3SelectExpand with a nil outer
-    NameContext, so a correlated reference in the body (e.g. `VALUES(c)` where
-    `c` is an outer result alias, or `SELECT a` where `a` is an outer table
-    column) aborts the prep with "no such column" before the normal deep-walk
-    machinery reaches it.  C never hits this because resolveFromTermToCte only
-    runs the EXPANDER walk on the body; name resolution happens later with the
-    full NameContext chain (select.c:5793..5816 + resolve.c lookupName
-    pNC->pNext climb).  Mirror that here by descending into every CTE body of
-    pSel^.pWith BEFORE expansion and pre-binding its outer refs against
-    pOuterSrc, using each body's own pSrc as the inner scope.  Recurse so a CTE
-    body's own FROM-subqueries and nested WITH clauses are covered too. }
+  { with2-10.1 / with3-4.0 / with3-4.2 — pre-bind outer columns in CTE
+    bodies prepared during expansion. Enclosing result aliases are resolved
+    separately, when the CTE's own FROM sources are known. }
   procedure WalkWithCteBodies(pSel: PSelect; pOuterSrc: PSrcList);
   var
     pWth_:  PWith;
@@ -12310,11 +12241,7 @@ procedure sqlite3ResolveSelectNames(pParse: PParse; p: PSelect;
           ResolveOuterRefs(pBody_^.pHaving,        pOuterSrc, pBody_^.pSrc);
           ResolveOuterRefsInList(pBody_^.pGroupBy, pOuterSrc, pBody_^.pSrc);
           ResolveOuterRefsInList(pBody_^.pOrderBy, pOuterSrc, pBody_^.pSrc);
-          ResolveOuterIDsInList(pBody_^.pEList,    pOuterSrc, pBody_^.pSrc);
-          ResolveOuterIDs(pBody_^.pWhere,          pOuterSrc, pBody_^.pSrc);
-          ResolveOuterIDs(pBody_^.pHaving,         pOuterSrc, pBody_^.pSrc);
-          ResolveOuterIDsInList(pBody_^.pGroupBy,  pOuterSrc, pBody_^.pSrc);
-          ResolveOuterIDsInList(pBody_^.pOrderBy,  pOuterSrc, pBody_^.pSrc);
+          ResolveOuterIDsInSelect(pBody_, pOuterSrc);
           pParse^.pWith := pSavW_;
           { Nested WITH inside this CTE body, and the body's own
             FROM-subqueries. }
@@ -12353,11 +12280,7 @@ procedure sqlite3ResolveSelectNames(pParse: PParse; p: PSelect;
         ResolveOuterRefs(pDeep_^.pHaving,        pOuterSrc, pDeep_^.pSrc);
         ResolveOuterRefsInList(pDeep_^.pGroupBy, pOuterSrc, pDeep_^.pSrc);
         ResolveOuterRefsInList(pDeep_^.pOrderBy, pOuterSrc, pDeep_^.pSrc);
-        ResolveOuterIDsInList(pDeep_^.pEList,    pOuterSrc, pDeep_^.pSrc);
-        ResolveOuterIDs(pDeep_^.pWhere,          pOuterSrc, pDeep_^.pSrc);
-        ResolveOuterIDs(pDeep_^.pHaving,         pOuterSrc, pDeep_^.pSrc);
-        ResolveOuterIDsInList(pDeep_^.pGroupBy,  pOuterSrc, pDeep_^.pSrc);
-        ResolveOuterIDsInList(pDeep_^.pOrderBy,  pOuterSrc, pDeep_^.pSrc);
+        ResolveOuterIDsInSelect(pDeep_, pOuterSrc);
         { subquery2-1.21/1.22 — also pre-resolve outer refs inside the JOIN
           ON clauses of pDeep_'s own FROM-list.  A correlated outer column
           living in a deep JOIN's ON (e.g. `... t2 JOIN t3 ON d*a=f` where
@@ -12426,6 +12349,20 @@ procedure sqlite3ResolveSelectNames(pParse: PParse; p: PSelect;
       PreBindNestedExprSubqOuterRefs(ExprListItems(pList)[k_].pExpr, pOuterSrc);
   end;
 
+  procedure PreBindNestedExprSubqInSelect(pArm: PSelect; pOuterSrc: PSrcList);
+  var
+    sNC: TNameContext;
+  begin
+    PushInnerContext(sNC, pArm);
+    PreBindNestedExprSubqOuterRefsList(pArm^.pEList, pOuterSrc);
+    sNC.uNC.pEList := pArm^.pEList;
+    PreBindNestedExprSubqOuterRefs(pArm^.pWhere, pOuterSrc);
+    PreBindNestedExprSubqOuterRefs(pArm^.pHaving, pOuterSrc);
+    PreBindNestedExprSubqOuterRefsList(pArm^.pGroupBy, pOuterSrc);
+    PreBindNestedExprSubqOuterRefsList(pArm^.pOrderBy, pOuterSrc);
+    pInnerNC := sNC.pNext;
+  end;
+
   procedure PreBindNestedExprSubqOuterRefs(pX: PExpr; pOuterSrc: PSrcList);
   var
     pSub: PSelect;
@@ -12444,19 +12381,11 @@ procedure sqlite3ResolveSelectNames(pParse: PParse; p: PSelect;
           ResolveOuterRefs(pSub^.pHaving,        pOuterSrc, pSub^.pSrc);
           ResolveOuterRefsInList(pSub^.pGroupBy, pOuterSrc, pSub^.pSrc);
           ResolveOuterRefsInList(pSub^.pOrderBy, pOuterSrc, pSub^.pSrc);
-          ResolveOuterIDsInList(pSub^.pEList,    pOuterSrc, pSub^.pSrc);
-          ResolveOuterIDs(pSub^.pWhere,          pOuterSrc, pSub^.pSrc);
-          ResolveOuterIDs(pSub^.pHaving,         pOuterSrc, pSub^.pSrc);
-          ResolveOuterIDsInList(pSub^.pGroupBy,  pOuterSrc, pSub^.pSrc);
-          ResolveOuterIDsInList(pSub^.pOrderBy,  pOuterSrc, pSub^.pSrc);
+          ResolveOuterIDsInSelect(pSub, pOuterSrc);
           { FROM-subqueries one further level down may carry the same ref. }
           WalkDeepFromSubqueries(pSub, pOuterSrc);
           { Recurse into still-deeper expression-subqueries of this level. }
-          PreBindNestedExprSubqOuterRefsList(pSub^.pEList,   pOuterSrc);
-          PreBindNestedExprSubqOuterRefs(pSub^.pWhere,       pOuterSrc);
-          PreBindNestedExprSubqOuterRefs(pSub^.pHaving,      pOuterSrc);
-          PreBindNestedExprSubqOuterRefsList(pSub^.pGroupBy, pOuterSrc);
-          PreBindNestedExprSubqOuterRefsList(pSub^.pOrderBy, pOuterSrc);
+          PreBindNestedExprSubqInSelect(pSub, pOuterSrc);
         end;
         pSub := pSub^.pPrior;
       end;
@@ -13778,6 +13707,7 @@ procedure sqlite3ResolveSelectNames(pParse: PParse; p: PSelect;
     nArg_:  i32;
     pInner: PSelect;
     bCorr:  Boolean;
+    nRefBefore: i32;
     bNestedAgg: Boolean;
     pMatch: PSrcItem;
     matchCol: i32;
@@ -14099,37 +14029,16 @@ procedure sqlite3ResolveSelectNames(pParse: PParse; p: PSelect;
           Exit;
         end;
       end;
-      { Unresolved TK_DOT — mirror resolve.c lookupName cnt==0 tail:
-        emit "no such column: zTab.zCol" and stamp the offset so the
-        CLI caret marker can anchor under the qualifier.
-
-        9.4.divbug.76 — when this SELECT has no FROM clause (p^.pSrc=nil)
-        we cannot tell whether the qualifier names an outer table; the C
-        resolver in this case walks NC->pNext until a match is found or
-        until pNC is null and only then raises the error (resolve.c
-        lookupName loop @341..706).  The Pascal port's recursive
-        sqlite3SelectPrep at codegen.pas:26252 invokes us without an outer
-        NameContext, so we cannot resolve the qualifier here.  Defer the
-        error: leave the TK_DOT intact so the parent level's resolver
-        (which DOES see the outer pSrc via ResolveOuterRefs at
-        codegen.pas:10145..10162) gets a chance to bind it.  If it remains
-        unresolved at codegen time the codegen path (sqlite3ExprCodeTarget)
-        raises the same "no such column" error against the parent.
-
-        istrue-800 (chromium bug 1094247) — the deferral only holds when an
-        enclosing NameContext exists to retry the binding.  A truly top-level
-        SELECT with no FROM clause (pOuterNC=nil) is the end of the
-        NameContext chain: C's lookupName walks pNC->pNext (nil) and then
-        raises "no such column" with cnt==0.  So `SELECT 9 IN (false.false)`
-        must error here rather than silently coding the unresolved TK_DOT to
-        NULL.  Fire the error when the FROM clause has a source, OR when there
-        is no outer NameContext to defer to. }
+      { resolve.c:784..795 — an enclosing SELECT has already had its
+        qualified references bound by ResolveOuterRefs. Its alias context
+        must not suppress a missing-column error. A non-SELECT caller can
+        still defer resolution of a FROM-less expression. }
       if (pE^.pLeft <> nil) and (pE^.pLeft^.op = TK_ID)
          and (pE^.pRight <> nil) and (pE^.pRight^.op = TK_ID)
          and (pE^.pLeft^.u.zToken <> nil)
          and (pE^.pRight^.u.zToken <> nil)
          and (((p^.pSrc <> nil) and (p^.pSrc^.nSrc > 0))
-              or (pOuterNC = nil)) then
+              or (pOuterNC = nil) or (pOuterNC^.pWinSelect <> nil)) then
       begin
         { resolve.c:785..788 — a database qualifier (zDb, captured from the
           3-part `db.tab.col` form before the tree was collapsed to 2-part)
@@ -14450,6 +14359,7 @@ procedure sqlite3ResolveSelectNames(pParse: PParse; p: PSelect;
           Exit;
         end;
       end;
+      if ResolveOuterName(pE) then Exit;
       { 9.4.divbug.87.068 — port resolve.c:719..746.  Before erroring on an
         unresolved bare TK_ID, if it carries EP_DblQuoted *and* DQS-DML is
         enabled (sqlite3_db_config SQLITE_DBCONFIG_DQS_DML 1, default off in
@@ -14503,6 +14413,7 @@ procedure sqlite3ResolveSelectNames(pParse: PParse; p: PSelect;
       emit "no such column: X" (resolve.c:784..795). }
     if pE^.op = TK_ID then
     begin
+      if ResolveOuterName(pE) then Exit;
       { 9.4.divbug.87.068 — same DQS demotion arm for the no-FROM path. }
       if (pE^.flags and EP_DblQuoted) <> 0 then
       begin
@@ -14713,6 +14624,7 @@ procedure sqlite3ResolveSelectNames(pParse: PParse; p: PSelect;
           sqlite3SelectPrep (called again from sqlite3CodeSubselect →
           sqlite3Select) returns immediately without re-processing. }
         pInner := pE^.x.pSelect;
+        nRefBefore := sSelectNC.nRef;
         bCorr  := False;
         { 9.4.divbug.87.019 — pre-resolve outer refs inside deeply nested
           FROM-subqueries BEFORE expanding pInner.  sqlite3SelectExpand
@@ -14728,27 +14640,22 @@ procedure sqlite3ResolveSelectNames(pParse: PParse; p: PSelect;
           ColumnInSrcList loops items and Continues on pSTab=nil so the
           inner-scope test still returns false for columns the inner FROM
           really doesn't have. }
-        if (p^.pSrc <> nil)
-           and ((pInner^.selFlags and SF_HasTypeInfo) = 0) then
-        begin
-          pCompArm := pInner;
-          while pCompArm <> nil do
-          begin
-            WalkDeepFromSubqueries(pCompArm, p^.pSrc);
-            { aggnested-9.1 — also pre-bind correlated outer refs buried inside
-              nested expression-subqueries of this arm's clauses, before expand
-              recursively preps them. }
-            PreBindNestedExprSubqOuterRefsList(pCompArm^.pEList,   p^.pSrc);
-            PreBindNestedExprSubqOuterRefs(pCompArm^.pWhere,       p^.pSrc);
-            PreBindNestedExprSubqOuterRefs(pCompArm^.pHaving,      p^.pSrc);
-            PreBindNestedExprSubqOuterRefsList(pCompArm^.pGroupBy, p^.pSrc);
-            PreBindNestedExprSubqOuterRefsList(pCompArm^.pOrderBy, p^.pSrc);
-            pCompArm := pCompArm^.pPrior;
-          end;
-        end;
-        { Step 1: expand inner pSrc (assign cursors to inner FROM tables). }
         if (pInner^.selFlags and SF_HasTypeInfo) = 0 then
-          sqlite3SelectExpand(pParse, pInner);
+        begin
+          if p^.pSrc <> nil then
+          begin
+            pCompArm := pInner;
+            while pCompArm <> nil do
+            begin
+              WalkDeepFromSubqueries(pCompArm, p^.pSrc);
+              PreBindNestedExprSubqInSelect(pCompArm, p^.pSrc);
+              pCompArm := pCompArm^.pPrior;
+            end;
+          end;
+          { resolve.c:1917..1937 — FROM subqueries inherit the outer
+            context, without visibility of the current arm's results. }
+          sqlite3SelectExpand(pParse, pInner, @sSelectNC);
+        end;
         { misc5-6.2 — if expand surfaced a missing-table error (e.g. inner
           `FROM logs_base` against a nonexistent table), stop here so the
           "no such table" message is preserved.  Without this gate the
@@ -14756,49 +14663,6 @@ procedure sqlite3ResolveSelectNames(pParse: PParse; p: PSelect;
           enclosing select's later LIMIT walk can call sqlite3ErrorMsg,
           which unconditionally frees+replaces pParse^.zErrMsg, clobbering
           the original error (memory: feedback_select1_6_8c). }
-        if pParse^.nErr > 0 then Exit;
-        { resolver01-7.1/7.2 — NC_UEList outer result-alias fallback.
-          Mirror resolve.c:1950..1953 + 658..698: the inner subquery's
-          result-set list (and its other clauses) are resolved with the
-          OUTER select's NameContext as sNC.pNext, and that outer NC carries
-          NC_UEList = the outer p^.pEList.  Pre-resolve any inner bare TK_ID
-          that binds neither in the inner FROM nor the outer FROM but matches
-          an outer result-set ENAME_NAME alias, swapping it for a copy of the
-          aliased expr (resolveAlias, nSubquery=1) BEFORE the inner per-Select
-          resolver runs (which lacks the NC chain).  Gated only on the outer
-          pEList existing; runs across every compound arm and clause that can
-          contain a bare alias reference.
-
-          subquery-3.4.2 — this swap MUST run before the Step-2 correlation
-          detection below: an outer result-set alias inside the inner clauses
-          (e.g. inner HAVING `avg1 > avg2`) only becomes an outer-cursor
-          reference (`avg(a.y)`) AFTER the swap.  Detecting correlation first
-          would leave the subquery wrongly flagged uncorrelated → materialised
-          once → wrong rows.  Mirrors C where resolveAlias and correlation
-          tracking happen in a single resolve pass. }
-        if ((pInner^.selFlags and SF_HasTypeInfo) = 0)
-           and (p^.pEList <> nil) then
-        begin
-          pCompArm := pInner;
-          while (pCompArm <> nil) and (pParse^.nErr = 0) do
-          begin
-            ResolveOuterAliasIDsInList(pCompArm^.pEList,
-                                       p^.pSrc, pCompArm^.pSrc, p^.pEList);
-            ResolveOuterAliasIDs(pCompArm^.pWhere,
-                                 p^.pSrc, pCompArm^.pSrc, p^.pEList);
-            ResolveOuterAliasIDs(pCompArm^.pHaving,
-                                 p^.pSrc, pCompArm^.pSrc, p^.pEList);
-            ResolveOuterAliasIDsInList(pCompArm^.pGroupBy,
-                                       p^.pSrc, pCompArm^.pSrc, p^.pEList);
-            ResolveOuterAliasIDsInList(pCompArm^.pOrderBy,
-                                       p^.pSrc, pCompArm^.pSrc, p^.pEList);
-            pCompArm := pCompArm^.pPrior;
-          end;
-        end;
-        { window1-43.1.2 — the alias swap above may have raised "misuse of
-          aliased window function NAME" (resolve.c:679..683 WRC_Abort).  Stop
-          here so the Step-4 inner sqlite3ResolveSelectNames doesn't clobber
-          it with "no such column: NAME" (Pas sqlite3ErrorMsg overwrites). }
         if pParse^.nErr > 0 then Exit;
         { Step 2: detect outer refs across ALL inner clauses (not just
           pWhere) — correlation can live in pEList, pHaving, pGroupBy,
@@ -14830,24 +14694,7 @@ procedure sqlite3ResolveSelectNames(pParse: PParse; p: PSelect;
             if ExprListRefsOuterTable(pCompArm^.pOrderBy,
                                       p^.pSrc, pCompArm^.pSrc) then bCorr := True;
             { 10.1.bug.131 — also detect unqualified TK_ID outer refs. }
-            if ExprListRefsOuterID(pCompArm^.pEList,
-                                   p^.pSrc, pCompArm^.pSrc) then bCorr := True;
-            if ExprRefsOuterID(pCompArm^.pWhere,
-                               p^.pSrc, pCompArm^.pSrc)   then bCorr := True;
-            if ExprRefsOuterID(pCompArm^.pHaving,
-                               p^.pSrc, pCompArm^.pSrc)   then bCorr := True;
-            if ExprListRefsOuterID(pCompArm^.pGroupBy,
-                                   p^.pSrc, pCompArm^.pSrc) then bCorr := True;
-            { select1-6.22 — the compound's ORDER BY hangs off the top arm
-              (pInner) but its bare-name terms resolve against ANY arm; only
-              terms matching no arm are genuine outer refs. }
-            if (pCompArm = pInner) and (pCompArm^.pPrior <> nil) then
-            begin
-              if CompoundOrderByRefsOuterID(pCompArm^.pOrderBy,
-                                            pInner, p^.pSrc) then bCorr := True;
-            end
-            else if ExprListRefsOuterID(pCompArm^.pOrderBy,
-                                   p^.pSrc, pCompArm^.pSrc) then bCorr := True;
+            if SelectRefsOuterID(pCompArm, p^.pSrc) then bCorr := True;
             { subquery2-1.1/1.2/1.21/1.22 — correlation may live one (or more)
               FROM-subquery levels deeper than pCompArm's own clauses, e.g.
                 `b IN (SELECT x+1 FROM (SELECT DISTINCT f/(a*a) AS x FROM t3))`
@@ -14918,16 +14765,7 @@ procedure sqlite3ResolveSelectNames(pParse: PParse; p: PSelect;
             ResolveOuterRefsInList(pCompArm^.pGroupBy, p^.pSrc, pCompArm^.pSrc);
             ResolveOuterRefsInList(pCompArm^.pOrderBy, p^.pSrc, pCompArm^.pSrc);
             { 10.1.bug.131 — bare-TK_ID outer refs alongside TK_DOT. }
-            ResolveOuterIDsInList(pCompArm^.pEList,   p^.pSrc, pCompArm^.pSrc);
-            ResolveOuterIDs(pCompArm^.pWhere,         p^.pSrc, pCompArm^.pSrc);
-            ResolveOuterIDs(pCompArm^.pHaving,        p^.pSrc, pCompArm^.pSrc);
-            ResolveOuterIDsInList(pCompArm^.pGroupBy, p^.pSrc, pCompArm^.pSrc);
-            { select1-6.22 — compound ORDER BY: skip terms that resolve to any
-              arm of the compound (see CompoundOrderByRefsOuterID above). }
-            if (pCompArm = pInner) and (pCompArm^.pPrior <> nil) then
-              ResolveOuterIDsInCompoundOrderBy(pCompArm^.pOrderBy, pInner, p^.pSrc)
-            else
-              ResolveOuterIDsInList(pCompArm^.pOrderBy, p^.pSrc, pCompArm^.pSrc);
+            ResolveOuterIDsInSelect(pCompArm, p^.pSrc);
             { whereF-6.x — table-valued function args in pSrc may reference
               an OUTER column (json_each(x), json_each(t6.c), etc.).  Mirrors
               C's Walker descent into SrcItem.u1.pFuncArg via lookupName's
@@ -14980,11 +14818,12 @@ procedure sqlite3ResolveSelectNames(pParse: PParse; p: PSelect;
             pCompArm := pCompArm^.pPrior;
           end;
         end;
-        { (resolver01-7.1/7.2 outer result-alias swap now runs above, before
-          the Step-2 correlation detection — see subquery-3.4.2 note.) }
-        { Step 4: resolve inner clauses against inner pSrc. }
+        { Step 4: resolve inner clauses. As in resolve.c:1382..1388, an
+          outer alias resolved here can introduce a correlation even if
+          the initial column scan found none (subquery-3.4.2). }
         if (pInner^.selFlags and SF_HasTypeInfo) = 0 then
-          sqlite3ResolveSelectNames(pParse, pInner, nil);
+          sqlite3ResolveSelectNames(pParse, pInner, @sSelectNC);
+        if sSelectNC.nRef <> nRefBefore then bCorr := True;
         { Step 5: Mark as prepared so sqlite3SelectPrep doesn't re-run. }
         sqlite3SelectAddTypeInfo(pParse, pInner);
         if bCorr then
@@ -15086,40 +14925,8 @@ procedure sqlite3ResolveSelectNames(pParse: PParse; p: PSelect;
       if (pE^.u.zToken <> nil) and ExprUseXList(pE) then
       begin
         if pE^.x.pList <> nil then nArg_ := pE^.x.pList^.nExpr else nArg_ := 0;
-        pDef_ := sqlite3FindFunction(pParse^.db, pE^.u.zToken, nArg_,
-                                     pParse^.db^.enc, 0);
-        if pDef_ = nil then
-        begin
-          { Faithful arm of resolve.c:1131..1137 — second lookup with
-            nArg=-2 distinguishes "no such function" from "wrong number
-            of arguments to function".  matchQuality treats nArg=-2 as
-            an arity-agnostic perfect match for any registered FuncDef
-            with xSFunc set. }
-          pDef_ := sqlite3FindFunction(pParse^.db, pE^.u.zToken, -2,
-                                       pParse^.db^.enc, 0);
-          { resolve.c:1234 — the entire error-emission block is wrapped in
-            `if( 0==IN_RENAME_OBJECT )`.  Under ALTER ... RENAME re-parse
-            (eParseMode>=PARSE_MODE_RENAME) C leaves pDef=0 as a no-op
-            placeholder and does NOT raise "no such function" / "wrong
-            number of arguments"; the rename machinery only needs token
-            positions, not a resolvable function. }
-          if (pParse^.db^.init.busy = 0) and (not InRenameObject(pParse)) then
-          begin
-            if pDef_ = nil then
-              sqlite3ErrorMsg(pParse, sqlite3MPrintf(pParse^.db,
-                'no such function: %s', [pE^.u.zToken]))
-            else
-              sqlite3ErrorMsg(pParse, sqlite3MPrintf(pParse^.db,
-                'wrong number of arguments to function %s()',
-                [pE^.u.zToken]));
-            { Mirror C's %#T format spec (printf.c:954..962), which records
-              the start-byte offset of the offending function-call expression
-              on db^.errByteOffset so that the CLI caret marker (10.1.bug.80)
-              points at the failing token rather than column 0. }
-            sqlite3RecordErrorOffsetOfExpr(pParse^.db, pE);
-          end;
-        end
-        else if (pDef_^.funcFlags and SQLITE_FUNC_UNLIKELY) <> 0 then
+        pDef_ := resolveFunctionName(pParse, pE, nArg_);
+        if (pDef_ <> nil) and ((pDef_^.funcFlags and SQLITE_FUNC_UNLIKELY) <> 0) then
         begin
           ExprSetProperty(pE, EP_Unlikely);
           if nArg_ = 2 then
@@ -15207,6 +15014,23 @@ procedure sqlite3ResolveSelectNames(pParse: PParse; p: PSelect;
               'FILTER may not be used with non-aggregate %s()',
               [pE^.u.zToken]));
             sqlite3RecordErrorOffsetOfExpr(pParse^.db, pE);
+          end;
+          { resolve.c:1314..1325. Resolve the window in its SELECT's
+            name context, while enclosing WITH scopes are still visible.
+            WindowUpdate first copies a named window's expression lists.
+            Correlated subqueries can revisit a resolved window. }
+          if (pWin_ <> nil) and (pParse^.nErr = 0) then
+          begin
+            if pWin_^.pWFunc = nil then
+            begin
+              sqlite3WindowUpdate(pParse, p^.pWinDefn, pWin_, pDef_);
+              iCol := gNcAllowAggWin;
+              gNcAllowAggWin := gNcAllowAggWin and not NC_AllowWin;
+              if pParse^.nErr = 0 then ResolveExprList(pWin_^.pPartition);
+              if pParse^.nErr = 0 then ResolveExprList(pWin_^.pOrderBy);
+              gNcAllowAggWin := iCol;
+            end;
+            sqlite3WindowLink(p, pWin_);
           end;
         end;
         { divbug.14 (residual aggorderby-1.3) — resolve.c:1288..1290.  If
@@ -15314,6 +15138,7 @@ procedure sqlite3ResolveSelectNames(pParse: PParse; p: PSelect;
     alias-tag path is kept as a fallback for the case where no input
     column matches (resolver01-5.3 `GROUP BY mx`). }
   function ColumnInFromClause(zName: PAnsiChar): Boolean; forward;
+  procedure ResolveAliasInHaving(pE: PExpr); forward;
 
   procedure ResolveAliasOrderByCol(pList: PExprList; forGroupBy: Boolean);
   var
@@ -15325,7 +15150,10 @@ procedure sqlite3ResolveSelectNames(pParse: PParse; p: PSelect;
     items := ExprListItems(pList);
     for i := 0 to pList^.nExpr - 1 do
     begin
-      if items[i].u.x.iOrderByCol <> 0 then Continue;
+      { resolve.c:1818 — a result position belongs to the current SELECT.
+        Clear it before the alias, integer and expression passes. A window
+        rewrite moves GROUP BY to a subquery with a different result list. }
+      items[i].u.x.iOrderByCol := 0;
       pE2 := sqlite3ExprSkipCollateAndLikely(items[i].pExpr);
       if pE2 = nil then Continue;
       if forGroupBy and (pE2^.op = TK_ID) and (pE2^.u.zToken <> nil)
@@ -15333,7 +15161,11 @@ procedure sqlite3ResolveSelectNames(pParse: PParse; p: PSelect;
         Continue;
       iCol := ResolveAsName(p^.pEList, pE2);
       if iCol > 0 then
-        items[i].u.x.iOrderByCol := u16(iCol);
+        items[i].u.x.iOrderByCol := u16(iCol)
+      else
+        { resolve.c:658..698 — expressions such as GROUP BY z+0 and
+          ORDER BY +z can contain aliases below the root. }
+        ResolveAliasInHaving(items[i].pExpr);
     end;
   end;
 
@@ -15608,44 +15440,22 @@ procedure sqlite3ResolveSelectNames(pParse: PParse; p: PSelect;
       end;
   end;
 
-  { resolve.c:658..698 NC_UEList fallback for HAVING.  HAVING is a single
-    boolean expression rather than an ExprList, so the iOrderByCol pre-tag
-    used for ORDER BY / GROUP BY does not apply.  Walk pHaving's tree and
-    rewrite each bare TK_ID that (a) does not match any FROM column and
-    (b) matches a result-set ENAME_NAME alias into a copy of the matching
-    pEList expression, via resolveAlias (the C `resolveAlias` swap).  The
-    pEList items are already resolved (TK_COLUMN, etc.) by the time this
-    runs, so the swapped-in expr needs no further name resolution. }
-  procedure ResolveAliasInHaving(pE: PExpr); forward;
-
+  { resolve.c:619..658 — a visible rowid takes precedence over an alias
+    just like a declared column. }
   function ColumnInFromClause(zName: PAnsiChar): Boolean;
   var
-    pSrc:  PSrcList;
-    base:  PSrcItem;
-    pIt:   PSrcItem;
-    j:     i32;
+    pMatch: PSrcItem;
+    iCol: i32;
   begin
-    Result := False;
-    if (zName = nil) or (zName^ = #0) then Exit;
-    pSrc := p^.pSrc;
-    if pSrc = nil then Exit;
-    base := SrcListItems(pSrc);
-    for j := 0 to pSrc^.nSrc - 1 do
-    begin
-      pIt := PSrcItem(PByte(base) + j * SizeOf(TSrcItem));
-      if pIt^.pSTab = nil then Continue;
-      if sqlite3ColumnIndex(pIt^.pSTab, zName) >= 0 then
-      begin
-        Result := True;
-        Exit;
-      end;
-    end;
+    if (zName = nil) or (zName^ = #0) then Exit(False);
+    Result := ColumnInSrcList(p^.pSrc, zName, pMatch, iCol)
+           or ((sqlite3IsRowid(zName) <> 0) and SrcListHasVisibleRowid(p^.pSrc));
   end;
 
   { 9.4.divbug.70.c — ExprIsOrContainsAggregate is consulted by the alias
     arm below when descending into the args of an aggregate function call
     inside HAVING (resolve.c:670..683 aliased-aggregate misuse detection);
-    its forward declaration moved up next to ResolveOuterAliasIDsDepth's
+    its forward declaration is next to ResolveOuterName
     (window1-43.x uses it there too). }
   function IsAggregateFunctionCall(pX: PExpr): Boolean;
   var
@@ -15694,7 +15504,6 @@ procedure sqlite3ResolveSelectNames(pParse: PParse; p: PSelect;
        and (pE^.u.zToken <> nil) and (pE^.u.zToken^ <> #0) then
     begin
       if ColumnInFromClause(pE^.u.zToken) then Exit;
-      if sqlite3IsRowid(pE^.u.zToken) <> 0 then Exit;
       iCol := ResolveAsName(p^.pEList, pE);
       if iCol > 0 then
       begin
@@ -15741,6 +15550,8 @@ procedure sqlite3ResolveSelectNames(pParse: PParse; p: PSelect;
     end;
   end;
 
+  { resolve.c:658..698 — substitute resolved result aliases in HAVING
+    and in expressions inside GROUP BY and ORDER BY. }
   procedure ResolveAliasInHaving(pE: PExpr);
   begin
     ResolveAliasInHavingEx(pE, False);
@@ -15832,7 +15643,6 @@ procedure sqlite3ResolveSelectNames(pParse: PParse; p: PSelect;
        and (pE^.u.zToken <> nil) and (pE^.u.zToken^ <> #0) then
     begin
       if ColumnInFromClause(pE^.u.zToken) then Exit;
-      if sqlite3IsRowid(pE^.u.zToken) <> 0 then Exit;
       iCol := ResolveAsName(p^.pEList, pE);
       if iCol > 0 then
       begin
@@ -16099,6 +15909,7 @@ procedure sqlite3ResolveSelectNames(pParse: PParse; p: PSelect;
 
 var
   pTopSel:    PSelect;
+  pSavedWith: PWith;
   isCompound: Boolean;
   deferOB:    Boolean;
   i_:         i32;          { 9.4.divbug.30 — ORDER BY alias walk index }
@@ -16116,8 +15927,14 @@ begin
   { resolve.c:1948 sNC.ncFlags = NC_AllowAgg|NC_AllowWin; both flags default
     set at top-level SELECT resolution.  Cleared in C when descending into an
     aggregate function's FILTER subtree (resolve.c:1297 with !pWin). }
+  pInnerNC := nil;
   savedNcAllowAggWin := gNcAllowAggWin;
   gNcAllowAggWin := NC_AllowAgg or NC_AllowWin;
+  { In C, selectExpander visits expression subqueries before the WITH
+    stack is popped. This resolver expands them lazily in ResolveExpr.
+    Reuse the chain linked by sqlite3SelectExpand for that traversal. }
+  pSavedWith := pParse^.pWith;
+  if p^.pWith <> nil then pParse^.pWith := p^.pWith;
   { Walk the compound pPrior chain so every leaf SELECT in a UNION ALL
     has its expressions resolved against its own FROM clause.  Mirrors
     C resolve.c which dispatches per-Select via the walker. }
@@ -16131,7 +15948,17 @@ begin
     ResolveCompoundOrderBy (called from the left-most iteration) rather than
     handling it per-select here. }
   deferOB := isCompound and (p = pTopSel);
+  { resolve.c:1948..1979 — enable NC_UEList only after resolving this
+    arm's result set. Otherwise a scalar subquery can expand its own
+    result alias recursively (window1-61.1). }
+  FillChar(sSelectNC, SizeOf(sSelectNC), 0);
+  sSelectNC.pParse := pParse;
+  sSelectNC.pSrcList := p^.pSrc;
+  sSelectNC.pWinSelect := p;
+  sSelectNC.pNext := pOuterNC;
   ResolveExprList(p^.pEList);
+  sSelectNC.uNC.pEList := p^.pEList;
+  sSelectNC.ncFlags := NC_UEList;
   { 9.4.divbug.70.c — port of resolve.c:1261..1265 nested-aggregate detection.
     `SELECT SUM(min(f1))…` clears NC_AllowAgg when descending into SUM's args;
     if min is then detected as aggregate, resolve.c emits
@@ -16142,9 +15969,9 @@ begin
     CheckNestedAggInList(p^.pEList);
   { resolve.c:2001..2012 — under IN_RENAME_OBJECT only, resolve the
     ORDER BY and PARTITION BY expression lists of every WINDOW definition
-    on this SELECT (Select->pWinDefn).  Normal code generation resolves
-    these later via sqlite3WindowRewrite, but the ALTER TABLE rename
-    helper never runs codegen, so without this the bare TK_ID column refs
+    on this SELECT (Select->pWinDefn).  Normal name resolution works on
+    copies made by sqlite3WindowUpdate. Rename needs the original tokens,
+    so without this the bare TK_ID column refs
     inside `WINDOW w AS (ORDER BY a)` stay unresolved and renameColumnExprCb
     (which only matches TK_COLUMN) never sees them — so a renamed column is
     not rewritten in the trigger body (altertab3-1.2/1.3). }
@@ -16245,23 +16072,6 @@ begin
     nErr=0 so the FIRST-resolved error (the result set) is preserved. }
   if (p^.pOrderBy <> nil) and (not deferOB) and (pParse^.nErr = 0) then
     ResolveAliasOrderByCol(p^.pOrderBy, False);
-
-  { 9.4.divbug.30 — port resolve.c:658..698 NC_UEList fallback for ORDER BY.
-    When an ORDER BY term is an expression *containing* a bare TK_ID alias
-    (e.g. `ORDER BY +x` where x is an AS-alias on a result column), the
-    integer/structural arms below don't catch it and ResolveExprList raises
-    "no such column: x".  The HAVING alias-rewriter already walks the tree
-    swapping alias TK_IDs for the underlying result-set expression; reuse
-    it here so bare aliases inside any ORDER BY sub-expression bind to the
-    alias target before name resolution (collate8-1.15). }
-  if (p^.pOrderBy <> nil) and (not deferOB) and (p^.pEList <> nil)
-     and (pParse^.nErr = 0) then
-  begin
-    items_ := ExprListItems(p^.pOrderBy);
-    for i_ := 0 to p^.pOrderBy^.nExpr - 1 do
-      if items_[i_].u.x.iOrderByCol = 0 then
-        ResolveAliasInHaving(items_[i_].pExpr);
-  end;
 
   if (not deferOB) and (pParse^.nErr = 0) then
     ResolveExprList(p^.pOrderBy);
@@ -16403,6 +16213,7 @@ begin
   p := p^.pPrior;
   end;
   p := pTopSel;
+  pParse^.pWith := pSavedWith;
   { filter1-2.2/2.3 — restore the unit-level NC_AllowAgg/NC_AllowWin tracker
     so that an outer (caller's) sqlite3ResolveSelectNames invocation sees
     its own previously-saved flag state.  The local 'savedNcAllowAggWin' was
@@ -17283,12 +17094,8 @@ begin
     if exprHasWin(items[i].pExpr) then begin Result := True; Exit; end;
 end;
 
-{ firstEListWindow — return the first Window object referenced by any
-  EP_WinFunc expression in pList, or nil.  Used by pushDownWhereTerms to
-  recover the window's PARTITION BY list for restriction (6c) when this
-  port's resolver has not linked the window onto Select->pWin (the
-  FROM-subquery resolution path leaves pSubq^.pWin = nil even though the
-  result-set expression carries y.pWin). }
+{ firstEListWindow — fallback for pushDownWhereTerms restriction (6c)
+  when the SELECT has no linked window list. }
 function firstEListWindow(pList: PExprList): PWindow;
 
   function exprWin(pE: PExpr): PWindow;
@@ -17378,6 +17185,29 @@ begin
   items := ExprListItems(pList);
   for i := 0 to pList^.nExpr - 1 do
     if exprHasAgg(items[i].pExpr) then begin Result := True; Exit; end;
+end;
+
+function exprNodeHasAggFunc(pWalker: PWalker; pExpr: PExpr): i32; cdecl; forward;
+
+{ resolve.c:1314..1353 distinguishes OVER from an aggregate at this level.
+  Keep walking the arguments and window specification, which may themselves
+  contain aggregates. A FILTER without OVER is an ordinary aggregate. }
+function windowAggregateCheck(pWalker: PWalker; pExpr: PExpr): i32; cdecl;
+begin
+  if exprIsWindowFunc(pExpr) then Exit(WRC_Continue);
+  if (pExpr^.op = TK_AGG_FUNCTION) and (pExpr^.op2 = 0) then Exit(WRC_Abort);
+  Result := exprNodeHasAggFunc(pWalker, pExpr);
+end;
+
+function windowSelectHasAggregate(pParse: PParse; pSel: PSelect): Boolean;
+var
+  w: TWalker;
+begin
+  FillChar(w, SizeOf(w), 0);
+  w.pParse := pParse;
+  w.xExprCallback := @windowAggregateCheck;
+  { Leave xSelectCallback unset to exclude nested SELECT scopes. }
+  Result := sqlite3WalkExprList(@w, pSel^.pEList) = WRC_Abort;
 end;
 
 { pushDownWhereTerms — port of select.c:5125..5286.  Try to copy constant
@@ -17536,19 +17366,12 @@ begin
         Dec(nChng);
         Break;
       end;
-      { windowD-1.4 / 2.6 — route the pushed-down term to HAVING only for a
-        genuine aggregate subquery, not a window-function one.  C never sets
-        SF_Aggregate on a pure window query (window funcs set NC_HasWin, not
-        NC_HasAgg — resolve.c:1314..1326/1961), so select.c:5277 always takes
-        the `pSubq->pWhere` branch for window queries.  This Pascal port's
-        selectMarkAggregate conflates window funcs into SF_Aggregate (its
-        exprNodeHasAggFunc walker keys off xFinalize and does not exclude
-        EP_WinFunc), so without this check the term would wrongly land in a
-        synthesized HAVING — raising a spurious "HAVING clause on a
-        non-aggregate query" and dropping the matching row.  Detect the
-        window case directly and fall back to the pWhere branch. }
+      { resolve.c:1961, select.c:5277. GROUP BY or an aggregate in the
+        result set requires HAVING, even with windows. selectMarkAggregate
+        also marks pure windows SF_Aggregate because they have xFinalize. }
       if ((pSubq^.selFlags and SF_Aggregate) <> 0)
-         and not selectEListHasWinFunc(pSubq^.pEList) then
+         and ((pSubq^.pGroupBy <> nil) or not selectEListHasWinFunc(pSubq^.pEList)
+              or windowSelectHasAggregate(pParse, pSubq)) then
         pSubq^.pHaving := sqlite3ExprAnd(pParse, pSubq^.pHaving, pNew)
       else
         pSubq^.pWhere  := sqlite3ExprAnd(pParse, pSubq^.pWhere, pNew);
@@ -18168,7 +17991,7 @@ function findRightmost(p: PSelect): PSelect; forward;
 
 procedure sqlite3SelectPopWith(pWalker: PWalker; pSel: PSelect); cdecl;
 { Port of sqlite3SelectPopWith — select.c:5857..5866.  xSelectCallback2 used
-  by sqlite3SelectExpand.  When unwinding back through the rightmost SELECT
+  by sqlite3SelectExpand.  When unwinding back through the leftmost SELECT
   of a compound, pop its WITH clause off the parser's pWith stack. }
 var
   pPrs:  PParse;
@@ -32794,7 +32617,8 @@ begin
     end;
     if pParse^.nErr = 0 then
     begin
-      PPointer(PByte(pw) + 8)^ := pParse^.pWith; { pw->pOuter = pParse->pWith }
+      Assert(pParse^.pWith <> pw);
+      pw^.pOuter := pParse^.pWith;
       pParse^.pWith := pw;
     end;
   end;
@@ -32878,7 +32702,7 @@ begin
   if pParse^.db^.mallocFailed <> 0 then Exit;
   if p = nil then Exit;
   if (p^.selFlags and SF_HasTypeInfo) <> 0 then Exit;
-  sqlite3SelectExpand(pParse, p);
+  sqlite3SelectExpand(pParse, p, pOuterNC);
   if pParse^.nErr <> 0 then Exit;
   { resolve.c:2069..2074 — every arm of a compound SELECT (including a
     multi-row VALUES, which is a compound of SF_Values arms) must have the
@@ -34066,7 +33890,8 @@ end;
   1 on success, 2 on error.  Recursive-CTE arm is NOT yet ported — sets
   parse error if SF_Compound is detected on the CTE body so the caller
   surfaces a graceful failure rather than silently producing wrong rows. }
-function resolveFromTermToCte(pParse: PParse; pFrom: PSrcItem): i32;
+function resolveFromTermToCte(pParse: PParse; pFrom: PSrcItem;
+  pOuterNC: PNameContext): i32;
 var
   pCt:   PCte;
   pWthC: Pointer;
@@ -34259,7 +34084,7 @@ begin
       pCt^.zCteErr := PAnsiChar('circular reference: %s');
       Assert(pRecTerm^.pWith = nil);
       pRecTerm^.pWith := pSel^.pWith;
-      sqlite3SelectExpand(pParse, pRecTerm);
+      sqlite3SelectExpand(pParse, pRecTerm, pOuterNC);
       pRecTerm^.pWith := nil;
       pCt^.zCteErr := nil;
       pParse^.pWith := pSavedWith;
@@ -34359,7 +34184,7 @@ begin
       with zCteErr="circular reference" matches the original behaviour and
       catches an in-subquery self-reference as "circular reference"
       (with1-7.4). }
-    sqlite3SelectPrep(pParse, pSel, nil);
+    sqlite3SelectPrep(pParse, pSel, pOuterNC);
     if pParse^.nErr <> 0 then
     begin
       pParse^.pWith := pSavedWith;
@@ -34392,7 +34217,7 @@ begin
        and cteRecursiveArmsHaveExtraRef(pSel, pRecTerm, pCt^.zName) then
       pCt^.zCteErr := PAnsiChar('multiple recursive references: %s');
 
-    sqlite3SelectPrep(pParse, pSel, nil);
+    sqlite3SelectPrep(pParse, pSel, pOuterNC);
     { A self-reference bound during the prep trips zCteErr (the pre-classified
       message).  Defer the bail to AFTER the column-count check below so a
       wrong-width anchor whose expand also raised "no tables specified"
@@ -34648,9 +34473,10 @@ begin
   Result := WRC_Continue;
 end;
 
-procedure sqlite3SelectExpand(pParse: PParse; pSelect: PSelect);
+{ Iterative equivalent of selectExpander for the terms of a compound. }
+procedure expandSelectTerms(pParse: PParse; pSelect: PSelect;
+  pOuterNC: PNameContext);
 var
-  w:        TWalker;
   pSrc:     PSrcList;
   pItem:    PSrcItem;
   base:     PSrcItem;
@@ -34676,7 +34502,6 @@ var
   iLtoR_LT, iLtoR_LC: i32;
   zSavedAuthCtx: PAnsiChar;  { resolve.c:1921 — saved pParse->zAuthContext }
   pVwBody:    PSelect;       { view body SELECT being expanded }
-  pSavedWith: PWith;         { BUG-2 — saved use-site pParse->pWith }
   pVwWith:    PWith;         { BUG-2 — view body's own bView-marked With }
   zVwMsg:     PAnsiChar;     { BUG-1 — column-count mismatch message buffer }
   db:         PTsqlite3;
@@ -34684,21 +34509,6 @@ var
   riskThreshold: u8;                   { 1 if SQLITE_TrustedSchema else 0 }
 begin
   db := pParse^.db;
-  FillChar(w, SizeOf(w), 0);
-  w.pParse := pParse;
-  w.xExprCallback := TExprCallback(@sqlite3ExprWalkNoop);
-  if pParse^.parseFlags and PARSEFLAG_HasCompound <> 0 then
-  begin
-    w.xSelectCallback := @convertCompoundSelectToSubquery;
-    w.xSelectCallback2 := nil;
-    sqlite3WalkSelect(@w, pSelect);
-  end;
-  { Push the SELECT's WITH onto pParse^.pWith for CTE name lookup
-    (select.c:5991).  bFree=0 — the WITH is owned by the Select, freed
-    when the Select is freed.  The post-walk sqlite3SelectPopWith pops
-    it back. }
-  if (pSelect <> nil) and (pSelect^.pWith <> nil) then
-    sqlite3WithPush(pParse, pSelect^.pWith, 0);
 
   { FROM-clause resolution loop — minimum viable selectExpander.  Walks
     the compound pPrior chain so every leaf SELECT in a UNION ALL / etc.
@@ -34779,12 +34589,12 @@ begin
              and (pSubSel^.pOrderBy = nil)
              and ((pSubSel^.selFlags and SF_HasTypeInfo) = 0) then
           begin
-            sqlite3SelectExpand(pParse, pSubSel);
+            sqlite3SelectExpand(pParse, pSubSel, pOuterNC);
             if pParse^.nErr = 0 then
             begin
               pSubSel^.pOrderBy := pSelect^.pOrderBy;
               pSelect^.pOrderBy := nil;
-              sqlite3ResolveSelectNames(pParse, pSubSel, nil);
+              sqlite3ResolveSelectNames(pParse, pSubSel, pOuterNC);
               pSelect^.pOrderBy := pSubSel^.pOrderBy;
               pSubSel^.pOrderBy := nil;
               if pParse^.nErr = 0 then
@@ -34792,7 +34602,7 @@ begin
             end;
           end
           else
-            sqlite3SelectPrep(pParse, pSubSel, nil);
+            sqlite3SelectPrep(pParse, pSubSel, pOuterNC);
           pParse^.zAuthContext := zSavedAuthCtx;
           if pParse^.nErr <> 0 then Exit;
           { resolve.c:1929..1938 — if resolving the FROM sub-query's names
@@ -34847,7 +34657,7 @@ begin
           lookup.  rcCte=1 means the SrcItem was rewritten into a
           subquery FROM-item carrying the CTE body; recurse into the
           subquery branch above by jumping back to start of iteration. }
-        rcCte := resolveFromTermToCte(pParse, pItem);
+        rcCte := resolveFromTermToCte(pParse, pItem, pOuterNC);
         if rcCte > 1 then Exit;
         if rcCte = 1 then
         begin
@@ -34975,10 +34785,7 @@ begin
             so searchWith() stops at the bView barrier and never reaches the
             use-site WITH.  Here the view body (pVwBody) has pWith=nil, so
             install a bView-marked With (allocate one if absent) before the
-            recursive prep; sqlite3SelectExpand pushes pVwBody^.pWith itself.
-            Save/restore pParse^.pWith so the outer WITH stack is intact
-            afterwards (mirrors with3 commit 4925b50's pSavedWith pattern). }
-          pSavedWith := pParse^.pWith;
+            recursive prep; sqlite3SelectExpand pushes and pops this WITH. }
           pVwWith := pVwBody^.pWith;
           if pVwWith = nil then
           begin
@@ -35008,7 +34815,6 @@ begin
           sqlite3SelectPrep(pParse, pVwBody, nil);
           Dec(gViewBodyExpandDepth);
           pParse^.zAuthContext := zSavedAuthCtx;
-          pParse^.pWith := pSavedWith;
           if pParse^.nErr <> 0 then Exit;
           { BUG-1 / select.c:7773..7779 — catch a mismatch between the view's
             DECLARED column count (CREATE VIEW v(a,b) ...) and the number of
@@ -35289,9 +35095,7 @@ begin
     USING" emitted by sqlite3SrcListAppendFromTerm for `FROM t1 USING(a)`,
     which returns a nil/empty FROM); without this gate expandStar then sees an
     empty FROM and overwrites the real diagnostic with "no tables specified"
-    (join-3.5).  Honour the nErr gate so the first/authoritative message wins.
-    (Still fall through to the SelectPopWith tail-call to keep the pWith stack
-    balanced.) }
+    (join-3.5).  Honour the nErr gate so the first/authoritative message wins. }
   if pParse^.nErr = 0 then
   begin
     pCur := pSelect;
@@ -35322,14 +35126,37 @@ begin
   if (sqlite3TreeTrace and $8) <> 0 then
     sqlite3DebugPrintf('After result-set wildcard expansion:'#10, []);
   {$ENDIF}
+end;
 
-  { Tail-call sqlite3SelectPopWith via walker so the parser-supplied
-    pWith stack stays balanced.  This was the only behaviour of the
-    Phase 6.5 stub before sub-progress 6 took over. }
-  w.xSelectCallback := nil;
-  w.xSelectCallback2 := TSelectCallback2(@sqlite3SelectPopWith);
-  w.eCode := 0;
-  sqlite3WalkSelect(@w, pSelect);
+{ select.c:6369. Each invocation expands one compound and recurses into
+  FROM subqueries. Pair its push with the leftmost term's pop directly,
+  even on an early return from expandSelectTerms. A separate walk with
+  xSelectCallback=nil never invokes xSelectCallback2 (walker.c:205). }
+procedure sqlite3SelectExpand(pParse: PParse; pSelect: PSelect;
+  pOuterNC: PNameContext);
+var
+  w: TWalker;
+  pLeft: PSelect;
+begin
+  if pSelect = nil then Exit;
+  FillChar(w, SizeOf(w), 0);
+  w.pParse := pParse;
+  w.xExprCallback := @sqlite3ExprWalkNoop;
+  if pParse^.parseFlags and PARSEFLAG_HasCompound <> 0 then
+  begin
+    w.xSelectCallback := @convertCompoundSelectToSubquery;
+    sqlite3WalkSelect(@w, pSelect);
+  end;
+  if (pSelect^.pWith <> nil) and (pParse^.nErr = 0) then
+  begin
+    sqlite3WithPush(pParse, pSelect^.pWith, 0);
+    expandSelectTerms(pParse, pSelect, pOuterNC);
+    pLeft := pSelect;
+    while pLeft^.pPrior <> nil do pLeft := pLeft^.pPrior;
+    sqlite3SelectPopWith(@w, pLeft);
+  end
+  else
+    expandSelectTerms(pParse, pSelect, pOuterNC);
 end;
 
 { selectAddSubqueryTypeInfo — fill datatype/affinity/coll on FROM-clause
@@ -37092,210 +36919,6 @@ begin
   end;
 end;
 
-{ window8-8.1/8.3 — clear a PREMATURE SF_HasTypeInfo stamp on subqueries
-  inside an INLINE window PARTITION BY / ORDER BY list.
-
-  C resolves window partition/order-by expressions during the resolver pass
-  (resolve.c:1321..1322), so by the time sqlite3SelectAddTypeInfo runs a
-  partition subquery is already fully expanded+resolved.  This port defers all
-  window partition/order-by resolution to the codegen-time linkWindowsForSelect
-  pass below (sqlite3ResolveExprListNames at codegen.pas:34826), which runs
-  AFTER sqlite3SelectPrep -> sqlite3SelectAddTypeInfo.
-
-  sqlite3SelectAddTypeInfo's walker descends into the inline window's partition
-  subquery (via walkWindowList's EP_WinFunc arm) and stamps SF_HasTypeInfo on
-  it BEFORE it has ever been expanded or resolved.  The later resolution then
-  short-circuits resolveSubqueryOuterRefs' expand (it is gated on
-  SF_HasTypeInfo==0) and the subquery body (e.g. `SELECT t FROM map WHERE v=a`)
-  is never resolved — so its outer reference `a` does not bind to the outer
-  cursor and the partition key is a constant, collapsing the per-partition
-  restart into one un-partitioned running aggregate.
-
-  Named windows are unaffected: their definition lives in pWinDefn (the walker
-  does not descend there) and pWin->pPartition is still nil at AddTypeInfo time.
-
-  Fix: a subquery that carries SF_HasTypeInfo but was never actually expanded
-  (SF_Expanded clear) is a victim of the premature stamp; drop SF_HasTypeInfo
-  so the resolution below performs the real expand+resolve, matching the named
-  path.
-
-  window1-34.2 — the victims are not only the window list's TOP-LEVEL
-  x.pSelect: the AddTypeInfo walker stamps every Select it reaches, so a
-  subquery nested in the victim's own ORDER BY (`... OVER (ORDER BY (SELECT
-  ... ORDER BY (SELECT total(d) FROM (SELECT 1 AS d))))`) and that nested
-  subquery's FROM subqueries are stamped too.  Their later sqlite3Select
-  then skips SelectPrep entirely, the FROM item keeps pSTab=nil, and
-  disableUnusedSubqueryResultColumns AVs on the nil Table.  Walk the whole
-  expression tree and every nested Select, clearing each premature stamp
-  (SF_HasTypeInfo set, SF_Expanded clear) on the way. }
-procedure clearPrematureWinSubqTypeInfo(pList: PExprList);
-
-  procedure clearExpr(pE: PExpr); forward;
-  procedure clearSel(pSel: PSelect); forward;
-
-  procedure clearList(pL: PExprList);
-  var
-    items_: PExprListItem;
-    i_: i32;
-  begin
-    if pL = nil then Exit;
-    items_ := ExprListItems(pL);
-    for i_ := 0 to pL^.nExpr - 1 do
-      clearExpr(items_[i_].pExpr);
-  end;
-
-  procedure clearSel(pSel: PSelect);
-  var
-    base_: PSrcItem;
-    pIt_:  PSrcItem;
-    j_:    i32;
-  begin
-    while pSel <> nil do
-    begin
-      if ((pSel^.selFlags and SF_HasTypeInfo) <> 0)
-         and ((pSel^.selFlags and SF_Expanded) = 0) then
-        pSel^.selFlags := pSel^.selFlags and (not u32(SF_HasTypeInfo));
-      clearList(pSel^.pEList);
-      clearExpr(pSel^.pWhere);
-      clearList(pSel^.pGroupBy);
-      clearExpr(pSel^.pHaving);
-      clearList(pSel^.pOrderBy);
-      if pSel^.pSrc <> nil then
-      begin
-        base_ := SrcListItems(pSel^.pSrc);
-        for j_ := 0 to pSel^.pSrc^.nSrc - 1 do
-        begin
-          pIt_ := PSrcItem(PByte(base_) + j_ * SizeOf(TSrcItem));
-          if SrcItemIsSubquery(pIt_^.fg) and (pIt_^.u4.pSubq <> nil) then
-            clearSel(pIt_^.u4.pSubq^.pSelect);
-        end;
-      end;
-      pSel := pSel^.pPrior;
-    end;
-  end;
-
-  procedure clearExpr(pE: PExpr);
-  begin
-    if pE = nil then Exit;
-    if ExprHasProperty(pE, EP_TokenOnly or EP_Leaf) then Exit;
-    clearExpr(pE^.pLeft);
-    clearExpr(pE^.pRight);
-    if ExprHasProperty(pE, EP_WinFunc) and (pE^.y.pWin <> nil) then
-    begin
-      clearList(pE^.y.pWin^.pPartition);
-      clearList(pE^.y.pWin^.pOrderBy);
-      clearExpr(pE^.y.pWin^.pFilter);
-    end;
-    if (pE^.flags and EP_xIsSelect) <> 0 then
-      clearSel(pE^.x.pSelect)
-    else
-      clearList(pE^.x.pList);
-  end;
-
-begin
-  clearList(pList);
-end;
-
-{ Phase 6.26 helper — gather window functions in pSel and finish the
-  resolve-time wiring (sqlite3WindowUpdate + sqlite3WindowLink).  The
-  pas resolver doesn't yet implement the resolve.c:1314..1325 arm, so
-  this stand-in walks pEList nodes carrying EP_WinFunc and links each
-  window into pSel^.pWin.  Recursion keeps the obvious nested shapes
-  (TK_PLUS, TK_FUNCTION args, etc.) covered without porting the full
-  walker.
-
-  TK_FUNCTION → TK_AGG_FUNCTION rewrite happens here too, mirroring the
-  C resolve.c:1330 fallback path: window funcs are aggregates from the
-  agg-codegen perspective. }
-procedure linkWindowsForSelect(pParse: PParse; pSel: PSelect);
-
-  procedure walkExpr(pE: PExpr);
-  var
-    pDef: PTFuncDef;
-    nArg: i32;
-    items2: PExprListItem;
-    i:     i32;
-    sNC:   TNameContext;
-  begin
-    if pE = nil then Exit;
-    { Skip FILTER-only aggregates — TK_FILTER eFrmType means the pWin is
-      just a carrier for the FILTER predicate on a regular aggregate, not
-      a true window function (resolve.c keeps these on the agg path). }
-    if ((pE^.flags and EP_WinFunc) <> 0) and (pE^.y.pWin <> nil)
-       and (pE^.y.pWin^.eFrmType <> TK_FILTER) then
-    begin
-      if pE^.y.pWin^.pWFunc = nil then
-      begin
-        if ExprUseXList(pE) and (pE^.x.pList <> nil) then
-          nArg := pE^.x.pList^.nExpr
-        else
-          nArg := 0;
-        pDef := sqlite3FindFunction(pParse^.db, pE^.u.zToken, nArg,
-                                    pParse^.db^.enc, 0);
-        if pDef = nil then
-          pDef := sqlite3FindFunction(pParse^.db, pE^.u.zToken, -2,
-                                      pParse^.db^.enc, 0);
-        if pDef <> nil then
-          sqlite3WindowUpdate(pParse, pSel^.pWinDefn, pE^.y.pWin, pDef);
-      end;
-      if pE^.y.pWin^.pWFunc <> nil then
-        sqlite3WindowLink(pSel, pE^.y.pWin);
-      { resolve.c:1321..1322 — after sqlite3WindowUpdate has chained a NAMED
-        window's PARTITION/ORDER BY into pWin (via pWinDefn), those copied
-        expressions are raw TK_ID tokens and must be resolved against the
-        FROM clause.  For inline `OVER (...)` windows the resolver's
-        walkWindowList (resolve.c:89) already resolved them, but for named
-        `OVER win` windows the definition lives in pWinDefn and is only
-        copied in here, so it is otherwise never resolved — leaving the
-        window ORDER BY column with no collation (BINARY) for the peer
-        OP_Compare / windowCodeRangeTest KeyInfo (windowE-1.3). }
-      FillChar(sNC, SizeOf(sNC), 0);
-      sNC.pParse      := pParse;
-      sNC.pSrcList    := pSel^.pSrc;
-      sNC.ncFlags     := NC_AllowAgg or NC_AllowWin;
-      sNC.pWinSelect  := pSel;
-      { window8-8.1/8.3 — undo any premature SF_HasTypeInfo stamp left by
-        sqlite3SelectAddTypeInfo on an inline partition/order-by subquery,
-        so the resolution below actually expands+resolves its body. }
-      clearPrematureWinSubqTypeInfo(pE^.y.pWin^.pPartition);
-      clearPrematureWinSubqTypeInfo(pE^.y.pWin^.pOrderBy);
-      sqlite3ResolveExprListNames(@sNC, pE^.y.pWin^.pPartition);
-      sqlite3ResolveExprListNames(@sNC, pE^.y.pWin^.pOrderBy);
-      { Note: do NOT rewrite TK_FUNCTION → TK_AGG_FUNCTION here.  Window
-        funcs stay as TK_FUNCTION; selectWindowRewriteExprCb's TK_FUNCTION
-        arm prunes them out of the rewrite (so they survive in the outer
-        pEList) — flipping the op makes the walker take the column-rewrite
-        path which deletes the expr (and the attached pWin), breaking
-        the per-window loop in sqlite3WindowRewrite. }
-    end;
-    walkExpr(pE^.pLeft);
-    walkExpr(pE^.pRight);
-    if ((pE^.flags and EP_xIsSelect) = 0)
-       and ExprUseXList(pE) and (pE^.x.pList <> nil) then
-    begin
-      items2 := ExprListItems(pE^.x.pList);
-      for i := 0 to pE^.x.pList^.nExpr - 1 do
-        walkExpr(items2[i].pExpr);
-    end;
-  end;
-
-  procedure walkList(pList: PExprList);
-  var
-    items: PExprListItem;
-    i: i32;
-  begin
-    if pList = nil then Exit;
-    items := ExprListItems(pList);
-    for i := 0 to pList^.nExpr - 1 do
-      walkExpr(items[i].pExpr);
-  end;
-
-begin
-  if pSel = nil then Exit;
-  walkList(pSel^.pEList);
-  walkList(pSel^.pOrderBy);
-end;
-
 { sameSrcAlias — port of select.c:7206..7227.  If any term of pSrc, or any
   SF_NestedFrom sub-query, is not the same as p0 but has the same pSTab and
   alias as p0, then return non-zero.  Otherwise return zero. }
@@ -37673,6 +37296,7 @@ var
   iSorterCsr:   i32;
   sortKeyInfo:  PKeyInfo2;
   sortNKey:     i32;
+  nOBSat:       i32;            { select.c SortCtx.nOBSat }
   addrSorter:   i32;
   regSortBase:  i32;
   regSortRec:   i32;
@@ -37982,14 +37606,6 @@ begin
     Result := SQLITE_ERROR;
     Exit;
   end;
-  { Phase 6.26 — pas-only pre-pass.  C's resolve.c:1314..1325 attaches each
-    window-function expression's pWin to the enclosing Select via
-    sqlite3WindowLink and patches its frame spec via sqlite3WindowUpdate.
-    Pas's resolver never did this, so p^.pWin stayed nil and the window
-    arm at the bail below was unreachable.  Walk the result-list (and a
-    couple of common nested shapes) to wire up. }
-  linkWindowsForSelect(pParse, p);
-
   { Mirror select.c:7682..7684 — emit OP_ResultRow column names early (BEFORE
     the outer-join strength-reduction / flatten FROM-scan loop below), so that
     a result column that refers directly to a view/sub-query column keeps that
@@ -43787,11 +43403,13 @@ begin
       iTabTnct := -1;
     end;
   end;
-  { select.c:8295..8297 — capture the ORDER BY LIMIT early-out label now
+  { select.c:8295..8297 — save the ordered prefix for generateSortTail
+    before sqlite3WhereEnd frees pWInfo. Capture the LIMIT early-out label now
     that the planner has decided its loop order.  When the inner-most loop
     delivers rows in ORDER BY order, a full Top-N sorter can short-circuit
     the rest of the scan by jumping to this label (used in the pushOntoSorter
     Top-N IdxLE retarget below).  9.4.divbug.87.023/024 (limit2/in6/in7). }
+  nOBSat := sqlite3WhereIsOrdered(pWInfo);
   labelOBLopt := 0;
   if bSort <> 0 then
     labelOBLopt := sqlite3WhereOrderByLimitOptLabel(pWInfo);
@@ -43804,7 +43422,7 @@ begin
     delivers rows in ORDER BY order (e.g. ORDER BY on the IPK / leading
     index column), demote SorterOpen to a no-op and skip the sort tail.
     Inner loop will emit ResultRow directly. }
-  if (bSort = 1) and (pWInfo^.nOBSat >= sortNKey) then
+  if (bSort = 1) and (nOBSat >= sortNKey) then
   begin
     if addrSorter >= 0 then
       sqlite3VdbeChangeToNoop(v, addrSorter);
@@ -43822,7 +43440,7 @@ begin
     sorting, LIMIT-with-sort).  Bail cleanly via WhereEnd to avoid
     emitting a body that returns rows in the wrong order. }
   if (p^.pOrderBy <> nil) and (bSort = 0)
-     and (pWInfo^.nOBSat < p^.pOrderBy^.nExpr) then
+     and (nOBSat < p^.pOrderBy^.nExpr) then
   begin
     sqlite3WhereEnd(pWInfo);
     Result := SQLITE_OK; Exit;
@@ -44549,14 +44167,12 @@ begin
       satisfied by an index. }
     i := sqlite3VdbeCurrentAddr(v);
     { select.c:1702..1711 — when the planner already satisfies a leading
-      prefix of ORDER BY (pWInfo^.nOBSat>0), distinguish single-trailing-key
+      prefix of ORDER BY (nOBSat>0), distinguish single-trailing-key
       "LAST TERM OF ORDER BY" from multi-trailing-key "LAST N TERMS OF
       ORDER BY".  Otherwise plain "ORDER BY". }
-    if (pWInfo^.nOBSat = 0)
-       or ((p^.pOrderBy <> nil)
-           and ((p^.pOrderBy^.nExpr - pWInfo^.nOBSat) = 1)) then
+    if (nOBSat = 0) or (sortNKey - nOBSat = 1) then
     begin
-      if pWInfo^.nOBSat <> 0 then
+      if nOBSat <> 0 then
         sqlite3VdbeAddOp4(v, OP_Explain, i, pParse^.addrExplain, 0,
                           sqlite3MPrintf(pParse^.db,
                                          'USE TEMP B-TREE FOR %s',
@@ -44574,7 +44190,7 @@ begin
       sqlite3VdbeAddOp4(v, OP_Explain, i, pParse^.addrExplain, 0,
                         sqlite3MPrintf(pParse^.db,
                                        'USE TEMP B-TREE FOR LAST %d TERMS OF ORDER BY',
-                                       [p^.pOrderBy^.nExpr - pWInfo^.nOBSat]),
+                                       [sortNKey - nOBSat]),
                         P4_DYNAMIC);
     end;
     if addrSortBrk = 0 then
@@ -53850,7 +53466,6 @@ const
   aCode: array[0..3] of u8 = (
     SQLITE_CREATE_TABLE, SQLITE_CREATE_TEMP_TABLE,
     SQLITE_CREATE_VIEW,  SQLITE_CREATE_TEMP_VIEW);
-  SQLITE_MAX_FILE_FORMAT = 4;          { sqliteInt.h:692 }
   TF_Imposter            = u32($00020000); { sqliteInt.h:2499 }
   { nullRow[] is an OP_Record encoding of a 5-column row of NULLs:
     header-length=6 followed by 5 type-bytes (all 0 = NULL). }
@@ -55631,7 +55246,6 @@ var
   nTab:    i32;
   nSelect: i32;
   savedXAuth: Pointer;  { build.c:3096 — saved db->xAuth }
-  pSavedWith: PWith;    { saved pParse->pWith around the throw-away body prep }
 begin
   nErr := 0;
   db := pParse^.db;
@@ -55671,21 +55285,7 @@ begin
       outer SELECT's selectExpander/SelectPrep pass (auth2-2.3). }
     savedXAuth := db^.xAuth;
     db^.xAuth := nil;
-    { Save/restore pParse^.pWith around the throw-away column-name prep.
-      sqlite3ResultSetOfSelect → sqlite3SelectPrep → sqlite3SelectExpand
-      pushes pSel^.pWith onto pParse^.pWith (select.c:5991) when the view
-      body carries a WITH clause (e.g. CREATE VIEW v AS WITH c AS(..)
-      SELECT ..).  In C that push is balanced by the sqlite3SelectPopWith
-      callback of the same walker pass; this port's iterative expander runs
-      the pop walk with a nil xSelectCallback, so the push leaks.  Because
-      pSel is a transient dup freed below (sqlite3SelectDelete), a leaked
-      pParse^.pWith would dangle into freed memory and crash a later
-      resolveFromTermToCte when the same view is referenced twice in one
-      FROM clause (a self-join), or any subsequent CTE name lookup.  Snapshot
-      and restore here so the net effect matches C's balanced pParse->pWith. }
-    pSavedWith := pParse^.pWith;
     pSelTab := sqlite3ResultSetOfSelect(pParse, pSel, AnsiChar(SQLITE_AFF_NONE));
-    pParse^.pWith := pSavedWith;
     db^.xAuth := savedXAuth;
     pParse^.nTab    := nTab;
     pParse^.nSelect := nSelect;
@@ -63603,6 +63203,7 @@ const
   SQLITE_Defensive_FLAG = u64($10000000);  { sqliteInt.h:1859 — db.flags bit }
 var
   v:        PVdbe;
+  zOpt:     PAnsiChar;
   zName:    AnsiString;
   zRight:   AnsiString;
   iDb:      i32;
@@ -63706,6 +63307,7 @@ var
   p1Ic:       i32;
   p3Ic:       i32;
   p4Ic:       i32;
+  pDfltValueIc: Psqlite3_value;
   doTypeCheckIc: Boolean;
   pCheckLstIc: PExprList;
   addrCkFaultIc: i32;
@@ -63774,18 +63376,6 @@ const
   azFkAction: array[0..10] of PAnsiChar = (
     'NO ACTION', nil, nil, nil, nil, nil, nil,
     'RESTRICT', 'SET NULL', 'SET DEFAULT', 'CASCADE');
-  { Mirror of sqlite3azCompileOpt in passqlite3main.pas — kept local
-    here because codegen cannot use passqlite3main (circular).  Honest
-    to this port's actual default build config; keep in lockstep with
-    sqlite3azCompileOpt / azCompileOpt2. }
-  azBuildOpts: array[0..5] of PAnsiChar = (
-    'COMPILER=fpc',
-    'DIRECT_OVERFLOW_READ',
-    'ENABLE_MATH_FUNCTIONS',
-    'OMIT_DEPRECATED',
-    'OMIT_LOAD_EXTENSION',
-    'THREADSAFE=1'
-  );
   { pragma.c:555..565 — getCacheSize oplist for PRAGMA default_cache_size
     read arm.  Reads the persistent BTREE_DEFAULT_CACHE_SIZE cookie; if
     positive report it, if negative negate it, if zero substitute
@@ -64544,13 +64134,17 @@ begin
       Exit;
     end;
 
-    { pragma.c:2374 — PRAGMA compile_options.  Iterates
-      sqlite3_compileoption_get / sqlite3azCompileOpt, emitting one row
-      per defined option (passqlite3main.pas:2833). }
+    { pragma.c:2374 — PRAGMA compile_options }
     PragTyp_COMPILE_OPTIONS: begin
       pParse^.nMem := 1;
-      for i := Low(azBuildOpts) to High(azBuildOpts) do
-        sqlite3VdbeMultiLoad(v, 1, 's', [Pointer(azBuildOpts[i])]);
+      i := 0;
+      while True do begin
+        zOpt := sqlite3_compileoption_get(i);
+        if zOpt = nil then Break;
+        sqlite3VdbeLoadString(v, 1, zOpt);
+        sqlite3VdbeAddOp2(v, OP_ResultRow, 1, 1);
+        Inc(i);
+      end;
       sqlite3VdbeReusable(v);
       Exit;
     end;
@@ -65807,9 +65401,16 @@ begin
           end else begin
             if pColIc^.iDflt <> 0 then
             begin
-              { Default-value type peek — best-effort.  When the helper
-                resolves a literal we extract its SQL type to feed OP_IsType
-                p4.  Failure leaves p4=SQLITE_NULL which is the safe default. }
+              { pragma.c:1935 — records predating ADD COLUMN omit this
+                field. OP_IsType uses P4 for its default after affinity. }
+              pDfltValueIc := nil;
+              sqlite3ValueFromExpr(db, sqlite3ColumnExpr(pTabIc, pColIc),
+                                   db^.enc, u8(pColIc^.affinity), pDfltValueIc);
+              if pDfltValueIc <> nil then
+              begin
+                p4Ic := sqlite3_value_type(pDfltValueIc);
+                sqlite3ValueFree(pDfltValueIc);
+              end;
             end;
             p1Ic := iDataCurIc;
             if not HasRowid(pTabIc) then
@@ -67941,46 +67542,15 @@ begin
   sqlite3_result_text(pCtx, SQLITE_SOURCE_ID, -1, SQLITE_STATIC);
 end;
 
-{ Build-time compile-option list mirroring sqlite3azCompileOpt in
-  passqlite3main.pas — kept local because codegen cannot use that unit
-  (circular).  Honest to this port's actual default build config (see
-  the lockstep note in passqlite3main.pas).  Update both sites
-  together. }
-const
-  azCompileOpt2: array[0..5] of PAnsiChar = (
-    'COMPILER=fpc',
-    'DIRECT_OVERFLOW_READ',
-    'ENABLE_MATH_FUNCTIONS',
-    'OMIT_DEPRECATED',
-    'OMIT_LOAD_EXTENSION',
-    'THREADSAFE=1'
-  );
-
 { func.c:1042 — wrapper around sqlite3_compileoption_used. }
 procedure compileoptionusedFunc(pCtx: Psqlite3_context; argc: i32;
   argv: PPMem); cdecl;
 var
   zOpt: PAnsiChar;
-  i, n: i32;
-  zCur: PAnsiChar;
-  rc: i32;
 begin
   zOpt := PAnsiChar(sqlite3_value_text(Psqlite3_value(argv^)));
-  if zOpt = nil then Exit;
-  if sqlite3_strnicmp(zOpt, PAnsiChar('SQLITE_'), 7) = 0 then
-    Inc(zOpt, 7);
-  n := sqlite3Strlen30(zOpt);
-  rc := 0;
-  for i := 0 to High(azCompileOpt2) do begin
-    zCur := azCompileOpt2[i];
-    if (zCur <> nil)
-       and (sqlite3_strnicmp(zOpt, zCur, n) = 0)
-       and (sqlite3IsIdChar(u8((zCur + n)^)) = 0)
-    then begin
-      rc := 1; Break;
-    end;
-  end;
-  sqlite3_result_int(pCtx, rc);
+  if zOpt <> nil then
+    sqlite3_result_int(pCtx, sqlite3_compileoption_used(zOpt));
 end;
 
 { func.c:1066 — wrapper around sqlite3_compileoption_get. }
@@ -67990,10 +67560,7 @@ var
   N: i32;
 begin
   N := sqlite3_value_int(Psqlite3_value(argv^));
-  if (N >= 0) and (N <= High(azCompileOpt2)) then
-    sqlite3_result_text(pCtx, azCompileOpt2[N], -1, SQLITE_STATIC)
-  else
-    sqlite3_result_null(pCtx);
+  sqlite3_result_text(pCtx, sqlite3_compileoption_get(N), -1, SQLITE_STATIC);
 end;
 
 { func.c:1026 — sqlite_log(iErrCode, zMsg) wrapper around sqlite3_log.  C uses
@@ -70023,6 +69590,7 @@ begin
   InitBuiltinAgg;
   sqlite3InsertBuiltinFuncs(@aBuiltinFuncs, Length(aBuiltinFuncs));
   sqlite3InsertBuiltinFuncs(@aBuiltinAgg,   Length(aBuiltinAgg));
+  sqlite3PercentileFunctions;  { func.c:3365..3378 — SQLITE_ENABLE_PERCENTILE }
   sqlite3AlterFunctions;
   sqlite3AnalyzeFunctions;
   sqlite3WindowFunctions;
@@ -71677,10 +71245,12 @@ end;
 type
   TDateTime2 = record
     yr, mo, dy, hr, mi: i32;
+    tz: i32;  { signed timezone offset in minutes while parsing }
     s: Double;
     validJD: Boolean;
     jd: Double;  { Julian Day Number }
     nFloor: i32; { day-overflow accumulator for "floor" modifier (date.c) }
+    isUtc, isLocal: u8; { known time basis for the "utc"/"localtime" modifiers }
     useSubsec: Boolean; { "subsec" / "subsecond" modifier flag (date.c) }
     rawS: Boolean;      { date.c rawS — raw numeric input pending interpretation
                           (julian day vs unix epoch).  Set by setRawDateNumber
@@ -71691,16 +71261,44 @@ type
                           out-of-range / leftover rawS) → function NULL. }
   end;
 
-function dateIsLeap(y: i32): Boolean; inline;
+{ date.c:306..322 — save the day overflow before computing the Julian day.
+  The "floor" modifier subtracts this many days from the normalized date. }
+procedure computeFloor(var dt: TDateTime2);
 begin
-  Result := ((y mod 4 = 0) and (y mod 100 <> 0)) or (y mod 400 = 0);
+  AssertH((dt.dy >= 0) and (dt.dy <= 31), 'computeFloor: day out of range');
+  AssertH((dt.mo >= 0) and (dt.mo <= 12), 'computeFloor: month out of range');
+  if dt.dy <= 28 then
+    dt.nFloor := 0
+  else if ((1 shl dt.mo) and $15aa) <> 0 then
+    dt.nFloor := 0
+  else if dt.mo <> 2 then
+    dt.nFloor := Ord(dt.dy = 31)
+  else if (dt.yr mod 4 <> 0) or
+          ((dt.yr mod 100 = 0) and (dt.yr mod 400 <> 0)) then
+    dt.nFloor := dt.dy - 28
+  else
+    dt.nFloor := dt.dy - 29;
 end;
 
-function daysInMonth(y, m: i32): i32;
-const DIM: array[1..12] of i32 = (31,28,31,30,31,30,31,31,30,31,30,31);
+{ date.c:986..999,1059..1077 — adjust calendar fields before computing JD.
+  computeYMD in C rejects out-of-range Julian days. Here fromJulianDay
+  has already run, so reject unusable fields before doing calendar math. }
+function shiftCalendar(var dt: TDateTime2; years, months: i32): i32;
+var
+  x: i32;
 begin
-  if (m = 2) and dateIsLeap(y) then Result := 29
-  else Result := DIM[m];
+  if (dt.yr < -4713) or (dt.yr > 9999) or (dt.dy < 1) or (dt.dy > 31)
+     or (dt.mo < 1) or (dt.mo > 12) then Exit(1);
+  Inc(dt.yr, years);
+  Inc(dt.mo, months);
+  if dt.mo > 0 then x := (dt.mo - 1) div 12
+  else x := (dt.mo - 12) div 12;
+  Inc(dt.yr, x);
+  Dec(dt.mo, x * 12);
+  computeFloor(dt);
+  dt.validJD := False;
+  dt.rawS := False;
+  Result := Ord((dt.yr < -4713) or (dt.yr > 9999));
 end;
 
 { toJulianDay — convert Y-M-D h:m:s to Julian Day Number.  Mirrors
@@ -71766,126 +71364,169 @@ end;
 
 function currentJD: Double; forward;
 
-{ parseDateTime — parse a date/time string in ISO 8601 format.
-  Faithful port of date.c:parseYyyyMmDd + parseHhMmSs + parseDateOrTime
-  (date.c:207..442).  Accepts:
-    YYYY-MM-DD [ T|space HH:MM[:SS[.FFF]] ]
-    HH:MM[:SS[.FFF]]                        (time-only — date defaults to 2000-01-01)
-    now                                     (current UTC date/time)
-}
+{ date.c:109..146 — getDigits. An open array holds the output pointers
+  passed as variadic arguments in C. }
+function getDigits(zDate, zFormat: PAnsiChar; const fields: array of Pi32): i32;
+const
+  aMx: array[0..5] of u16 = (12, 14, 24, 31, 59, 14712);
+var
+  n, minVal, maxVal, val: i32;
+  nextC: AnsiChar;
+begin
+  Result := 0;
+  while Result < Length(fields) do begin
+    n := Ord(zFormat[0]) - Ord('0');
+    minVal := Ord(zFormat[1]) - Ord('0');
+    AssertH(zFormat[2] in ['a'..'f'], 'getDigits: invalid field limit');
+    maxVal := aMx[Ord(zFormat[2]) - Ord('a')];
+    nextC := zFormat[3];
+    val := 0;
+    while n > 0 do begin
+      if sqlite3Isdigit(u8(zDate^)) = 0 then Exit;
+      val := val * 10 + Ord(zDate^) - Ord('0');
+      Inc(zDate);
+      Dec(n);
+    end;
+    if (val < minVal) or (val > maxVal)
+       or ((nextC <> #0) and (nextC <> zDate^)) then Exit;
+    fields[Result]^ := val;
+    Inc(Result);
+    if nextC = #0 then Exit;
+    Inc(zDate);
+    Inc(zFormat, 4);
+  end;
+end;
+
+{ date.c:166..198 — optional Z or signed HH:MM timezone. }
+function parseTimezone(zDate: PAnsiChar; var dt: TDateTime2): i32;
+var
+  sgn, nHr, nMn: i32;
+begin
+  while sqlite3Isspace(u8(zDate^)) <> 0 do Inc(zDate);
+  dt.tz := 0;
+  if zDate^ in ['Z','z'] then
+    Inc(zDate)
+  else begin
+    if zDate^ = '-' then sgn := -1
+    else if zDate^ = '+' then sgn := 1
+    else Exit(Ord(zDate^ <> #0));
+    Inc(zDate);
+    if getDigits(zDate, '20b:20e', [@nHr, @nMn]) <> 2 then Exit(1);
+    Inc(zDate, 5);
+    dt.tz := sgn * (nMn + nHr * 60);
+  end;
+  if dt.tz = 0 then begin
+    dt.isLocal := 0;
+    dt.isUtc := 1;
+  end;
+  while sqlite3Isspace(u8(zDate^)) <> 0 do Inc(zDate);
+  Result := Ord(zDate^ <> #0);
+end;
+
+{ date.c:207..244 — parse HH:MM[:SS[.FFF]] for timestamps and offsets. }
+function parseHhMmSs(zDate: PAnsiChar; var dt: TDateTime2): i32;
+var
+  h, m, s: i32;
+  ms, rScale: Double;
+begin
+  ms := 0.0;
+  if getDigits(zDate, '20c:20e', [@h, @m]) <> 2 then Exit(1);
+  Inc(zDate, 5);
+  if zDate^ = ':' then begin
+    Inc(zDate);
+    if getDigits(zDate, '20e', [@s]) <> 1 then Exit(1);
+    Inc(zDate, 2);
+    if (zDate^ = '.') and (sqlite3Isdigit(u8(zDate[1])) <> 0) then begin
+      rScale := 1.0;
+      Inc(zDate);
+      while sqlite3Isdigit(u8(zDate^)) <> 0 do begin
+        ms := ms * 10.0 + Ord(zDate^) - Ord('0');
+        rScale := rScale * 10.0;
+        Inc(zDate);
+      end;
+      ms := ms / rScale;
+      if ms > 0.999 then ms := 0.999;
+    end;
+  end else
+    s := 0;
+  dt.validJD := False;
+  dt.rawS := False;
+  dt.hr := h;
+  dt.mi := m;
+  dt.s := s + ms;
+  Result := parseTimezone(zDate, dt);
+end;
+
+{ date.c:computeJD — apply the time and timezone to the Julian day number
+  in milliseconds. Round before applying an offset or stripping whole days. }
+function dateTimeMillis(const dt: TDateTime2): i64;
+begin
+  Result := dt.hr * 3600000 + dt.mi * 60000 + Trunc(dt.s * 1000.0 + 0.5)
+            - dt.tz * 60000;
+end;
+
+{ date.c:458..460,468..474 — calendar modifiers that read back a JD
+  must reject an out-of-range value before using the cached fields.
+  As in computeYMD, an input with its original YMD still available
+  (no JD yet) does not require conversion. }
+function validJulianDay(iJD: i64): i32; inline;
+begin
+  Result := Ord((iJD >= 0) and (iJD <= Int64(464269060799999)));
+end;
+
+{ date.c:260..298 — consume a pending timezone only when JD is needed.
+  parseYyyyMmDd calls this for a nonzero offset. A time without a date
+  leaves it to the first modifier that needs JD, or the end of isDate. }
+procedure computeJD(var dt: TDateTime2);
+var
+  iJD: i64;
+begin
+  if dt.validJD then Exit;
+  { date.c:266..272 — month zero means there are no cached date fields,
+    including after datetimeError has cleared them. }
+  if dt.mo = 0 then begin
+    dt.yr := 2000;
+    dt.mo := 1;
+    dt.dy := 1;
+  end;
+  if dt.rawS or (dt.yr < -4713) or (dt.yr > 9999) then begin
+    FillChar(dt, SizeOf(dt), 0);
+    dt.isError := True;
+    Exit;
+  end;
+  iJD := Round(toJulianDay(dt.yr, dt.mo, dt.dy, 0, 0, 0.0) * 86400000.0)
+         + dateTimeMillis(dt);
+  dt.jd := Double(iJD) / 86400000.0;
+  dt.validJD := True;
+  if dt.tz <> 0 then begin
+    fromJulianDay(dt.jd, dt.yr, dt.mo, dt.dy, dt.hr, dt.mi, dt.s);
+    dt.tz := 0;
+    dt.isUtc := 1;
+    dt.isLocal := 0;
+  end;
+end;
+
+{ date.c:parseYyyyMmDd and parseDateOrTime. }
 function parseDateTime(pCtx: Psqlite3_context; zStr: PAnsiChar;
   var dt: TDateTime2): Boolean;
 var
-  s: AnsiString;
-  y, m, d, h, mn: i32;
-  sec: Double;
-  function isdig(c: AnsiChar): Boolean; inline;
-  begin Result := (c >= '0') and (c <= '9'); end;
-  function getN(start, count: i32): i32;
-  var i: i32;
-  begin
-    Result := 0;
-    for i := start to start + count - 1 do begin
-      if (i > Length(s)) or not isdig(s[i]) then begin Result := -1; Exit; end;
-      Result := Result * 10 + Ord(s[i]) - Ord('0');
-    end;
-  end;
-  { Parse HH:MM[:SS[.FFF]] starting at position pos. Returns True on success.
-    On success, endPos is set to the position immediately after the parsed
-    time (1-based), so the caller can resume scanning (e.g. for a timezone). }
-  function parseHhMmSs(pos: i32; out hh, mm: i32; out ss: Double;
-                       out endPos: i32): Boolean;
-  var sv, fp: i32; frac, msF: Double;
-  begin
-    Result := False;
-    { date.c parseHhMmSs format "20c:20e": hour 'c'->aMx[2]=24,
-      minute 'e'->aMx[4]=59, second 'e'->aMx[4]=59 (getDigits per-field max). }
-    hh := getN(pos, 2); if (hh < 0) or (hh > 24) then Exit;
-    if (pos+2 > Length(s)) or (s[pos+2] <> ':') then Exit;
-    mm := getN(pos+3, 2); if (mm < 0) or (mm > 59) then Exit;
-    ss := 0.0;
-    endPos := pos + 5;
-    if (pos+5 <= Length(s)) and (s[pos+5] = ':') then begin
-      sv := getN(pos+6, 2); if (sv < 0) or (sv > 59) then Exit;
-      ss := sv;
-      endPos := pos + 8;
-      if (pos+8 <= Length(s)) and (s[pos+8] = '.') and
-         (pos+9 <= Length(s)) and isdig(s[pos+9]) then begin
-        { date.c:220..231 — accumulate ms in [0,1), then truncate to 0.999
-          to avoid sub-millisecond rounding (forum/forumpost/766a2c9231).
-          ms = ms*10 + digit; rScale *= 10; ms /= rScale; cap at 0.999. }
-        msF := 0.0; frac := 1.0; fp := pos+9;
-        while (fp <= Length(s)) and isdig(s[fp]) do begin
-          msF := msF * 10.0 + (Ord(s[fp]) - Ord('0'));
-          frac := frac * 10.0;
-          Inc(fp);
-        end;
-        msF := msF / frac;
-        if msF > 0.999 then msF := 0.999;
-        ss := ss + msF;
-        endPos := fp;
-      end;
-    end;
-    Result := True;
-  end;
-  { date.c:parseTimezone — read optional timezone suffix at position pos
-    (1-based) and return its offset in minutes via tzMin.  Accepts
-    `[+-]HH:MM` and `Z` / `z` (zulu).  Sets ok=True if the entire trailing
-    portion of s (after stripping leading/trailing whitespace) is consumed,
-    False otherwise.  Missing timezone (string ends at pos) is treated as
-    ok=True with tzMin=0. }
-  function parseTimezone(pos: i32; out tzMin: i32): Boolean;
-  var sgn, nHr, nMn: i32; c: AnsiChar;
-  begin
-    tzMin := 0;
-    Result := False;
-    while (pos <= Length(s)) and (s[pos] = ' ') do Inc(pos);
-    if pos > Length(s) then begin Result := True; Exit; end;
-    c := s[pos];
-    if c = '-' then sgn := -1
-    else if c = '+' then sgn := 1
-    else if (c = 'Z') or (c = 'z') then begin
-      Inc(pos);
-      while (pos <= Length(s)) and (s[pos] = ' ') do Inc(pos);
-      Result := pos > Length(s);
-      Exit;
-    end
-    else Exit;
-    Inc(pos);
-    { date.c parseTimezone format "20b:20e": hour 'b'->aMx[1]=14,
-      minute 'e'->aMx[4]=59 (getDigits per-field max). }
-    nHr := getN(pos, 2); if (nHr < 0) or (nHr > 14) then Exit;
-    if (pos+2 > Length(s)) or (s[pos+2] <> ':') then Exit;
-    nMn := getN(pos+3, 2); if (nMn < 0) or (nMn > 59) then Exit;
-    pos := pos + 5;
-    tzMin := sgn * (nMn + nHr * 60);
-    while (pos <= Length(s)) and (s[pos] = ' ') do Inc(pos);
-    Result := pos > Length(s);
-  end;
-var tpos, hmsEnd, tzMin, ymdBase, yNeg: i32; rJD: Double;
+  zDate: PAnsiChar;
+  rJD: Double;
 begin
   Result := False;
   if zStr = nil then Exit;
-  s := AnsiString(zStr);
-  h := 0; mn := 0; sec := 0.0;
-  dt.nFloor := 0;
-  dt.useSubsec := False;
-  dt.rawS := False;
-  dt.rawSec := 0.0;
-  dt.isError := False;
+  FillChar(dt, SizeOf(dt), 0);
   { date.c:430 parseDateOrTime — `now` keyword: setDateTimeToCurrent.  C gates
     this on `&& sqlite3NotPureFunc(context)`: if the func was coded as
     OP_PureFunc (used inside a CHECK/gencol/index expression), NotPureFunc
     sets the "non-deterministic use of X() in ..." error and returns 0, so the
     parse FAILS (return False) — the caller leaves the error in place and must
     not overwrite it with result_null. }
-  if (Length(s) = 3)
-     and ((s[1] = 'n') or (s[1] = 'N'))
-     and ((s[2] = 'o') or (s[2] = 'O'))
-     and ((s[3] = 'w') or (s[3] = 'W')) then
+  if sqlite3StrICmp(zStr, 'now') = 0 then
   begin
     if sqlite3NotPureFunc(pCtx) = 0 then begin Result := False; Exit; end;
     rJD := currentJD;
+    dt.isUtc := 1;
     fromJulianDay(rJD, dt.yr, dt.mo, dt.dy, dt.hr, dt.mi, dt.s);
     dt.jd := rJD;
     dt.validJD := True;
@@ -71896,8 +71537,7 @@ begin
     input is a bare number, treat it as a Julian Day and decode via
     fromJulianDay so dt.yr/mo/dy/hr/mi/s are populated for downstream
     rendering.  Matches the C arm: `iJD = r*86400000.0 + 0.5;`. }
-  if (Length(s) > 0) and ((s[1] in ['0'..'9','+','-','.']))
-     and (sqlite3AtoF(zStr, rJD) > 0) then
+  if (zStr^ in ['0'..'9','+','-','.']) and (sqlite3AtoF(zStr, rJD) > 0) then
   begin
     { date.c:setRawDateNumber — record the raw numeric input so the
       'unixepoch' / 'auto' / 'julianday' modifiers can re-interpret it. }
@@ -71919,49 +71559,19 @@ begin
     Result := True;
     Exit;
   end;
-  tzMin := 0;
-  hmsEnd := 0;
-  if (Length(s) >= 5) and (s[3] = ':') then begin
-    { Time-only form HH:MM... — date defaults to 2000-01-01 (date.c:269). }
-    if not parseHhMmSs(1, h, mn, sec, hmsEnd) then Exit;
-    y := 2000; m := 1; d := 1;
-    if not parseTimezone(hmsEnd, tzMin) then Exit;
+  zDate := zStr;
+  if zDate^ = '-' then Inc(zDate);
+  if getDigits(zDate, '40f-21a-21d', [@dt.yr, @dt.mo, @dt.dy]) = 3 then begin
+    Inc(zDate, 10);
+    while (sqlite3Isspace(u8(zDate^)) <> 0) or (zDate^ = 'T') do Inc(zDate);
+    if (zDate^ <> #0) and (parseHhMmSs(zDate, dt) <> 0) then Exit;
+    if zStr^ = '-' then dt.yr := -dt.yr;
+    computeFloor(dt);
+    if dt.tz <> 0 then computeJD(dt);
   end else begin
-    { date.c:parseYyyyMmDd — an optional leading '-' marks a negative
-      (BCE) year.  Skip it, parse the magnitude, then negate.  ymdBase is
-      the 1-based offset of the first year digit. }
-    yNeg := 0; ymdBase := 1;
-    if (Length(s) >= 1) and (s[1] = '-') then begin yNeg := 1; ymdBase := 2; end;
-    if Length(s) < ymdBase + 9 then Exit;
-    { date.c getDigits enforces per-field max via aMx[]={12,14,24,31,59,14712}
-      and parseYyyyMmDd format "40f-21a-21d": year 'f'->aMx[5]=14712 (min 0),
-      month 'a'->aMx[0]=12 (min 1), day 'd'->aMx[3]=31 (min 1). }
-    y := getN(ymdBase, 4); if (y < 0) or (y > 14712) then Exit;
-    if s[ymdBase+4] <> '-' then Exit;
-    m := getN(ymdBase+5, 2); if (m < 1) or (m > 12) then Exit;
-    if s[ymdBase+7] <> '-' then Exit;
-    d := getN(ymdBase+8, 2); if (d < 1) or (d > 31) then Exit;
-    if yNeg <> 0 then y := -y;
-    { Optional time component: skip space or 'T', then parse HH:MM[:SS[.FFF]] }
-    if Length(s) > ymdBase + 9 then begin
-      tpos := ymdBase + 10;
-      while (tpos <= Length(s)) and ((s[tpos] = ' ') or (s[tpos] = 'T')) do Inc(tpos);
-      if tpos <= Length(s) then begin
-        if not parseHhMmSs(tpos, h, mn, sec, hmsEnd) then Exit;
-        if not parseTimezone(hmsEnd, tzMin) then Exit;
-      end;
-    end;
+    if parseHhMmSs(zStr, dt) <> 0 then Exit;
+    dt.yr := 2000; dt.mo := 1; dt.dy := 1;
   end;
-  dt.yr := y; dt.mo := m; dt.dy := d;
-  dt.hr := h; dt.mi := mn; dt.s := sec;
-  dt.jd := toJulianDay(y, m, d, h, mn, sec);
-  if tzMin <> 0 then begin
-    { date.c:computeJD — subtract tz minutes from iJD; the YMD/HMS fields
-      are conceptually invalidated and re-derived in UTC. }
-    dt.jd := dt.jd - Double(tzMin) / 1440.0;
-    fromJulianDay(dt.jd, dt.yr, dt.mo, dt.dy, dt.hr, dt.mi, dt.s);
-  end;
-  dt.validJD := True;
   Result := True;
 end;
 
@@ -72008,74 +71618,85 @@ type
 function libc_localtime_r(t: PCTime_t; tm: PCTm): PCTm;
   cdecl; external 'c' name 'localtime_r';
 
+{ date.c:558..601 — HAVE_LOCALTIME_R branch. }
+function osLocaltime(t: PCTime_t; pTm: PCTm): i32;
+begin
+{$ifndef SQLITE_UNTESTABLE}
+  if sqlite3GlobalConfig.bLocaltimeFault <> 0 then begin
+    if Assigned(sqlite3GlobalConfig.xAltLocaltime) then
+      Exit(sqlite3GlobalConfig.xAltLocaltime(t, pTm));
+    Exit(1);
+  end;
+{$endif}
+  Result := Ord(libc_localtime_r(t, pTm) = nil);
+end;
+
 { toLocaltime — port of date.c:608..656.  Assumes dt holds a UTC instant;
   on return dt holds the corresponding localtime YMD/HMS.  Uses the
   C-style year-substitution trick when the year is outside 1970..2037
   so that libc localtime_r() never sees an out-of-range time_t. }
-function toLocaltimeDT(var dt: TDateTime2): Boolean;
+function toLocaltimeDT(var dt: TDateTime2; pCtx: Psqlite3_context): i32;
 var
-  iMs: Int64;        { ms since unix epoch }
+  iJD: i64;
   t: cint64;
   tm: TCTm;
-  iYearDiff: i32;
-  yr, mo, dy, hr, mi: i32;
-  ss: Double;
-  jdSub: Double;
-  msPart: Int64;
+  iYearDiff, hasYMD: i32;
+  x: TDateTime2;
 begin
-  Result := False;
-  if not dt.validJD then begin
-    dt.jd := toJulianDay(dt.yr, dt.mo, dt.dy, dt.hr, dt.mi, dt.s);
-    dt.validJD := True;
-  end;
-  { Convert JD → unix-epoch milliseconds.  JD 2440587.5 = 1970-01-01 00:00 UTC. }
-  iMs := Round((dt.jd - Double(2440587.5)) * Double(86400000.0));
-  { Recompute YMD from JD before the range check, since callers may pass a
-    JD-only DateTime (e.g. the toUtcDT iteration zeroes YMD and only sets jd). }
-  fromJulianDay(dt.jd, dt.yr, dt.mo, dt.dy, dt.hr, dt.mi, dt.s);
-  if (dt.yr < 1970) or (dt.yr > 2037) then begin
+  hasYMD := Ord(not dt.validJD and (dt.mo <> 0) and (dt.tz = 0));
+  computeJD(dt);
+  iJD := Round(dt.jd * 86400000.0);
+  if (iJD < 210866760000000) or (iJD > 213014145600000) then begin
     { year out of range; substitute an equivalent year per date.c:626..634 }
-    yr := dt.yr; mo := dt.mo; dy := dt.dy;
-    hr := dt.hr; mi := dt.mi; ss := dt.s;
-    iYearDiff := (2000 + (yr mod 4)) - yr;
-    yr := yr + iYearDiff;
-    jdSub := toJulianDay(yr, mo, dy, hr, mi, ss);
-    iMs := Round((jdSub - Double(2440587.5)) * Double(86400000.0));
-    t := cint64(iMs div 1000);
+    x := dt;
+    { date.c:466..512 — computeYMD_HMS keeps an input date, defaults
+      a missing JD to 2000-01-01, and clears fields if a computed JD
+      is outside the valid range. Compute the year offset afterwards. }
+    if not x.validJD then
+      computeJD(x)
+    else if hasYMD = 0 then begin
+      if validJulianDay(iJD) = 0 then
+        FillChar(x, SizeOf(x), 0)
+      else
+        fromJulianDay(x.jd, x.yr, x.mo, x.dy, x.hr, x.mi, x.s);
+    end;
+    iYearDiff := (2000 + (x.yr mod 4)) - x.yr;
+    Inc(x.yr, iYearDiff);
+    x.validJD := False;
+    x.rawS := False;
+    computeJD(x);
+    t := Round(x.jd * 86400000.0) div 1000 - 210866760000;
   end else begin
     iYearDiff := 0;
-    t := cint64(iMs div 1000);
+    t := iJD div 1000 - 210866760000;
   end;
   FillChar(tm, SizeOf(tm), 0);
-  if libc_localtime_r(@t, @tm) = nil then Exit;
+  if osLocaltime(@t, @tm) <> 0 then begin
+    sqlite3_result_error(pCtx, 'local time unavailable', -1);
+    Exit(SQLITE_ERROR);
+  end;
   dt.yr := tm.tm_year + 1900 - iYearDiff;
   dt.mo := tm.tm_mon + 1;
   dt.dy := tm.tm_mday;
   dt.hr := tm.tm_hour;
   dt.mi := tm.tm_min;
-  msPart := iMs mod Int64(1000);
-  if msPart < 0 then msPart := msPart + 1000;
-  dt.s  := tm.tm_sec + msPart * 0.001;
+  dt.s := tm.tm_sec + (iJD mod 1000) * 0.001;
   dt.validJD := False;
-  dt.jd := toJulianDay(dt.yr, dt.mo, dt.dy, dt.hr, dt.mi, dt.s);
-  dt.validJD := True;
   dt.rawS := False;
-  Result := True;
+  dt.tz := 0;
+  dt.isError := False;
+  Result := SQLITE_OK;
 end;
 
 { toUtcDT — port of date.c:837..865 'utc' arm.  Assumes dt holds a local
   time; on return dt holds the UTC equivalent. }
-function toUtcDT(var dt: TDateTime2): Boolean;
+function toUtcDT(var dt: TDateTime2; pCtx: Psqlite3_context): i32;
 var
   iOrig, iGuess, iErr: Int64;
   cnt: i32;
   nx: TDateTime2;
 begin
-  Result := False;
-  if not dt.validJD then begin
-    dt.jd := toJulianDay(dt.yr, dt.mo, dt.dy, dt.hr, dt.mi, dt.s);
-    dt.validJD := True;
-  end;
+  computeJD(dt);
   { iOrig is unix-epoch ms representation of dt's instant. }
   iOrig := Round((dt.jd - Double(2440587.5)) * Double(86400000.0));
   iGuess := iOrig;
@@ -72086,41 +71707,56 @@ begin
     iGuess := iGuess - iErr;
     nx.jd := Double(2440587.5) + Double(iGuess) / Double(86400000.0);
     nx.validJD := True;
-    if not toLocaltimeDT(nx) then Exit;
+    Result := toLocaltimeDT(nx, pCtx);
+    if Result <> SQLITE_OK then Exit;
+    computeJD(nx);
     iErr := Round((nx.jd - Double(2440587.5)) * Double(86400000.0)) - iOrig;
     Inc(cnt);
   until (iErr = 0) or (cnt > 3);
   FillChar(dt, SizeOf(dt), 0);
   dt.jd := Double(2440587.5) + Double(iGuess) / Double(86400000.0);
   dt.validJD := True;
+  dt.isUtc := 1;
   fromJulianDay(dt.jd, dt.yr, dt.mo, dt.dy, dt.hr, dt.mi, dt.s);
-  Result := True;
+  Result := SQLITE_OK;
 end;
 
-{ applyModifier — Phase 6.10 step 11(i): subset port of parseModifier
-  (date.c:730..1095).  Supports the most common forms:
-    "+N <unit>" / "-N <unit>" where <unit> in
-        {seconds, minutes, hours, days, months, years} (with optional 's')
-    "start of {day, month, year}"
-  Returns True on success; False on parse error / unrecognised modifier.
-  Modifies dt in place — recomputes dt.jd and re-derives YMD via
-  fromJulianDay for sub-day units; for day/month/year units bumps the
-  field directly and normalises with default-ceiling semantics
-  (matching C's computeFloor(nFloor=0)). }
-function applyModifier(pCtx: Psqlite3_context; z: PAnsiChar; idx: i32;
+{ date.c:730..1095 — parseModifier. Where C clears validYMD and validHMS
+  after a change, refresh the cached fields from the Julian day here. }
+function applyModifier(pCtx: Psqlite3_context; zMod: PAnsiChar; idx: i32;
   var dt: TDateTime2): Boolean;
+type
+  TDateXform = record
+    nName: u8;
+    zName: array[0..6] of AnsiChar;
+    rLimit, rXform: Single;
+  end;
+const
+  { date.c:667..679 — bounds and seconds per unit for numeric modifiers. }
+  aXformType: array[0..5] of TDateXform = (
+    (nName:6; zName:'second'; rLimit:4.6427e14; rXform:1.0),
+    (nName:6; zName:'minute'; rLimit:7.7379e12; rXform:60.0),
+    (nName:4; zName:'hour';   rLimit:1.2897e11; rXform:3600.0),
+    (nName:3; zName:'day';    rLimit:5373485.0; rXform:86400.0),
+    (nName:5; zName:'month';  rLimit:176546.0;  rXform:2592000.0),
+    (nName:4; zName:'year';   rLimit:14713.0;   rXform:31536000.0)
+  );
 var
-  zMod, unit_: PAnsiChar;
+  zTime, unit_: PAnsiChar;
   buf: array[0..31] of AnsiChar;
-  i, nUsed, nUnit, iVal, dadd, tzSgn: i32;
-  r, rScale, msFrac, rXform: Double;
+  i, nUsed, nUnit, iVal, dadd: i32;
+  r, rRounder: Double;
+  tx: TDateTime2;
+  offsetMs: i64;
+  invalidCalendar: i32;
 begin
   Result := False;
-  if z = nil then Exit;
-  zMod := z;
-  while (zMod^ <> #0) and (sqlite3Isspace(u8(zMod^)) <> 0) do Inc(zMod);
+  if zMod = nil then Exit;
+  invalidCalendar := Ord((dt.rawS and not dt.validJD) or
+    (dt.validJD and (validJulianDay(Round(dt.jd * 86400000.0)) = 0)));
 
   if sqlite3_strnicmp(zMod, 'start of ', 9) = 0 then begin
+    if invalidCalendar <> 0 then Exit;
     unit_ := zMod + 9;
     if sqlite3StrICmp(unit_, 'day') = 0 then begin
       dt.hr := 0; dt.mi := 0; dt.s := 0;
@@ -72130,8 +71766,9 @@ begin
       dt.mo := 1; dt.dy := 1; dt.hr := 0; dt.mi := 0; dt.s := 0;
     end else
       Exit;
-    dt.jd := toJulianDay(dt.yr, dt.mo, dt.dy, dt.hr, dt.mi, dt.s);
-    dt.validJD := True;
+    dt.tz := 0;
+    dt.rawS := False;
+    dt.validJD := False;
     Result := True;
     Exit;
   end;
@@ -72143,7 +71780,11 @@ begin
     if sqlite3AtoF(zMod + 8, r) <= 0 then Exit;
     if (r < 0.0) or (r >= 7.0) then Exit;
     iVal := Trunc(r);
-    if r <> iVal then Exit;
+    if (r <> iVal) or (invalidCalendar <> 0) then Exit;
+    dt.tz := 0;
+    dt.rawS := False;
+    dt.validJD := False;
+    computeJD(dt);
     { Z = current weekday in 0..6; (jd + 1.5) at midnight = JD_noon + 1
       so Trunc(jd + 1.5) mod 7 yields the same value as
       ((iJD + 129600000)/86400000) % 7 in the C reference. }
@@ -72156,23 +71797,19 @@ begin
     Exit;
   end;
 
-  { ceiling — date.c:762..767.  Default day-overflow behaviour: clears
-    nFloor so a subsequent "floor" cannot reach back across the boundary. }
+  { date.c:762..782 — both modifiers normalize the calendar fields.
+    Only "ceiling" clears nFloor. }
   if sqlite3StrICmp(zMod, 'ceiling') = 0 then begin
+    computeJD(dt);
+    fromJulianDay(dt.jd, dt.yr, dt.mo, dt.dy, dt.hr, dt.mi, dt.s);
     dt.nFloor := 0;
     Result := True; Exit;
   end;
 
-  { floor — date.c:777..782.  Subtract nFloor days (set by the previous
-    +N month / +N year modifier when day-of-month overflowed) so the
-    result clips to the last day of the original target month. }
   if sqlite3StrICmp(zMod, 'floor') = 0 then begin
-    if dt.nFloor <> 0 then begin
-      dt.jd := dt.jd - dt.nFloor;
-      fromJulianDay(dt.jd, dt.yr, dt.mo, dt.dy, dt.hr, dt.mi, dt.s);
-      dt.validJD := True;
-      dt.nFloor := 0;
-    end;
+    computeJD(dt);
+    dt.jd := dt.jd - dt.nFloor;
+    fromJulianDay(dt.jd, dt.yr, dt.mo, dt.dy, dt.hr, dt.mi, dt.s);
     Result := True; Exit;
   end;
 
@@ -72232,7 +71869,9 @@ begin
     rc at its error default → modifier fails (Result stays False). }
   if sqlite3StrICmp(zMod, 'localtime') = 0 then begin
     if sqlite3NotPureFunc(pCtx) = 0 then begin Result := False; Exit; end;
-    Result := toLocaltimeDT(dt);
+    Result := (dt.isLocal <> 0) or (toLocaltimeDT(dt, pCtx) = SQLITE_OK);
+    dt.isUtc := 0;
+    dt.isLocal := 1;
     Exit;
   end;
 
@@ -72241,7 +71880,7 @@ begin
     Same NotPureFunc gate as localtime (date.c:837). }
   if sqlite3StrICmp(zMod, 'utc') = 0 then begin
     if sqlite3NotPureFunc(pCtx) = 0 then begin Result := False; Exit; end;
-    Result := toUtcDT(dt);
+    Result := (dt.isUtc <> 0) or (toUtcDT(dt, pCtx) = SQLITE_OK);
     Exit;
   end;
 
@@ -72256,136 +71895,50 @@ begin
     Result := True; Exit;
   end;
 
-  { +/-YYYY-MM-DD [ HH:MM[:SS[.FFF]] ] form (date.c:972..1038).
-    Adds/subtracts Y years, M months (0..11), D days (0..30) and
-    optionally HH:MM[:SS[.FFF]] of time-of-day to the current instant. }
-  if (zMod^ = '+') or (zMod^ = '-') then begin
+  { date.c:972..1016 — signed YYYY-MM-DD or YYYYY-MM-DD, optionally
+    followed by the same time offset accepted on its own. }
+  zTime := zMod;
+  if zMod^ in ['+', '-'] then begin
+    Inc(zTime);
     i := 1;
-    while (zMod[i] >= '0') and (zMod[i] <= '9') do Inc(i);
+    while sqlite3Isdigit(u8(zMod[i])) <> 0 do Inc(i);
     if (zMod[i] = '-') and ((i = 5) or (i = 6)) then begin
-      iVal := 0;
-      for nUsed := 1 to i - 1 do
-        iVal := iVal * 10 + (Ord(zMod[nUsed]) - Ord('0'));
-      if (zMod[i+3] <> '-') or
-         (zMod[i+1] < '0') or (zMod[i+1] > '9') or
-         (zMod[i+2] < '0') or (zMod[i+2] > '9') or
-         (zMod[i+4] < '0') or (zMod[i+4] > '9') or
-         (zMod[i+5] < '0') or (zMod[i+5] > '9') then Exit;
-      nUnit := (Ord(zMod[i+1]) - Ord('0')) * 10
-             + (Ord(zMod[i+2]) - Ord('0'));     { M }
-      dadd  := (Ord(zMod[i+4]) - Ord('0')) * 10
-             + (Ord(zMod[i+5]) - Ord('0'));     { D }
+      if i = 5 then begin
+        if getDigits(zTime, '40f-20a-20d', [@iVal, @nUnit, @dadd]) <> 3 then Exit;
+      end else begin
+        if getDigits(zTime, '50f-20a-20d', [@iVal, @nUnit, @dadd]) <> 3 then Exit;
+      end;
       if (nUnit >= 12) or (dadd >= 31) then Exit;
       if zMod^ = '-' then begin
-        dt.yr := dt.yr - iVal;
-        dt.mo := dt.mo - nUnit;
-        dadd  := -dadd;
-      end else begin
-        dt.yr := dt.yr + iVal;
-        dt.mo := dt.mo + nUnit;
+        iVal := -iVal;
+        nUnit := -nUnit;
+        dadd := -dadd;
       end;
-      if dt.mo > 0 then iVal := (dt.mo - 1) div 12
-      else iVal := (dt.mo - 12) div 12;
-      dt.yr := dt.yr + iVal;
-      dt.mo := dt.mo - iVal * 12;
-      if dt.dy > daysInMonth(dt.yr, dt.mo) then
-        dt.nFloor := dt.dy - daysInMonth(dt.yr, dt.mo)
-      else
-        dt.nFloor := 0;
-      while dt.dy > daysInMonth(dt.yr, dt.mo) do begin
-        dt.dy := dt.dy - daysInMonth(dt.yr, dt.mo);
-        Inc(dt.mo);
-        if dt.mo > 12 then begin dt.mo := 1; Inc(dt.yr); end;
-      end;
-      if (dt.yr < -4713) or (dt.yr > 9999) then Exit;
-      dt.jd := toJulianDay(dt.yr, dt.mo, dt.dy, dt.hr, dt.mi, dt.s);
+      if (invalidCalendar <> 0) or (shiftCalendar(dt, iVal, nUnit) <> 0) then Exit;
+      computeJD(dt);
       dt.jd := dt.jd + dadd;
       fromJulianDay(dt.jd, dt.yr, dt.mo, dt.dy, dt.hr, dt.mi, dt.s);
       dt.validJD := True;
-      nUsed := i + 6;  { byte after the trailing DD }
-      if zMod[nUsed] = #0 then begin Result := True; Exit; end;
-      if (zMod[nUsed] <> ' ') and
-         (sqlite3Isspace(u8(zMod[nUsed])) = 0) then Exit;
-      Inc(nUsed);
-      if (zMod[nUsed] < '0') or (zMod[nUsed] > '9') or
-         (zMod[nUsed+1] < '0') or (zMod[nUsed+1] > '9') or
-         (zMod[nUsed+2] <> ':') or
-         (zMod[nUsed+3] < '0') or (zMod[nUsed+3] > '9') or
-         (zMod[nUsed+4] < '0') or (zMod[nUsed+4] > '9') then Exit;
-      iVal := (Ord(zMod[nUsed])   - Ord('0')) * 10
-            + (Ord(zMod[nUsed+1]) - Ord('0'));    { h }
-      nUnit := (Ord(zMod[nUsed+3]) - Ord('0')) * 10
-             + (Ord(zMod[nUsed+4]) - Ord('0'));   { m }
-      r := iVal * 3600.0 + nUnit * 60.0;
-      Inc(nUsed, 5);
-      if zMod[nUsed] = ':' then begin
-        Inc(nUsed);
-        if (zMod[nUsed] < '0') or (zMod[nUsed] > '9') or
-           (zMod[nUsed+1] < '0') or (zMod[nUsed+1] > '9') then Exit;
-        iVal := (Ord(zMod[nUsed]) - Ord('0')) * 10
-              + (Ord(zMod[nUsed+1]) - Ord('0')); { s }
-        r := r + iVal;
-        Inc(nUsed, 2);
-        if (zMod[nUsed] = '.')
-           and (zMod[nUsed+1] >= '0') and (zMod[nUsed+1] <= '9') then begin
-          Inc(nUsed);
-          rScale := 1.0; msFrac := 0.0;
-          while (zMod[nUsed] >= '0') and (zMod[nUsed] <= '9') do begin
-            msFrac := msFrac * 10.0 + (Ord(zMod[nUsed]) - Ord('0'));
-            rScale := rScale * 10.0;
-            Inc(nUsed);
-          end;
-          msFrac := msFrac / rScale;
-          if msFrac > 0.999 then msFrac := 0.999;
-          r := r + msFrac;
-        end;
-      end;
-      { date.c:parseHhMmSs tail → parseTimezone (date.c:166..198).  After the
-        HH:MM[:SS[.FFF]] the C path calls parseTimezone, which (a) requires a
-        fraction to have >=1 digit after '.' — already enforced above so a bare
-        '.' is left unconsumed here — and (b) demands the rest of the string be
-        consumed: optional whitespace, then either end-of-string, a 'Z'/'z'
-        zulu marker, or a '[+-]HH:MM' offset, then optional trailing whitespace
-        and end-of-string.  Any other leftover (e.g. trailing 'x', a stray '.')
-        is a parse error.  computeJD subtracts the tz minutes, so we fold the
-        offset into r as seconds before the sign flip. }
-      while (zMod[nUsed] <> #0) and (sqlite3Isspace(u8(zMod[nUsed])) <> 0) do
-        Inc(nUsed);
-      if zMod[nUsed] <> #0 then begin
-        if (zMod[nUsed] = 'Z') or (zMod[nUsed] = 'z') then begin
-          Inc(nUsed);
-        end else begin
-          if zMod[nUsed] = '-' then tzSgn := -1
-          else if zMod[nUsed] = '+' then tzSgn := 1
-          else Exit;
-          Inc(nUsed);
-          if (zMod[nUsed] < '0') or (zMod[nUsed] > '9') or
-             (zMod[nUsed+1] < '0') or (zMod[nUsed+1] > '9') or
-             (zMod[nUsed+2] <> ':') or
-             (zMod[nUsed+3] < '0') or (zMod[nUsed+3] > '9') or
-             (zMod[nUsed+4] < '0') or (zMod[nUsed+4] > '9') then Exit;
-          iVal := (Ord(zMod[nUsed])   - Ord('0')) * 10
-                + (Ord(zMod[nUsed+1]) - Ord('0'));    { tz HH }
-          nUnit := (Ord(zMod[nUsed+3]) - Ord('0')) * 10
-                 + (Ord(zMod[nUsed+4]) - Ord('0'));   { tz MM }
-          Inc(nUsed, 5);
-          { date.c:1029..1032 — computeJD applies the tz (iJD -= tz*60000) and
-            the day-strip keeps only a positive time-of-day in [0,86400) s.
-            Subtract the tz seconds then wrap r back into [0,86400). }
-          r := r - tzSgn * (nUnit + iVal * 60) * 60.0;
-          r := r - Math.Floor(r / 86400.0) * 86400.0;
-        end;
-        while (zMod[nUsed] <> #0) and (sqlite3Isspace(u8(zMod[nUsed])) <> 0) do
-          Inc(nUsed);
-        if zMod[nUsed] <> #0 then Exit;
-      end;
-      if zMod^ = '-' then r := -r;
-      dt.jd := dt.jd + r / 86400.0;
-      fromJulianDay(dt.jd, dt.yr, dt.mo, dt.dy, dt.hr, dt.mi, dt.s);
-      dt.validJD := True;
-      Result := True;
-      Exit;
+      zTime := zMod + i + 6;
+      if zTime^ = #0 then Exit(True);
+      if sqlite3Isspace(u8(zTime^)) = 0 then Exit;
+      Inc(zTime);
     end;
+  end;
+
+  { date.c:1017..1040 — strip whole days after applying the timezone,
+    then apply the sign of the original modifier. }
+  if (sqlite3Isdigit(u8(zTime^)) <> 0) and (sqlite3Isdigit(u8(zTime[1])) <> 0)
+     and (zTime[2] = ':') then begin
+    FillChar(tx, SizeOf(tx), 0);
+    if parseHhMmSs(zTime, tx) <> 0 then Exit;
+    offsetMs := (86400000 + dateTimeMillis(tx)) mod 86400000;
+    if zMod^ = '-' then offsetMs := -offsetMs;
+    computeJD(dt);
+    dt.jd := Double(Round(dt.jd * 86400000.0) + offsetMs) / 86400000.0;
+    fromJulianDay(dt.jd, dt.yr, dt.mo, dt.dy, dt.hr, dt.mi, dt.s);
+    dt.validJD := True;
+    Exit(True);
   end;
 
   if (zMod^ <> '+') and (zMod^ <> '-') and ((zMod^ < '0') or (zMod^ > '9')) then
@@ -72408,7 +71961,6 @@ begin
   buf[i] := #0;
   if (nUsed = 0) or ((nUsed = 1) and ((buf[0] = '+') or (buf[0] = '-'))) then Exit;
   if sqlite3AtoF(buf, r) <= 0 then Exit;
-  iVal := Trunc(r);
 
   unit_ := zMod + nUsed;
   while (unit_^ <> #0) and (sqlite3Isspace(u8(unit_^)) <> 0) do Inc(unit_);
@@ -72416,72 +71968,30 @@ begin
   while (unit_+nUnit)^ <> #0 do Inc(nUnit);
   if (nUnit > 1) and ((Upcase((unit_+nUnit-1)^)) = 'S') then Dec(nUnit);
 
-  rXform := 0.0;  { non-zero only for the month/year arms; gates the
-                    fractional-part add (date.c:1067/1078 r-=(int)r; 1083). }
-  if (nUnit = 6) and (sqlite3_strnicmp(unit_, 'second', 6) = 0) then begin
-    dt.jd := dt.jd + r/86400.0;
-    fromJulianDay(dt.jd, dt.yr, dt.mo, dt.dy, dt.hr, dt.mi, dt.s);
-  end else if (nUnit = 6) and (sqlite3_strnicmp(unit_, 'minute', 6) = 0) then begin
-    dt.jd := dt.jd + r/1440.0;
-    fromJulianDay(dt.jd, dt.yr, dt.mo, dt.dy, dt.hr, dt.mi, dt.s);
-  end else if (nUnit = 4) and (sqlite3_strnicmp(unit_, 'hour', 4) = 0) then begin
-    dt.jd := dt.jd + r/24.0;
-    fromJulianDay(dt.jd, dt.yr, dt.mo, dt.dy, dt.hr, dt.mi, dt.s);
-  end else if (nUnit = 3) and (sqlite3_strnicmp(unit_, 'day', 3) = 0) then begin
-    if r = iVal then
-      dt.dy := dt.dy + iVal
-    else begin
-      dt.jd := dt.jd + r;
+  { date.c:1047..1089 — round each modifier to integer milliseconds
+    before adding it. Sub-millisecond remainders must not accumulate. }
+  computeJD(dt);
+  if r < 0.0 then rRounder := -0.5 else rRounder := 0.5;
+  dt.nFloor := 0;
+  for i := Low(aXformType) to High(aXformType) do begin
+    if (aXformType[i].nName = nUnit)
+       and (sqlite3_strnicmp(@aXformType[i].zName[0], unit_, nUnit) = 0)
+       and (r > -aXformType[i].rLimit) and (r < aXformType[i].rLimit) then begin
+      if i in [4,5] then begin
+        if invalidCalendar <> 0 then Exit;
+        iVal := Trunc(r);
+        if i = 4 then begin
+          if shiftCalendar(dt, 0, iVal) <> 0 then Exit;
+        end else if shiftCalendar(dt, iVal, 0) <> 0 then Exit;
+        r := r - iVal;
+      end;
+      computeJD(dt);
+      offsetMs := Trunc(r * 1000.0 * aXformType[i].rXform + rRounder);
+      dt.jd := Double(Round(dt.jd * 86400000.0) + offsetMs) / 86400000.0;
       fromJulianDay(dt.jd, dt.yr, dt.mo, dt.dy, dt.hr, dt.mi, dt.s);
+      Exit(True);
     end;
-  end else if (nUnit = 5) and (sqlite3_strnicmp(unit_, 'month', 5) = 0) then begin
-    { date.c:677 aXformType[4] rXform=2592000.0 (seconds per "month"). }
-    dt.mo := dt.mo + iVal;
-    rXform := 2592000.0;
-  end else if (nUnit = 4) and (sqlite3_strnicmp(unit_, 'year', 4) = 0) then begin
-    { date.c:678 aXformType[5] rXform=31536000.0 (seconds per "year"). }
-    dt.yr := dt.yr + iVal;
-    rXform := 31536000.0;
-  end else
-    Exit;
-
-  while dt.mo > 12 do begin Inc(dt.yr); Dec(dt.mo, 12); end;
-  while dt.mo < 1  do begin Dec(dt.yr); Inc(dt.mo, 12); end;
-  { Capture day-of-month overflow into nFloor before the rollover loop;
-    a subsequent "floor" modifier rolls those days back to clip to the
-    last day of the original target month (date.c:computeFloor +
-    floor arm at date.c:777..782). }
-  if dt.dy > daysInMonth(dt.yr, dt.mo) then
-    dt.nFloor := dt.dy - daysInMonth(dt.yr, dt.mo)
-  else
-    dt.nFloor := 0;
-  while dt.dy > daysInMonth(dt.yr, dt.mo) do begin
-    dt.dy := dt.dy - daysInMonth(dt.yr, dt.mo);
-    Inc(dt.mo);
-    if dt.mo > 12 then begin dt.mo := 1; Inc(dt.yr); end;
   end;
-  while dt.dy < 1 do begin
-    Dec(dt.mo);
-    if dt.mo < 1 then begin dt.mo := 12; Dec(dt.yr); end;
-    dt.dy := dt.dy + daysInMonth(dt.yr, dt.mo);
-  end;
-  dt.jd := toJulianDay(dt.yr, dt.mo, dt.dy, dt.hr, dt.mi, dt.s);
-  { date.c:1067/1078/1083 — for "month"/"year" the integer part has been
-    applied above (via iVal); add the fractional remainder as scaled seconds.
-    rRounder = r<0 ? -0.5 : +0.5 ms.  e.g. "1.5 months" -> +1 month then
-    +0.5*2592000 s = +15 days, giving 2003-10-22 -> 2003-12-07. }
-  if rXform <> 0.0 then begin
-    { C works in integer milliseconds: iJD += (i64)(rFrac*1000*rXform+rRounder).
-      Mirror that: truncate the ms add toward zero, then fold into the JD. }
-    if r < 0.0 then
-      msFrac := Trunc((r - iVal) * 1000.0 * rXform - 0.5)
-    else
-      msFrac := Trunc((r - iVal) * 1000.0 * rXform + 0.5);
-    dt.jd := dt.jd + msFrac / 86400000.0;
-    fromJulianDay(dt.jd, dt.yr, dt.mo, dt.dy, dt.hr, dt.mi, dt.s);
-  end;
-  dt.validJD := True;
-  Result := True;
 end;
 
 { finalizeDate — mirror date.c isDate's terminal checks (date.c:1135..1136):
@@ -72493,23 +72003,15 @@ end;
   0 <= iJD <= 464269060799999.  Returns False to signal SQL NULL. }
 function finalizeDate(var dt: TDateTime2; noModifiers: Boolean = False): Boolean;
 var
-  Y: i32;
   iJD: Int64;
   th, tmn: i32;
   ts: Double;
 begin
   Result := False;
+  computeJD(dt);
   if dt.isError then Exit;
-  { computeJD (date.c:263) returns early when validJD is already set, so the
-    Y-range / rawS error only fires when the value has NOT yet resolved to a
-    julian day.  A leftover raw number that landed in JD range (validJD=True,
-    rawS still 1) is therefore accepted — matching datetime(2459607.05). }
-  if not dt.validJD then begin
-    Y := dt.yr;
-    if dt.rawS or (Y < -4713) or (Y > 9999) then Exit;
-  end;
   iJD := Round(dt.jd * 86400000.0);
-  if (iJD < 0) or (iJD > Int64(464269060799999)) then Exit;
+  if validJulianDay(iJD) = 0 then Exit;
   { date.c:isDate — after computeJD, a single-argument (no-modifier) YYYY-MM-DD
     with D>28 has validYMD cleared so the rendered Y/M/D is recomputed from the
     julian day, normalizing e.g. 2023-02-31 -> 2023-03-03.  This port keeps the
@@ -72763,6 +72265,9 @@ begin
     if (argc > 1) and (not applyModifiers(pCtx, argc, 1, argv, dt)) then begin
       if pCtx^.isError = 0 then sqlite3_result_null(pCtx); Exit;
     end;
+    if not finalizeDate(dt, argc = 1) then begin
+      sqlite3_result_null(pCtx); Exit;
+    end;
     jd := dt.jd;
   end;
   iJD := Round(jd * 86400000.0);
@@ -73007,11 +72512,11 @@ const
 begin
   if argc < 2 then begin sqlite3_result_null(pCtx); Exit; end;
   z := sqlite3_value_text(Psqlite3_value(argv^));
-  if (z = nil) or not parseDateTime(pCtx, z, d1) then begin
+  if (z = nil) or not parseDateTime(pCtx, z, d1) or not finalizeDate(d1, True) then begin
     if pCtx^.isError = 0 then sqlite3_result_null(pCtx); Exit;
   end;
   z := sqlite3_value_text(Psqlite3_value((argv+1)^));
-  if (z = nil) or not parseDateTime(pCtx, z, d2) then begin
+  if (z = nil) or not parseDateTime(pCtx, z, d2) or not finalizeDate(d2, True) then begin
     if pCtx^.isError = 0 then sqlite3_result_null(pCtx); Exit;
   end;
   if d1.jd >= d2.jd then begin

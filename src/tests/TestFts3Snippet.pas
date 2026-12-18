@@ -41,7 +41,7 @@ uses
   SysUtils,
   StrUtils,
   Strings,
-  Process,
+  TestFts3Common,
   passqlite3types,
   passqlite3util,
   passqlite3os,
@@ -124,20 +124,6 @@ begin
   sqlite3_finalize(pStmt);
 end;
 
-{ Run an SQL script through the C oracle shell capturing stdout, with rows
-  joined by '|' (matching QueryTextRows / QueryBlobRowsHex separators). }
-function OracleRun(const zScript: string): string;
-var
-  outp: AnsiString;
-begin
-  outp := '';
-  if not RunCommand('../sqlite3/sqlite3', [':memory:', zScript], outp) then begin
-    Result := 'ORACLE_ERR'; Exit;
-  end;
-  outp := StringReplace(Trim(string(outp)), #13, '', [rfReplaceAll]);
-  Result := StringReplace(string(outp), #10, '|', [rfReplaceAll]);
-end;
-
 procedure Populate(db: PTsqlite3);
 begin
   ExecOK(db, 'INSERT INTO t(a,b) VALUES(''the quick brown fox'',''jumps over the lazy dog'')', 'ins 1');
@@ -192,77 +178,68 @@ begin
   { ============ DIFFERENTIAL: identical SQL through the C oracle ============ }
 
   { offsets — text }
-  oracleS := OracleRun(
+  oracleS := RunFtsOracle(
     'CREATE VIRTUAL TABLE t USING fts4(a, b);'
    +'INSERT INTO t(a,b) VALUES(''the quick brown fox'',''jumps over the lazy dog'');'
    +'INSERT INTO t(a,b) VALUES(''hello brown world'',''the brown bear sleeps'');'
    +'INSERT INTO t(a,b) VALUES(''one two three four'',''five six seven eight'');'
-   +'SELECT offsets(t) FROM t WHERE t MATCH ''brown'';');
-  if (oracleS <> 'ORACLE_ERR') and (oracleS <> '') then begin
-    db := nil; sqlite3_open(':memory:', @db);
-    ExecOK(db, 'CREATE VIRTUAL TABLE t USING fts4(a, b)', 'diff create');
-    Populate(db);
-    s := QueryTextRows(db, 'SELECT offsets(t) FROM t WHERE t MATCH ''brown''');
-    sqlite3_close(db);
-    Check(s = oracleS, 'DIFF offsets: mine=[' + s + '] oracle=[' + oracleS + ']');
-  end else
-    WriteLn('NOTE: oracle shell unavailable; offsets diff skipped.');
+   +'SELECT offsets(t) FROM t WHERE t MATCH ''brown'';', '|');
+  db := nil; sqlite3_open(':memory:', @db);
+  ExecOK(db, 'CREATE VIRTUAL TABLE t USING fts4(a, b)', 'diff create');
+  Populate(db);
+  s := QueryTextRows(db, 'SELECT offsets(t) FROM t WHERE t MATCH ''brown''');
+  sqlite3_close(db);
+  Check(s = oracleS, 'DIFF offsets: mine=[' + s + '] oracle=[' + oracleS + ']');
 
   { snippet — text }
-  oracleS := OracleRun(
+  oracleS := RunFtsOracle(
     'CREATE VIRTUAL TABLE t USING fts4(a, b);'
    +'INSERT INTO t(a,b) VALUES(''the quick brown fox'',''jumps over the lazy dog'');'
    +'INSERT INTO t(a,b) VALUES(''hello brown world'',''the brown bear sleeps'');'
    +'INSERT INTO t(a,b) VALUES(''one two three four'',''five six seven eight'');'
-   +'SELECT snippet(t, ''['', '']'', ''...'', -1, 5) FROM t WHERE t MATCH ''brown'';');
-  if (oracleS <> 'ORACLE_ERR') and (oracleS <> '') then begin
-    db := nil; sqlite3_open(':memory:', @db);
-    ExecOK(db, 'CREATE VIRTUAL TABLE t USING fts4(a, b)', 'diff create');
-    Populate(db);
-    s := QueryTextRows(db, 'SELECT snippet(t, ''['', '']'', ''...'', -1, 5) FROM t WHERE t MATCH ''brown''');
-    sqlite3_close(db);
-    Check(s = oracleS, 'DIFF snippet: mine=[' + s + '] oracle=[' + oracleS + ']');
-  end;
+   +'SELECT snippet(t, ''['', '']'', ''...'', -1, 5) FROM t WHERE t MATCH ''brown'';', '|');
+  db := nil; sqlite3_open(':memory:', @db);
+  ExecOK(db, 'CREATE VIRTUAL TABLE t USING fts4(a, b)', 'diff create');
+  Populate(db);
+  s := QueryTextRows(db, 'SELECT snippet(t, ''['', '']'', ''...'', -1, 5) FROM t WHERE t MATCH ''brown''');
+  sqlite3_close(db);
+  Check(s = oracleS, 'DIFF snippet: mine=[' + s + '] oracle=[' + oracleS + ']');
 
   { matchinfo 'pcxnal' — blob, oracle returns hex via quote(...) which yields
     X'....' ; decode by stripping X'' wrappers and lowercasing. }
-  oracleS := OracleRun(
+  oracleS := RunFtsOracle(
     'CREATE VIRTUAL TABLE t USING fts4(a, b);'
    +'INSERT INTO t(a,b) VALUES(''the quick brown fox'',''jumps over the lazy dog'');'
    +'INSERT INTO t(a,b) VALUES(''hello brown world'',''the brown bear sleeps'');'
    +'INSERT INTO t(a,b) VALUES(''one two three four'',''five six seven eight'');'
-   +'SELECT quote(matchinfo(t,''pcxnal'')) FROM t WHERE t MATCH ''brown'';');
-  if (oracleS <> 'ORACLE_ERR') and (oracleS <> '') then begin
-    { Normalise oracle X'..' hex to bare lowercase hex, '|' between rows. }
-    oracleS := StringReplace(oracleS, 'X''', '', [rfReplaceAll]);
-    oracleS := StringReplace(oracleS, '''', '', [rfReplaceAll]);
-    oracleS := LowerCase(oracleS);
-    db := nil; sqlite3_open(':memory:', @db);
-    ExecOK(db, 'CREATE VIRTUAL TABLE t USING fts4(a, b)', 'diff create');
-    Populate(db);
-    s := QueryBlobRowsHex(db, 'SELECT matchinfo(t,''pcxnal'') FROM t WHERE t MATCH ''brown''');
-    sqlite3_close(db);
-    Check(s = oracleS, 'DIFF matchinfo pcxnal: mine=[' + s + '] oracle=[' + oracleS + ']');
-  end;
+   +'SELECT quote(matchinfo(t,''pcxnal'')) FROM t WHERE t MATCH ''brown'';', '|');
+  { Normalise oracle X'..' hex to bare lowercase hex, '|' between rows. }
+  oracleS := StringReplace(oracleS, 'X''', '', [rfReplaceAll]);
+  oracleS := StringReplace(oracleS, '''', '', [rfReplaceAll]);
+  oracleS := LowerCase(oracleS);
+  db := nil; sqlite3_open(':memory:', @db);
+  ExecOK(db, 'CREATE VIRTUAL TABLE t USING fts4(a, b)', 'diff create');
+  Populate(db);
+  s := QueryBlobRowsHex(db, 'SELECT matchinfo(t,''pcxnal'') FROM t WHERE t MATCH ''brown''');
+  sqlite3_close(db);
+  Check(s = oracleS, 'DIFF matchinfo pcxnal: mine=[' + s + '] oracle=[' + oracleS + ']');
 
   { matchinfo default 'pcx' — blob }
-  oracleS := OracleRun(
+  oracleS := RunFtsOracle(
     'CREATE VIRTUAL TABLE t USING fts4(a, b);'
    +'INSERT INTO t(a,b) VALUES(''the quick brown fox'',''jumps over the lazy dog'');'
    +'INSERT INTO t(a,b) VALUES(''hello brown world'',''the brown bear sleeps'');'
    +'INSERT INTO t(a,b) VALUES(''one two three four'',''five six seven eight'');'
-   +'SELECT quote(matchinfo(t)) FROM t WHERE t MATCH ''brown OR fox'';');
-  if (oracleS <> 'ORACLE_ERR') and (oracleS <> '') then begin
-    oracleS := StringReplace(oracleS, 'X''', '', [rfReplaceAll]);
-    oracleS := StringReplace(oracleS, '''', '', [rfReplaceAll]);
-    oracleS := LowerCase(oracleS);
-    db := nil; sqlite3_open(':memory:', @db);
-    ExecOK(db, 'CREATE VIRTUAL TABLE t USING fts4(a, b)', 'diff create');
-    Populate(db);
-    s := QueryBlobRowsHex(db, 'SELECT matchinfo(t) FROM t WHERE t MATCH ''brown OR fox''');
-    sqlite3_close(db);
-    Check(s = oracleS, 'DIFF matchinfo pcx (OR): mine=[' + s + '] oracle=[' + oracleS + ']');
-  end;
+   +'SELECT quote(matchinfo(t)) FROM t WHERE t MATCH ''brown OR fox'';', '|');
+  oracleS := StringReplace(oracleS, 'X''', '', [rfReplaceAll]);
+  oracleS := StringReplace(oracleS, '''', '', [rfReplaceAll]);
+  oracleS := LowerCase(oracleS);
+  db := nil; sqlite3_open(':memory:', @db);
+  ExecOK(db, 'CREATE VIRTUAL TABLE t USING fts4(a, b)', 'diff create');
+  Populate(db);
+  s := QueryBlobRowsHex(db, 'SELECT matchinfo(t) FROM t WHERE t MATCH ''brown OR fox''');
+  sqlite3_close(db);
+  Check(s = oracleS, 'DIFF matchinfo pcx (OR): mine=[' + s + '] oracle=[' + oracleS + ']');
 
   if g_fail = 0 then begin
     WriteLn('TestFts3Snippet: PASS');

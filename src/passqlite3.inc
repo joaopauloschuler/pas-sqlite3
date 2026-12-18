@@ -25,26 +25,9 @@
 {$ENDIF}
 
 {
-  Compile-time configuration summary for the Pascal port of SQLite 3.53.0.
-
-  Target configuration (matches upstream plain ./configure && make + SQLITE_DEBUG
-  for oracle build only):
-
-    Enabled (upstream defaults):
-      SQLITE_THREADSAFE=1        (serialized — full mutex)
-      SQLITE_ENABLE_MATH_FUNCTIONS
-      SQLITE_ENABLE_FTS5         (flag on; module out-of-scope for initial port)
-
-    Disabled for v1:
-      SQLITE_OMIT_LOAD_EXTENSION
-      SQLITE_OMIT_DEPRECATED
-      (all SQLITE_ENABLE_* that pull in ext/ modules)
-
-    Oracle-build only (libsqlite3.so built with CFLAGS in build.sh):
-      SQLITE_DEBUG
-      SQLITE_ENABLE_EXPLAIN_COMMENTS
-      SQLITE_ENABLE_API_ARMOR
-{$DEFINE SQLITE_OMIT_AUTOINIT}
+  See passqlite3ctime.pas for the Pascal engine's compile options,
+  including the defaults implemented unconditionally in the port.
+  src/tests/build_oracle.sh sets the C library flags independently.
 }
 
 {

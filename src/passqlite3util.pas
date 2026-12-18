@@ -170,6 +170,8 @@ type
   ============================================================ }
 
 type
+  Tsqlite3Localtime = function(aliasT, aliasTM: Pointer): i32; cdecl;
+
   TSqlite3Config = record
     bMemstat:         i32;    { True to enable memory status }
     bCoreMutex:       i32;    { True to enable core mutexing }
@@ -204,7 +206,7 @@ type
     mxMemdbSize:      i64;        { Default max memdb size }
     xTestCallback:    Pointer;    { Invoked by sqlite3FaultSim() }
     bLocaltimeFault:  i32;        { True to fail localtime() calls }
-    xAltLocaltime:    Pointer;    { Alternative localtime() callback }
+    xAltLocaltime:    Tsqlite3Localtime; { Alternative localtime() callback }
     iOnceResetThreshold: i32;     { When to reset OP_Once counters }
     szSorterRef:      u32;        { Min size in bytes to use sorter-refs }
     iPrngSeed:        u32;        { Alternative fixed seed for the PRNG }
@@ -944,7 +946,7 @@ begin
   sqlite3GlobalConfig.nLookaside  := 40;
   sqlite3GlobalConfig.nStmtSpill  := 64*1024;
   sqlite3GlobalConfig.szPage      := 0;
-  sqlite3GlobalConfig.nPage       := 0;
+  sqlite3GlobalConfig.nPage       := SQLITE_DEFAULT_PCACHE_INITSZ;
   sqlite3GlobalConfig.mxParserStack := 0;
   sqlite3GlobalConfig.sharedCacheEnabled := 0;
   sqlite3GlobalConfig.szPma       := 250;

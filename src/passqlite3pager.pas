@@ -236,6 +236,14 @@ const
   { sqliteInt.h ~1456: default synchronous mode (2=FULL for non-WAL builds) }
   SQLITE_DEFAULT_SYNCHRONOUS = 2;
 
+{$IFDEF SQLITE_TEST}
+{ pager.c:724..726 — process-wide counters exposed by test1.c. }
+var
+  sqlite3_pager_readdb_count: i32 = 0;
+  sqlite3_pager_writedb_count: i32 = 0;
+  sqlite3_pager_writej_count: i32 = 0;
+{$ENDIF}
+
 type
   { Forward declarations }
   PPager          = ^Pager;
@@ -2019,19 +2027,21 @@ begin
   Result := rc;
 end;
 
-{ pager.c ~3146: pagerRollbackWal }
+{ pager.c:3147..3168: pagerRollbackWal }
 function pagerRollbackWal(pPager: PPager): i32;
 var
   rc    : i32;
-  pList : PPgHdr;
+  pList, pNext: PPgHdr;
 begin
   pPager^.dbSize := pPager^.dbOrigSize;
   rc := sqlite3WalUndo(pPager^.pWal, @pagerUndoCallback, pPager);
   pList := sqlite3PcacheDirtyList(pPager^.pPCache);
   while (pList <> nil) and (rc = SQLITE_OK) do
   begin
+    { pagerUndoCallback can drop and free the current cache page. }
+    pNext := pList^.pDirty;
     rc := pagerUndoCallback(pPager, pList^.pgno);
-    pList := pList^.pDirty;
+    pList := pNext;
   end;
 
   { pager.c:3131 — Normally, if a transaction is rolled back, any backup
@@ -2140,6 +2150,9 @@ begin
       Move(pDbVers^, pPgr^.dbFileVers, SizeOf(pPgr^.dbFileVers));
     end;
   end;
+  {$IFDEF SQLITE_TEST}
+  Inc(sqlite3_pager_readdb_count);  { pager.c:3067 }
+  {$ENDIF}
   { pager.c:3068 PAGER_INCR(pPager->nRead) — testing/analysis counter }
   Inc(pPgr^.nRead);
   Result := rc;
@@ -2214,6 +2227,16 @@ begin
           pPg := nil;
         end;
         goto pager_acquire_err;
+      end;
+      { pager.c:5599..5614 — the previous contents are dispensable.
+        A failed bit allocation only causes extra journaling. }
+      if noContent <> 0 then
+      begin
+        sqlite3BeginBenignMalloc;
+        if pgno <= pPager^.dbOrigSize then
+          sqlite3BitvecSet(pPager^.pInJournal, pgno);
+        addToSavepointBitvecs(pPager, pgno);
+        sqlite3EndBenignMalloc;
       end;
       FillChar(pPg^.pData^, pPager^.pageSize, 0);
     end else
@@ -4236,6 +4259,9 @@ begin
       { Update any backup objects copying the contents of this pager. }
       if (pPager^.pBackup <> nil) and Assigned(sqlite3PagerBackupUpdateFn) then
         sqlite3PagerBackupUpdateFn(pPager^.pBackup, pg, Pu8(pData));
+      {$IFDEF SQLITE_TEST}
+      Inc(sqlite3_pager_writedb_count);  { pager.c:4501 }
+      {$ENDIF}
     end;
     pList := pList^.pDirty;
   end;
@@ -4368,6 +4394,9 @@ begin
   rc := write32bits(pPgr^.jfd, iOff + pPgr^.pageSize + 4, cksum);
   if rc <> SQLITE_OK then Exit(rc);
 
+  {$IFDEF SQLITE_TEST}
+  Inc(sqlite3_pager_writej_count);  { pager.c:6025 }
+  {$ENDIF}
   pPgr^.journalOff += 8 + pPgr^.pageSize;
   Inc(pPgr^.nRec);
   rc := sqlite3BitvecSet(pPgr^.pInJournal, pPg^.pgno);

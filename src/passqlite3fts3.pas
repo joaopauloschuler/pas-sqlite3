@@ -705,7 +705,7 @@ function sqlite3Fts3VarintLen(v: u64): cint;
 { fts3_expr.c:66..74 — runtime-settable query-syntax flag.  Declared in the
   INTERFACE under SQLITE_TEST so the Tcl harness (Sqlitetestfts3_Init,
   fts3_test.c) can Tcl_LinkVar `sqlite_fts3_enable_parentheses` to its
-  address (6.40.1.o).  Under the engine (non-TEST) build the oracle defines
+  address (6.40.1.o).  The production Pascal build enables
   SQLITE_ENABLE_FTS3_PARENTHESIS, so it is a const 1. }
 {$IFDEF SQLITE_TEST}
 var
@@ -3554,10 +3554,8 @@ end;
 { ===================================================================== }
 { 6.40.1.i — fts3_expr.c — the MATCH query-expression parser.            }
 {                                                                        }
-{ SYNTAX MODE: the oracle libsqlite3.so is built WITH                    }
-{ SQLITE_ENABLE_FTS3_PARENTHESIS (verified: pragma_compile_options lists  }
-{ ENABLE_FTS3_PARENTHESIS), i.e. the NEW/parenthesis syntax.  fts3_expr.c }
-{ selects this at compile time via the macro sqlite3_fts3_enable_         }
+{ SYNTAX MODE: the production Pascal build uses the parenthesis syntax.  }
+{ fts3_expr.c selects this at compile time via sqlite3_fts3_enable_       }
 { parentheses (fts3_expr.c:66..74):                                       }
 {   * #ifdef SQLITE_TEST  -> it is a RUNTIME int (default 0), set by the   }
 {     Tcl testfixture's `sqlite_fts3_enable_parentheses` linked var.      }
@@ -3566,11 +3564,7 @@ end;
 { This port mirrors that exactly: under {$IFDEF SQLITE_TEST} (the Tcl      }
 { bridge build) it is a writable global defaulting to 0 (so testfixture    }
 { semantics match — the legacy path is active until a test flips it); in   }
-{ the engine build (no SQLITE_TEST) it is a constant 1, matching the       }
-{ oracle .so.  TODO(6.40.1.n/.o test wiring): port fts3_test.c's           }
-{ Sqlitetestfts3_Init Tcl_LinkVar of `sqlite_fts3_enable_parentheses` so   }
-{ the gated fts3*.test files that set it (fts3auto/fts3corrupt4/...) drive  }
-{ the new-syntax path under the Tcl bridge.                               }
+{ the engine build (no SQLITE_TEST) it is a constant 1.                   }
 { ===================================================================== }
 
 { sqlite3_fts3_enable_parentheses now lives in the INTERFACE section (so the

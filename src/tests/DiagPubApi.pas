@@ -197,10 +197,16 @@ begin
   Check('sourceid non-nil',
         sqlite3_sourceid <> nil);
   Check('threadsafe = 1', sqlite3_threadsafe = 1);
-  { Compile-option enquiry — Pas table reflects passqlite3.inc build
-    config (THREADSAFE=1, OMIT_AUTOINIT, OMIT_DEPRECATED,
-    OMIT_LOAD_EXTENSION, COMPILER=fpc).  Bogus / out-of-range inputs
-    must still match the C-side contract. }
+  { Compile-option enquiry — compare options shared with the linked
+    C library, including the main.c:5178 identifier-boundary check. }
+  Check('compileoption_used("sqlite_default_cache_size=-2000") matches C',
+        sqlite3_compileoption_used('sqlite_default_cache_size=-2000') =
+        csq_compileoption_used('sqlite_default_cache_size=-2000'));
+  Check('compileoption_used("MAX_PAGE_COUNT=0xfffffffe") matches C',
+        sqlite3_compileoption_used('MAX_PAGE_COUNT=0xfffffffe') =
+        csq_compileoption_used('MAX_PAGE_COUNT=0xfffffffe'));
+  Check('compileoption_used("MAX_PAGE") matches C',
+        sqlite3_compileoption_used('MAX_PAGE') = csq_compileoption_used('MAX_PAGE'));
   Check('compileoption_used(nil) = 0',
         sqlite3_compileoption_used(nil) = 0);
   Check('compileoption_used("BOGUS_FLAG_XYZ") = 0',
@@ -215,9 +221,7 @@ begin
         sqlite3_compileoption_get(99999) = nil);
   Check('compileoption_used("THREADSAFE") = 1',
         sqlite3_compileoption_used('THREADSAFE') = 1);
-  { C-side spot check: out-of-range probes return nil.  Listing varies
-    per build (e.g. THREADSAFE=1, ENABLE_FTS5, etc.) so we don't pin
-    a specific entry here. }
+  { The first option can vary by build, but out-of-range probes return nil. }
   Check('csq_compileoption_get(-1) = nil',
         csq_compileoption_get(-1) = nil);
   Check('csq_compileoption_used(nil) = 0',

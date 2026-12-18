@@ -47,6 +47,9 @@ const
           'INSERT INTO g VALUES(''B'',4);' +
           'INSERT INTO g VALUES(''B'',5);';
 
+  GroupSeed = 'CREATE TABLE t(a,b);' +
+              'INSERT INTO t VALUES (1,10),(1,10),(2,10),(3,20);';
+
 begin
   // --- Window functions: row_number / rank / dense_rank ---
   ProbeRows('row_number basic',  Seed1,
@@ -69,6 +72,16 @@ begin
     'SELECT grp, val, row_number() OVER (PARTITION BY grp ORDER BY val) FROM g');
   ProbeRows('partition sum',     Seed2,
     'SELECT grp, sum(val) OVER (PARTITION BY grp) FROM g');
+
+  // Variants of ../sqlite3/test/windowpushd.test 2.1.4.2 without GROUP BY.
+  // The outer predicate still belongs in HAVING after push-down.
+  ProbeRows('partition by aggregate', Seed1,
+    'SELECT * FROM (SELECT sum(b) AS s, row_number() OVER ' +
+    '(PARTITION BY sum(b)) FROM t) WHERE s>0');
+  ProbeRows('partition by filtered aggregate', Seed1,
+    'SELECT * FROM (SELECT sum(b) FILTER (WHERE a>1) AS s, ' +
+    'row_number() OVER w FROM t WINDOW w AS ' +
+    '(PARTITION BY sum(b) FILTER (WHERE a>1))) WHERE s>0');
 
   // --- LAG / LEAD ---
   ProbeRows('lag basic',         Seed1,
@@ -99,6 +112,16 @@ begin
     'SELECT grp, sum(val) FROM g GROUP BY grp HAVING sum(val) > 5');
   ProbeRows('group order',       Seed2,
     'SELECT grp, sum(val) FROM g GROUP BY grp ORDER BY grp DESC');
+
+  // Variants of ../sqlite3/test/window1.test 64.3-4. The window rewrite
+  // shifts a from column 2 to column 1. Its old position may now hold b,
+  // be out of range, or refer to an aggregate instead of the alias expression.
+  ProbeRows('window group column', GroupSeed,
+    'SELECT count() OVER(),a,b,sum(a) FROM t GROUP BY a ORDER BY a');
+  ProbeRows('window group ordinal', GroupSeed,
+    'SELECT count() OVER(),a FROM t GROUP BY 2 ORDER BY 2 DESC');
+  ProbeRows('window group alias', GroupSeed,
+    'SELECT count() OVER(),a%2 AS k,sum(a) FROM t GROUP BY k ORDER BY k DESC');
 
   // --- group_concat with ORDER BY ---
   ProbeRows('group_concat',      Seed2,

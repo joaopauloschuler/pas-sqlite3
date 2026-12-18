@@ -37,7 +37,7 @@ uses
   SysUtils,
   StrUtils,
   Strings,
-  Process,
+  TestFts3Common,
   passqlite3types,
   passqlite3util,
   passqlite3os,
@@ -116,20 +116,6 @@ begin
   Check(got = exp, what + ': expected [' + exp + '] got [' + got + ']');
 end;
 
-{ Run an SQL script through the C oracle shell (single :memory: arg) and
-  capture stdout, normalising newlines to commas in row order. }
-function OracleRun(const zScript: string): string;
-var
-  outp: AnsiString;
-begin
-  outp := '';
-  if not RunCommand('../sqlite3/sqlite3', [':memory:', zScript], outp) then begin
-    Result := 'ORACLE_ERR'; Exit;
-  end;
-  outp := StringReplace(Trim(string(outp)), #13, '', [rfReplaceAll]);
-  Result := StringReplace(string(outp), #10, ',', [rfReplaceAll]);
-end;
-
 procedure PopulateBasic(db: PTsqlite3);
 begin
   { rowid 1..4 }
@@ -143,7 +129,6 @@ var
   db: PTsqlite3;
   rc: i32;
   oracleOut, mineOut: string;
-  haveOracle: Boolean;
 begin
   db := nil;
   rc := sqlite3_open(':memory:', @db);
@@ -195,7 +180,7 @@ begin
   sqlite3_close(db);
 
   { ---- DIFFERENTIAL: same script through the C oracle (which has FTS4) ---- }
-  oracleOut := OracleRun(
+  oracleOut := RunFtsOracle(
     'CREATE VIRTUAL TABLE t USING fts4(content);'
    +'INSERT INTO t(content) VALUES(''hello world'');'
    +'INSERT INTO t(content) VALUES(''goodbye world'');'
@@ -204,23 +189,19 @@ begin
    +'SELECT rowid FROM t WHERE t MATCH ''world'';'
    +'SELECT rowid FROM t WHERE t MATCH ''hello OR fox'';'
    +'SELECT rowid FROM t WHERE t MATCH ''"hello world"'';'
-   +'SELECT rowid FROM t WHERE t MATCH ''hello NEAR/2 friend'';');
-  haveOracle := (oracleOut <> 'ORACLE_ERR') and (oracleOut <> '');
-  if haveOracle then begin
-    { Build the same result (comma-joined across the 4 queries) from us. }
-    db := nil;
-    sqlite3_open(':memory:', @db);
-    ExecOK(db, 'CREATE VIRTUAL TABLE t USING fts4(content)', 'diff create');
-    PopulateBasic(db);
-    mineOut := QueryRowids(db, 'SELECT rowid FROM t WHERE t MATCH ''world''') + ','
-             + QueryRowids(db, 'SELECT rowid FROM t WHERE t MATCH ''hello OR fox''') + ','
-             + QueryRowids(db, 'SELECT rowid FROM t WHERE t MATCH ''"hello world"''') + ','
-             + QueryRowids(db, 'SELECT rowid FROM t WHERE t MATCH ''hello NEAR/2 friend''');
-    sqlite3_close(db);
-    Check(mineOut = oracleOut,
-      'differential parity vs C oracle: mine=[' + mineOut + '] oracle=[' + oracleOut + ']');
-  end else
-    WriteLn('NOTE: oracle shell not available; differential check skipped.');
+   +'SELECT rowid FROM t WHERE t MATCH ''hello NEAR/2 friend'';', ',');
+  { Build the same result (comma-joined across the 4 queries) from us. }
+  db := nil;
+  sqlite3_open(':memory:', @db);
+  ExecOK(db, 'CREATE VIRTUAL TABLE t USING fts4(content)', 'diff create');
+  PopulateBasic(db);
+  mineOut := QueryRowids(db, 'SELECT rowid FROM t WHERE t MATCH ''world''') + ','
+           + QueryRowids(db, 'SELECT rowid FROM t WHERE t MATCH ''hello OR fox''') + ','
+           + QueryRowids(db, 'SELECT rowid FROM t WHERE t MATCH ''"hello world"''') + ','
+           + QueryRowids(db, 'SELECT rowid FROM t WHERE t MATCH ''hello NEAR/2 friend''');
+  sqlite3_close(db);
+  Check(mineOut = oracleOut,
+    'differential parity vs C oracle: mine=[' + mineOut + '] oracle=[' + oracleOut + ']');
 
   if g_fail = 0 then begin
     WriteLn('TestFts3Vtab: PASS');

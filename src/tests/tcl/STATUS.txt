@@ -9,9 +9,9 @@
 #   status<TAB>path<TAB>cite
 #
 # `status` one of:
-#   pas-strict  the test PASSes under bin/TclTestDriver with 0 errors.
-#               This is the CI gate (9.4.8.c) — a divergence in a
-#               pas-strict row fails the binary.  `cite` is `-`.
+#   pas-strict  FAIL blocks the strict gate (9.4.8.c). PASS requires
+#               a positive subtest count. A clean run reporting no
+#               subtests is a non-blocking SKIP. `cite` is `-`.
 #   pas-soft    the test FAILs but the failure is a documented, tracked
 #               divergence.  Non-blocking.  `cite` must name an OPEN
 #               `9.4.divbug.*` checkbox in tasklist.md.  A cite pointing
@@ -39,7 +39,7 @@ pas-strict	../sqlite3/test/aggnested.test	-
 pas-strict	../sqlite3/test/aggorderby.test	-
 pas-strict	../sqlite3/test/alias.test	-
 pas-strict	../sqlite3/test/all.test	-
-pas-skip	../sqlite3/test/alter.test	9.4.8.f.1
+pas-strict	../sqlite3/test/alter.test	-
 pas-strict	../sqlite3/test/alter2.test	-
 pas-strict	../sqlite3/test/alter3.test	-
 pas-strict	../sqlite3/test/alter4.test	-
@@ -230,7 +230,7 @@ pas-strict	../sqlite3/test/ctime.test	-
 pas-strict	../sqlite3/test/cursorhint.test	-
 pas-strict	../sqlite3/test/cursorhint2.test	-
 pas-strict	../sqlite3/test/dataversion1.test	-
-pas-soft	../sqlite3/test/date.test	harness-gap: 0/1219 result divergences (45 date.c bugs fixed); only `sqlite3_test_control` tcl cmd unported blocks full PASS
+pas-strict	../sqlite3/test/date.test	-
 pas-strict	../sqlite3/test/date2.test	-
 pas-strict	../sqlite3/test/date3.test	-
 pas-strict	../sqlite3/test/date4.test	-

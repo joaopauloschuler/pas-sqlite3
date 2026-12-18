@@ -44,8 +44,10 @@ assertions.  Two gates matter:
   narrow runtime divergence to a numbered "Open Bugs" bullet.  When a Diag
   starts passing, tick the bullet.
 
-Build with `src/tests/build.sh`; run binaries with
-`LD_LIBRARY_PATH=src/ bin/<TestName>`.
+Build with `src/tests/build.sh` and run binaries with
+`LD_LIBRARY_PATH=src/ bin/<TestName>`. Inspect the C library used by
+`csqlite3.pas` with `LD_LIBRARY_PATH=src/ bin/TestSmoke --compile-options`.
+The upstream shell and Tcl testfixture have their own compile options.
 
 FPC porting traps that recur often enough to call out up-front:
 
@@ -194,14 +196,11 @@ FPC porting traps that recur often enough to call out up-front:
 - [X] **6.40.8** Misc test SQL fns: added test_setsubtype/test_getsubtype to
 - [~] **6.40.9** WAL/blob harness cmds: ported blob_reopen, wal_checkpoint_v2, mmap_warm, interrupt, is_interrupted, utf8_to_utf8 + utf8To8Inplace (TestModuleTest1.pas; test1.c:1824/5984/6005/7685/8734, test_hexio.c:306). incrblob3 29→4 err, badutf2/mmapwarm cmds pass. TODO: port quota_glob (test_quota.c VFS shim — large).
 
-### 6.41 — Unported features the ORACLE HAS (real coverage gaps, surfaced by the 2026-06-09 empty-PASS audit)
+### 6.41 — Feature gaps surfaced by the 2026-06-09 empty-PASS audit
 
-> These three are honest porting gaps where the oracle binary supports the
-> feature (per its `PRAGMA compile_options`), so tests COULD be verified
-> against it today — unlike the 6.40-era gaps gated on oracle absence.
-> Each currently empties its `.test` files via a `tester_min.tcl`
-> capability flag = 0 (the files record `PASS <path> 0 <ms>` — vacuous).
-> Flip the flag only when the feature lands.
+> The first three gaps affect coverage through `tester_min.tcl` capability
+> flags. Check each feature against the relevant reference build before
+> enabling it. For example, the original audit included shell-only options.
 
 - [ ] **6.41.1** **Shared-cache mode** (ENGINE, L; btree.c shared-Btree
   path + table-lock machinery). Port is deliberately on the
@@ -217,35 +216,38 @@ FPC porting traps that recur often enough to call out up-front:
   ported"); oracle has MAX_MMAP_SIZE=0x7fff0000. Gates `mmap=0` →
   empties mmap2, mmapcorrupt, bigmmap.
 - [ ] **6.41.3** **rtree extension** (EXT, L; ext/rtree/rtree.c ~4.5 kLOC
-  + geopoly). No rtree module exists anywhere in the Pascal sources;
-  oracle is compiled with ENABLE_RTREE. Gates `rtree=0` → empties
+  + geopoly). No rtree module exists anywhere in the Pascal sources.
+  Only the local C shell has ENABLE_RTREE. Gates `rtree=0` → empties
   rtree.test (permutation driver) and contributes to vtabK skip.
   Port order/precedent: follow the fts3 module pattern
   (passqlite3fts3.pas, auto-registered at openDatabase).
-- [ ] **6.41.4** **`PRAGMA compile_options` / `sqlite3_compileoption_used`
-  divergence** (API, S; passqlite3main.pas:3676 `sqlite3azCompileOpt`).
-  The port's table reports only 6 entries (`COMPILER=fpc`,
-  `DIRECT_OVERFLOW_READ`, `ENABLE_MATH_FUNCTIONS`, `OMIT_DEPRECATED`,
-  `OMIT_LOAD_EXTENSION`, `THREADSAFE=1`) vs. the oracle's ~55 (audited
-  2026-06-10): missing all `MAX_*`/`DEFAULT_*` values plus `DQS=0`,
-  `STRICT_SUBTYPE`, `TEMP_STORE=1`, `ATOMIC_INTRINSICS=1`,
-  `MUTEX_PTHREADS`, `SYSTEM_MALLOC`, `HAVE_ISNAN`,
-  `MALLOC_SOFT_LIMIT=1024`, and the `ENABLE_*` extension set (those
-  follow 6.40.1/6.41.x as the features land). Worse, two entries are
-  affirmatively WRONG vs. the oracle: it claims `OMIT_DEPRECATED` and
-  `OMIT_LOAD_EXTENSION` while the oracle build compiles BOTH features
-  in (neither appears in its compile_options). Also `passqlite3.inc:47`
-  defines `SQLITE_OMIT_AUTOINIT`, which the oracle does not. Any test
-  branching on `sqlite_compileoption_used()` /
-  `sqlite_compileoption_get()` / `PRAGMA compile_options` for an option
-  in the gap silently takes a different path on the two engines —
-  latent wrong-branch divergence, same symptom class as the
-  `ifcapable` pins in tester_min.tcl. Fix: regenerate
-  `sqlite3azCompileOpt` from the oracle's actual
-  `PRAGMA compile_options` (minus DEBUG/EXPLAIN_COMMENTS/API_ARMOR
-  which are oracle-build-only, and COMPILER=), dropping the two false
-  OMIT_* claims; keep entries for not-yet-ported ENABLE_* features OUT
-  until each lands (they'd advertise capabilities the engine lacks).
+- [X] **6.41.4 prerequisite** `src/tests/build_oracle.sh` builds the split-source
+  library in isolation and verifies its cached inputs and binary. The local
+  3.53.0 library reports 43 options via `bin/TestSmoke --compile-options`,
+  the regular shell 54 and the Tcl testfixture 51.
+- [X] **6.41.4** Compile-option reporting. `passqlite3ctime.pas` supplies
+  one sorted table and lookup for the public API, SQL functions and pragma.
+  The core now registers percentile functions (func.c:3365..3378). The
+  deprecated APIs exist and autoinit is enabled. `OMIT_LOAD_EXTENSION`
+  reflects the disabled `sqlite3_load_extension` shim. See README for
+  differences from the 43-option linked library. TestPublicApi checks all
+  rows against the API, upstream ctime.test passes 80/80 in the Tcl build.
+  - [X] **6.41.4.a** Corrected `direct_read=0` exposes corrupt3 (12/12) and
+    pageropt (15/15). Ported the SQLITE_TEST counters (pager.c, test1.c)
+    and the omitted PAGER_GET_NOCONTENT arm (pager.c:5599..5614).
+  - [ ] **6.41.4.b** Align remaining engine defaults with the linked library.
+    Check `aHardLimit`'s 127 function arguments against sqliteLimit.h's
+    1000, the zero initial page-cache allocation against global.c's 20,
+    and uncapped hash growth against hash.c:117's 1024-byte cap. The
+    worker-thread limit is 8 but the sorter still runs single-threaded.
+  - [ ] **6.41.4.c** Implement direct overflow reads in `accessPayload`
+    (btree.c:5257), then update both the registry and Tcl capability.
+    The pager helper alone does not bypass the page cache.
+  - [ ] **6.41.4.d** Investigate savepoint4.test crash children reporting
+    `database disk image is malformed` from delay 7 and retrying indefinitely
+    in isolated Tcl runs with `PAS_TCL_PKG_DIR` set. Reproduced before
+    and after the PAGER_GET_NOCONTENT fix. Check the crash fixture and
+    child settings before changing the pager.
 
 > NOTE (2026-05-22): securedel.test failures are NOT an engine porting gap — the
 > engine returns the correct `secure_delete` propagation when driven via the CLI;
@@ -301,8 +303,9 @@ Windows-only entry points (`sqlite3_win32_*`) and pure typedefs are excluded.
 > `corruptN-6.3`/`corruptK-3.3` need deeper btree cell-overflow / cursor-save corruption checks.
 > Many other pas-soft files now pass (joinC, windowE, collate4, count, etc.) — tasklist notes stale.
 
-Each 9.x lands a self-contained gate.  All four use the same C oracle:
-`libsqlite3.so` from `../sqlite3/` (already built by `src/tests/build.sh`).
+Each 9.x lands a self-contained gate. Pascal differential tests use
+`bin/libsqlite3.so` built from `../sqlite3/` by `src/tests/build.sh`.
+Shell and Tcl comparisons use their respective reference programs.
 Pascal output → C output diff is the only pass criterion; any deviation
 is a port bug (see top of file).  All gates must run unattended under
 `src/tests/build.sh` and exit non-zero on first divergence so CI catches
@@ -502,6 +505,7 @@ regressions without human triage.
   - [X] **9.4.3.a** Driver skeleton `src/tests/TclTestDriver.pas`
   - [X] **9.4.3.b** Fix the driver polling race
   - [X] **9.4.3.c** Per-test `testdir` wiring
+  - [X] **9.4.3.d** Select `--category tcl-feature` (default), `tcl-internal`, `tcl-perf` or `all`. An unmatched `--filter` exits 2 before sharding. Serial and worker runs record clean exits without reported subtests as SKIP. Both strict gates warn about skipped strict files.
 
 - [~] **9.4.4** Skip-list curation.  Tests that depend on
   `sqlite3_test_control`, `PRAGMA legacy_*`, or other internal
@@ -619,14 +623,17 @@ regressions without human triage.
   - [X] **9.4.8.c** Strict gate
   - [X] **9.4.8.d** Coverage check
   - [X] **9.4.8.e** Regression archive
-  - [ ] **9.4.8.f** Unswept backlog — sweep the 229 STATUS.txt rows formerly cited as bare `unswept` (a deferral with no scheduled gate is a permanent skip).  Each STATUS.txt row cites its shard below; closing a shard means every row in it is re-tagged pas-strict / pas-soft (with a live divbug cite) / pas-skip (with a named blocker).
-    - [ ] **9.4.8.f.1** sweep shard 1/5 — alphabetical rows 1–46
+  - [ ] **9.4.8.f** Complete triage of the 228 remaining deferred STATUS.txt rows (211 tcl-internal, 17 tcl-perf). Shard ranges refer to the original 229 rows. [Select each group by citation](README.md#selecting-files) with `--category all`. Only spot checks have run through the new selector. Each row still needs pas-strict, pas-soft with a live divbug cite, or pas-skip with a named blocker before closing its group.
+    - [ ] **9.4.8.f.1** sweep shard 1/5 — alphabetical rows 1–46. `analyze9.test` and `atomic2.test` exit cleanly with zero reported subtests on this build. Recheck with stat4 and atomic batch write support respectively.
+      - [X] **9.4.8.f.1.a** `alter.test` passes 119/119 and joins tcl-feature / pas-strict. Fixed internal function visibility (9.3), nested WITH scope during trigger rename (19.1), ORDER BY plan lifetime (19.3) and STRICT default validation (20.2). TestExplainParity 1026/1026.
+      - [ ] **9.4.8.f.1.b** `autoindex1.test` fails 7/39 checks (211, 212, 500.1, 501, 600a, 900, 901). Compare step and autoindex counters and query plans with C testfixture, which passes.
+      - [ ] **9.4.8.f.1.c** `altercol.test` passes 253/255, including 14.3 and the trigger UPSERT renames (16.1.5–6). C testfixture also passes the two remaining cases, a view alias (15.2) and a single-quoted index column (first 23.0).
     - [ ] **9.4.8.f.2** sweep shard 2/5 — rows 47–92
     - [ ] **9.4.8.f.3** sweep shard 3/5 — rows 93–138
     - [ ] **9.4.8.f.4** sweep shard 4/5 — rows 139–184
-    - [ ] **9.4.8.f.5** sweep shard 5/5 — rows 185–229
+    - [ ] **9.4.8.f.5** sweep shard 5/5 — rows 185–229. Under `--category tcl-internal`, `windowpushd.test` passes 35/35 and `window1.test` still fails 5/347 checks (see **9.4.divbug.97.a**).
     - [ ] **9.4.8.f.6** re-probe long-running skips `writecrash.test` + `securedel2.test` — still 240 s watchdog timeouts with 0 subtests in the 2026-06-09 sweep (ex-divbug.84, closed; siblings select4/printf now PASS and were promoted to pas-strict)
-  - [ ] **9.4.8.g** PORTED-but-UNTESTED features (2026-06-09 empty-PASS audit) — Pascal code that ships with ZERO test coverage because the matching `ENABLE_*` option is absent from the oracle build, so `tester_min.tcl` declares the capability 0 and the gated `.test` files exit before their first `do_test` (recorded as vacuous `PASS <path> 0 <ms>`).  Fix shape per feature: build an oracle variant WITH the option, build the port with the matching define, flip the `sqlite_options` flag, sweep the gated tests, re-tag their STATUS.txt rows.  (Engine-side porting gaps where the CURRENT oracle already has the feature are tracked separately under **6.41**.)
+  - [ ] **9.4.8.g** PORTED-but-UNTESTED features. The historical `tcl-failed-tests.md` includes 91 pas-strict files with zero reported subtests, now counted as SKIP. Some exit before their first `do_test` because `tester_min.tcl` mirrors an oracle without the matching `ENABLE_*` option. Build oracle and port variants with the option, enable the capability, sweep the gated tests and review their STATUS.txt rows. Engine gaps where the current oracle already has the feature are tracked under **6.41**.
     - [ ] **9.4.8.g.1** **stat4** — fully ported behind `{$IFDEF SQLITE_ENABLE_STAT4}` (10.1.42.b.7; ~65 refs in passqlite3codegen.pas) with an opt-in `STAT4=1` gate already in build.sh; oracle lacks ENABLE_STAT4.  Build a `-DSQLITE_ENABLE_STAT4` oracle, flip `stat4=1`, sweep analyze3/5/6/8/D/E/F/G, skipscan5/6, tkt-cbd054fa6b (11 currently-empty files).
     - [ ] **9.4.8.g.2** **icu** — ported (6.40.2 DONE) but `icu=0` / `icu_collations=0` because the oracle lacks libicu.  Build an `-DSQLITE_ENABLE_ICU` oracle linked against libicu, flip the flags, sweep icu.test (449 subtests) + fts3expr4.test (881).
     - [ ] **9.4.8.g.3** **preupdate hook + snapshot API** — engine code ported (6.40.3 DONE) but `preupdate=0`/`snapshot=0` mirror the oracle (no ENABLE_PREUPDATE_HOOK / ENABLE_SNAPSHOT) and the snapshot Tcl trampolines are deliberately NOT registered (6.40.7).  Build an oracle with both options, register the trampolines, flip the flags, sweep hook2.test (568 subtests), preupdate.test, snapshot*.test (6 files).
@@ -635,10 +642,9 @@ regressions without human triage.
 
 > First-class list of the genuinely-unported code behind the remaining
 > live FAILs. The `divbug.*` bullets below track *symptoms*; these track
-> the *routine to port*. (See also: fts5 `divbug.68.a`, QRF `divbug.91`,
-> FTS3/4 merge perf `12.4`.)
+> the *routine to port*. (See also fts5 `divbug.68.a` and FTS3/4 merge perf `12.4`.)
 
-- [X] **9.4.port.coroutine-from** Single-source FROM-subquery coroutine consumer routed through sqlite3WhereBegin (b66e4b4: set fg.viaCoroutine + fall through to generic consumer, select.c:8043/8265; ba81bb8: extended to SRT_Set IN-RHS + multiSelectValues EQP + fromClauseTermCanBeCoroutine restr-2 CTE-materialize). Fixed autoindex5-1.1, with5-310, update-21.12, pushdown-6.1/6.2/6.3 (update/with5/pushdown fully green). Gated TestExplainParity 1026/1026 (note: the "224/802" claim in the old text was STALE — gate is 1026/1026) + broad Tcl sweep, no regressions. STILL DEFERRED separately: autoindex5-3.0 (gatherSelectWindows expr.c:1987 unported — windowed dup row_number misuse, needs addrFillSub single-coding dedup or becomes a hang); with1-19.1b/22.1 (CTE flatten) — both since FIXED (19.1b=82d56a4 session20; 22.1=cc4c3ca).
+- [X] **9.4.port.coroutine-from** Single-source FROM-subquery coroutine consumer routed through sqlite3WhereBegin (b66e4b4, ba81bb8, select.c:8043/8265). Fixed autoindex5-1.1, with5-310, update-21.12 and pushdown-6.1/6.2/6.3. TestExplainParity 1026/1026. Subsequent fixes covered with1-19.1b/22.1 (82d56a4, cc4c3ca). Fresh runs also pass autoindex5-3.0.
 - [X] **9.4.port.cte-selid-reuse** with1-19.1b FIXED (82d56a4) — copied CTE-body selId wasn't renumbered (resolveFromTermToCte SelectDup retains def selId; C renumbers under Walker.eCode select.c:5976), so isSelfJoinView merged two same-name CTEs (v2/v3 `t4`). Added gViewBodyExpandDepth + selId renumber when depth>0; re-added flatten restart loop (bDidSingleFlatten flag, full SF_Aggregate/pGroupBy/pHaving/SF_HasAgg/pWin guards). TestExplainParity 1026/1026, with1 0 errors, no regressions (with2/4/5,pushdown,update,view,trigger2,tkt* green).
 - [X] **9.4.port.intarray-addr** Ported intarray_addr + siblings int64array_addr/doublearray_addr/textarray_addr Tcl cmds (TestModuleTest1.pas, test1.c:3836..3962/9110..9113); tabfunc01 now 1 err/140 (residual 1370 stale newer-version expectation — 3.53 oracle also returns 0 for generate_series(0,0,0)).
 - [X] **9.4.port.fs-schema-vtab** DONE — both modules ported+registered+load: TestModuleSchema.pas (test_schema.c, vtab2 0/18, vtabH 0/26) + TestModuleFs.pas fs/fsdir/fstree (test_fs.c, fts4content 0/128, no more "no such module: fs").
@@ -663,7 +669,7 @@ regressions without human triage.
 - [X] **9.4.divbug.16** `affinity3.test` segfault
 - [X] **9.4.divbug.17** Subquery-nested aggregate evaluated row-wise
 - [X] **9.4.divbug.18** WITHOUT ROWID vtab `xUpdate`
-- [ ] **9.4.divbug.19** autoindex5-1.1 live FAIL — Pas NOW emits `CO-ROUTINE debian_cve` (coroutine machinery landed) but the single-source coroutine consumer hand-roll (codegen.pas:40878..41016) never calls sqlite3WhereBegin, so it emits `SCAN debian_cve` instead of oracle's `SEARCH debian_cve USING AUTOMATIC COVERING INDEX (bug_name=?)`. Also autoindex5-3.0 = unported gatherSelectWindows (now clean error, not crash). ROOT → **9.4.port.coroutine-from**.
+- [X] **9.4.divbug.19** `autoindex5.test` passes 8/8 on fcc4d3c, including 1.1 and 3.0. See **9.4.port.coroutine-from**.
 - [X] **9.4.divbug.20** BETWEEN-on-indexed-column planner
 - [X] **9.4.divbug.21** Cross-connection EXCLUSIVE lock detection +
 - [X] **9.4.divbug.22** page_size=65536 overflow — bigrow+btree01 PASS
@@ -743,6 +749,10 @@ regressions without human triage.
 - [X] **9.4.divbug.72** row-value misuse detection — rowvalue PASS
 - [X] **9.4.divbug.73** `rowid` post-INSERT resolution returns 0
 - [X] **9.4.divbug.74** UPSERT `ON CONFLICT DO UPDATE` increments target row
+  - [X] **9.4.divbug.74.a** Reject unknown `excluded` columns, honor visible rowids and local aliases, bind correlated scalar expressions per proposed row and preserve column tokens during ALTER. `upsert1`–`upsert5`, `upsertfault` and `gencol1` pass.
+  - [ ] **9.4.divbug.74.b** Resolve `excluded` inside a derived table before SELECT expansion. With `t(k INT PRIMARY KEY,v)` containing key 1, `INSERT INTO t VALUES(1,42) ON CONFLICT(k) DO UPDATE SET v=(SELECT * FROM (SELECT excluded.v))` writes 42 in C. Pascal reports `no such column: excluded.v`.
+  - [ ] **9.4.divbug.74.c** Check the column before stopping at a matching alias in a nested SELECT. With `u(v)` and `w(x)` each containing one row, `SELECT (SELECT z.v FROM w AS z) FROM u AS z` reads `u.v` in C. Pascal reports `no such column: z.v`. This also affects nested SELECTs using `excluded` as both aliases in UPSERT.
+  - [ ] **9.4.divbug.74.d** Resolve ordinary qualified columns in trigger UPSERT subqueries during ALTER. For `SET v=(SELECT a.v FROM t AS a)`, renaming `t.v` leaves `a.v` unchanged. The trigger then reports `no such column: a.v`. The `excluded` qualifier is handled separately.
 - [X] **9.4.divbug.75** select7 correlated `no such column: P.pk`
 - [X] **9.4.divbug.76** View-column resolution / no-FROM-inside-FROM-subquery
 - [X] **9.4.divbug.77** Cross-schema trigger validation error text
@@ -933,7 +943,7 @@ regressions without human triage.
   - [X] **9.4.divbug.90.006** io devsym VFS — io.test PASS
   - [X] **9.4.divbug.90.007** `memdb`
   - [X] **9.4.divbug.90.008** `misc8-3.0` SIGSEGV
-- [ ] **9.4.divbug.91** Tcl harness helper gaps — residual live FAILs are qrf01-06 (QRF formatter — unported tclsqlite.c build feature; to port, see divbug.91.011/.012).
+- [ ] **9.4.divbug.91** Tcl harness follow-up. Recheck the three pas-soft citations still here (`avtrans`, `backup`, `backup_ioerr`) before closing. The historical log shows passes for the first two and a watchdog timeout for the third. The QRF suites below pass.
   - [X] a4 2026-06-05: strftime/sqlite3_libversion_number/save_prng_state/reset_
   - [X] **9.4.divbug.92** incrvacuum `no such column: t2.oid`
   - [X] **9.4.divbug.91.001** `avtrans`
@@ -946,8 +956,8 @@ regressions without human triage.
   - [X] **9.4.divbug.91.008** `join3`
   - [X] **9.4.divbug.91.009** `mallocAll`
   - [X] **9.4.divbug.91.010** `memleak`
-  - [X] **9.4.divbug.91.011** qrf01 PASS (0/106) — ported QRF (ext/qrf/qrf.c) to new unit src/tests/tcl/PasQrf.pas + DbFormatArm dispatch in PasTclSqlite.pas.
-  - [X] **9.4.divbug.91.012** qrf02 PASS (0/4) — same QRF port (PasQrf.pas explain/eqp styles); qrf03-06 also green.
+  - [X] **9.4.divbug.91.011** qrf01 passes 106/106 on fcc4d3c. Ported ext/qrf/qrf.c to src/tests/tcl/PasQrf.pas with DbFormatArm dispatch in PasTclSqlite.pas.
+  - [X] **9.4.divbug.91.012** qrf02–06 pass all 4, 9, 1, 4 and 5 checks respectively on fcc4d3c.
   - [X] **9.4.divbug.91.013** `savepoint2`
   - [X] **9.4.divbug.91.014** `tkt3992`
   - [X] **9.4.divbug.91.015** `trans2`
@@ -960,7 +970,7 @@ regressions without human triage.
   - [X] **9.4.divbug.92.006** gencol1 virtual-gencol auto-index — gencol1 PASS
   - [X] **9.4.divbug.92.007** `vtab2-5.3`
   - [X] **9.4.divbug.92.008** `with1-22.1`
-  - [ ] **9.4.divbug.92.009** with5-310 live FAIL — recursive-CTE outer ORDER BY wrongly eliminated (dup outer SELECT binds result col iColumn=-1/rowid → WHERE_IPK ordered match drops sorter). ROOT → **9.4.port.coroutine-from**.p materialise/dup fix.
+  - [X] **9.4.divbug.92.009** `with5.test` passes 15/15 on fcc4d3c, including the recursive CTE ordering check at 310. See **9.4.port.coroutine-from**.
 - [X] **9.4.divbug.93** shell-family live FAILs (stale-cite re-triage: formerly cited closed **divbug.63**) — shell1 (194 subtests run before FAIL) / shell2 / shell3 / shell4 / shell5 / shellA / shellB all FAIL in the 2026-06-09 sweep.  Root-cause anew; do not reuse the closed bucket.  NOTE (2026-06-10, **divbug.98**): until now the shell family was spawning the *system* `/usr/bin/sqlite3` (TESTFIXTURE_HOME fallback bug); the CLI under test is now `bin/passqlite3` — re-triage against it (shell3 already flipped to PASS 16/16; shell2 still FAIL at 21 subtests).
   RESOLVED (2026-06-10, commits c891da0 / 1198aab / +2): the remaining failures were genuine Phase-10 CLI-port divergences vs shell.c.in, fixed line-by-line.  **shell1 (194), shell2 (21), shell4 (21), shell8 (19), shellA (26), shellB scripts 9/10 now PASS**; shell1/shell2/shell4/shellA promoted to pas-strict (shell8 already was).  Root causes (all ported faithfully): dot-arg tokenizer (parseDotCmdArgs quoting/backslash-octal, quoted azArg[0]), C-ordered prefix-match dispatcher with per-arm length guards, booleanValue (integers + stderr complaint), dotCmdMode port (options, dotCmdError caret messages, `.mode` display incl. modeTitleDsply), exact usage-error arg counts (.echo/.headers/.timer/.nullvalue/.separator/.changes), .import (rc for .bail, dotCmdError messages, popen pipes, -v formats, heredoc line offset), .indexes (pragma_table_list query in split mode), modeDefault (BATCH/TTY with modeFree zeroing), QRF renderer gaps (x'<lowerhex>' blobs, --textjsonb jsonb()/json display, qbox/psql/split modes incl. -screenwidth flow, .width wrap + multi-line rows + mid-row separators, --border off, --escape ascii/symbol/off + VT100 zero-width, %#Q unistr() literals, relaxed quoting, --titlelimit, --wrap, multiinsert packing, SQLITE_LIMIT_LENGTH 'string or blob too big'), .testcase/.check capture of stderr + --error-prefix, .fullschema stat dump via insert renderer, edit() UDF, CLI -version/-help/-interactive/--/--escape, sqlite_log() nArg=2 (was 0, codegen), SQLITE_SOURCE_ID mirrors the oracle.
   - [X] **9.4.divbug.93.a** shell5-5.1 (1 of 52) — ENGINE bug, not shell: a recursive CTE whose recursive-step WHERE is a *lone* EXISTS with deeply-nested correlated refs (zRenameRank's Lzn loop, shell.c.in:7218..7249) stops one step early (max(nlz)=0; oracle=1), so .import auto-rename emits `x_2` instead of `x_02`.  Repro: /tmp-style script in commit msg 1198aab; adding any direct `nlz` conjunct (`nlz<3 AND EXISTS(...)`) makes it agree.  Data/plan dependent (8-row ColNames + COLLATE NOCASE or printf-chain variants fail; smaller tables pass).  RECHECK after the WHERE/EXISTS planner work.
@@ -970,11 +980,16 @@ regressions without human triage.
 - [ ] **9.4.divbug.94** 240 s watchdog timeouts, 0 subtests, formerly cited to closed buckets — sort4 (ex-63), e_fkey (ex-38), e_walauto (ex-87), fuzz (ex-89).  Timeout class: root-cause per-test slowness or raise the per-test budget knob before re-tagging.
   - [X] **9.4.divbug.94.e_walauto** CLOSED 2026-06-10: PASS 42/42 (~0.5 s warm).  Three stacked causes.  (1) Missing testfixture command: `sqlite3_wal_autocheckpoint` (test1.c:7745..7776, registered at test1.c:9289) was never ported — added to TestModuleTest1.pas (all 1.2.x "invalid command name" errors).  (2) ENGINE: the PragTyp_WAL_AUTOCHECKPOINT arm in codegen re-derived zRight from the raw pValue token, dropping the minusFlag sign restored at the top of sqlite3Pragma (pragma.c:463..467), so `PRAGMA wal_autocheckpoint = -4` parsed as +4 and installed a 4-frame default hook instead of disabling autocheckpoint (e_walauto-1.1.9, R-26993-43540) — now uses the function-level zRight, matching pragma.c:2421..2429.  (3) HARNESS/BUILD: the upstream testfixture links with `-DSQLITE_NO_SYNC=1` (main.mk:1797) so full_fsync is an fstat-only no-op (os_unix.c:3810..3814), but our Tcl test .so did real fsync()s (~19 ms each on this ext4 /tmp) — the test's 4×10000-insert WAL loops then blew the 240 s watchdog (timed: 355 s; oracle testfixture does the same loops in ~2 s).  Added pas_full_fsync to passqlite3os.pas ({$ifdef SQLITE_NO_SYNC} → FpFStat validate, else real fsync; SQLITE_TEST sync counters still bump at the call sites as in C) and -dSQLITE_NO_SYNC to build_tcl_lib.sh only — build.sh/production unaffected.  Collateral: e_fkey PASS 940/19 s (same fsync slowness — promoted to pas-strict); e_wal/e_walhook/io/sync/sync2/wal64k/wal7/8/9/walbig/walhook/walnoshm/waloverwrite/walshared/backup/crash8/ioerr/journal1/jrnlmode/select1/insert/update/tempdb all PASS on the NO_SYNC build.
   - [X] **9.4.divbug.94.e_fkey** CLOSED 2026-06-10 with the NO_SYNC fix above: PASS 940 subtests / ~19 s; promoted to pas-strict.
-  - [X] **9.4.divbug.94.sort4** CLOSED 2026-06-10: PASS 10 subtests / ~204 s.  NOT a slowness bug — sort4 died at `SOURCE-ERROR: missing operand at _@_` in `expr 0-_@_`: its `clock_seconds` proc is `db one {SELECT strftime('%s')}` (single-arg), and the Pas datetime family diverged from date.c isDate: (a) strftimeFunc returned NULL for `argc < 2`, but C (date.c:1422..1424) calls `isDate(context, argc-1, argv+1)` so argc==1 hits isDate's argc==0 current-time path (date.c:1117..1119) — clock_seconds returned empty and Tcl `expr` blew up; (b) date/time/datetime/julianday/unixepoch treated a NULL first arg as "read current time", but C only reads current time for argc==0 — a NULL arg flows to `z = sqlite3_value_text(argv[0]) == 0 → return 1 →` NULL result (date.c:1121..1128).  Fixed all six funcs to mirror isDate; collateral: date.test (tcl-internal) 66→53 errors — date-7.1/.4/.7/.10/.14 now pass, zero new failures (remaining date-6/11/19 are pre-existing LOCALTIME_FAULT + ceiling/floor gaps).  sort4 legitimately needs ~204 s → added to PER_TEST_TIMEOUT_OVERRIDES (300 s).  date2/date3/date4 PASS.
+  - [X] **9.4.divbug.94.sort4** CLOSED 2026-06-10: PASS 10 subtests / ~204 s.  NOT a slowness bug — sort4 died at `SOURCE-ERROR: missing operand at _@_` in `expr 0-_@_`: its `clock_seconds` proc is `db one {SELECT strftime('%s')}` (single-arg), and the Pas datetime family diverged from date.c isDate: (a) strftimeFunc returned NULL for `argc < 2`, but C (date.c:1422..1424) calls `isDate(context, argc-1, argv+1)` so argc==1 hits isDate's argc==0 current-time path (date.c:1117..1119) — clock_seconds returned empty and Tcl `expr` blew up; (b) date/time/datetime/julianday/unixepoch treated a NULL first arg as "read current time", but C only reads current time for argc==0 — a NULL arg flows to `z = sqlite3_value_text(argv[0]) == 0 → return 1 →` NULL result (date.c:1121..1128).  Fixed all six funcs to mirror isDate, reducing date.test from 66 to 53 errors. See 9.4.divbug.94.date for the remaining cases. sort4 legitimately needs ~204 s → added to PER_TEST_TIMEOUT_OVERRIDES (300 s).  date2/date3/date4 PASS.
+  - [X] **9.4.divbug.94.date** Closed all 53 remaining failures in `date.test`. Ported the localtime fault callback and UTC/local flags (date-6, `main.c`, `date.c`, `test1.c`), shared the time parser for standalone and compound offsets (date-11), and applied `computeFloor` to input dates and calendar shifts (date-19). Numeric modifiers now round each adjustment to milliseconds, and localtime uses the same fallback date as C for missing or invalid fields. Promoted to tcl-feature and pas-strict. Fresh TclTestDriver passes all 1,683 checks in the host timezone, UTC and Asia/Kathmandu. date2–5 and 20 related suites including timediff1 pass. TestExplainParity passes 1,026/1,026.
 - [X] **9.4.divbug.95** windowE regression (stale cite: closed **divbug.79** claims "windowE PASS") — sweep line read "9 errors" but that column is the subtest COUNT: only windowE-2.1 failed (1 of 9).  Root cause: `reportWindowMisuse` (codegen.pas:9037, the NC_AllowWin-cleared shim reached via the lean resolver when resolving a named WINDOW's PARTITION BY list) emitted "misuse of window function NAME()" unconditionally, but C's resolveExprStep checks the `pDef->xValue==0 && pWin` arm FIRST (resolve.c:1240..1244, before the misuse arm and regardless of NC_AllowWin): a step+finalize-only aggregate (x_count via sqlite3_create_aggregate) or scalar used with OVER must say "NAME() may not be used as a window function".  Fixed by adding the FuncDef lookup (exact-nArg then -2 fallback, mirroring resolve.c) inside reportWindowMisuse and selecting the arm-1 wording when xValue is nil.  windowE PASS (9/9); windowA/windowB/windowerr/window5/filter1 PASS; TestExplainParity 1026/1026.
 - [X] **9.4.divbug.96** ioerr.test live FAIL (stale cite: closed **divbug.90** claims "io PASS; no live FAILs") — FAILs after 3041 subtests in the 2026-06-09 sweep.  I/O-error-injection family; re-triage independently of the closed bucket.
   - [X] **9.4.divbug.96.001** ioerr-2.172.3 (single live FAIL, expected 1 got 0): VACUUM with persist=1 hit the injected fault on its final I/O op (the `pager_end_transaction` db-shrink truncate, pager.c:2152) yet returned SQLITE_OK.  Root cause: `sqlite3_backup_step` (passqlite3backup.pas:495..497) compared the `sqlite3BtreeCommitPhaseTwo(p^.pDest, 0)` result against SQLITE_OK without assigning it into `rc` — C backup.c:535..538 does `SQLITE_OK==(rc = sqlite3BtreeCommitPhaseTwo(...))` — so commit-phase-two I/O errors on the VACUUM (BtreeCopyFile) path were swallowed and the step reported success.  Fixed to capture rc; ioerr.test now PASS 3041/3041 (~87 s).
-- [ ] **9.4.divbug.97** window1-61.1 prepare-time runaway (2026-06-10) — the dbsqlfuzz query with ~6 nested windowed scalar subqueries never finishes prepare: unbounded recursive `sqlite3SelectDup`/`exprDup_` (400+ dup frames on the stack, RSS grows ~120 MB/s) — the repeated pre-bind/alias-swap/window-rewrite passes keep re-duplicating already-duplicated subquery layers, so the tree grows without bound.  C prepares it in one resolver pass (resolve.c NC chain + window.c:958 sqlite3WindowRewrite dups each OVER ORDER BY only twice).  All other window1 subtests (316) now pass; this is the only blocker for window1 pas-strict.  Needs a dedup/once-only gate on the multi-pass resolver, or the real single-pass NC resolver port.
+- [X] **9.4.divbug.97** window1-61.1 prepare-time runaway — `sqlite3ResolveSelectNames` now enables `NC_UEList` after resolving each arm's result list (resolve.c:1948–1979), preventing recursive substitution of `x` inside its own definition. Three NULL rows match C. All eight 61.x cases pass, DiagWindow 43/43 and TestExplainParity 1026/1026.
+  - [ ] **9.4.divbug.97.a** window1.test remains tcl-internal (342/347). Resolving window expressions in their SELECT scope fixed 73.1–4. Recomputing `iOrderByCol` against the window subquery's result list (resolve.c:1818) fixed 64.3–4 and silent grouping by the wrong column. DiagWindow passes 48/48 and TestExplainParity 1026/1026. Check 63.3 (empty result), 67.1 (error precedence), 68.0 and 75.1 (aggregate misuse), 71.0 (missing error).
+  - [ ] **9.4.divbug.97.b** window1-61.1 EXPLAIN still emits 9170 opcodes vs 2957 in C. The same difference occurs on 9475eb6 with a distinct alias per nested scope. Pascal opens an ephemeral table where C starts a coroutine at opcode 8.
+  - [X] **9.4.divbug.97.c** Nested SELECTs check local columns and visible result aliases before outer names (resolve.c:619–700, 1948–1979). `SELECT 2 AS z WHERE (SELECT 1 AS z WHERE z=1)` returns 2 and `z=2` returns no rows. FROM subqueries and CTEs inherit the enclosing name context and resolve outer aliases and rowids after their own sources expand. TestCteOuterID passes 30/30, DiagWindow 48/48 and TestExplainParity 1026/1026. Of 65 focused Tcl files, 59 pass. The six existing failure logs for altercol, altertab, selectB, selectD, subquery and window1 are unchanged. All eight window1-61 cases pass.
+  - [ ] **9.4.divbug.97.d** Aggregate HAVING without FROM. `SELECT count(*) HAVING count(*)=1` returns 1 in C and no rows in Pascal, also on f326448. `SELECT count(*) AS z HAVING z=1` shows the same discrepancy. Adding `FROM (SELECT 1)` makes the results agree. This accounts for the 18 outstanding cases in the 1,080-query alias comparison.
 - [X] **9.4.divbug.98** recover.test FAIL (2026-06-09 sweep, 1 subtest) — NOT an engine bug: harness measured the wrong CLI.  `test_find_cli` resolves `[file join $cmdlinearg(TESTFIXTURE_HOME) sqlite3]`; the driver never exported TESTFIXTURE_HOME, so tester_min.tcl's fallback `[file dirname [info nameofexec]]` = `/usr/bin` (plain tclsh) and recover.test spawned the *system* `/usr/bin/sqlite3` (3.45.1 — rejects `-noinit`), dying with `SOURCE-ERROR: unknown option: -noinit` after recover-1.1.1.  Fix (harness, 2 parts): (1) TclTestDriver.pas SetupChildEnvironment now exports `TESTFIXTURE_HOME=<binDir>` to the child tclsh (parent env wins if set), matching upstream tester.tcl:497 where TESTFIXTURE_HOME is the build-output dir; (2) tester_min.tcl test_binary_name maps the upstream binary name `sqlite3` → `passqlite3` (in an upstream checkout the CLI is built next to testfixture under the same name; ours is bin/passqlite3, whose `.recover` is the ported ext/recover).  recover.test PASS 20/20.  Collateral: shell3.test now PASS 16/16 and promoted to pas-strict (was FAIL in divbug.93 — it was measuring /usr/bin/sqlite3); shell2.test unchanged (still FAIL at 21 subtests, stays in divbug.93); sqldiff1.test unchanged (vacuous skip, no sqldiff binary); shell6/7/8/9 + analyzer1 stay PASS against the real CLI.  Flipping the CLI exposed two genuine Phase-10 shell gaps via avfs.test (was a false pas-strict PASS against the system shell): (a) shell.c.in:13289 `sqlite3_appendvfs_init(0,0,0)` runs in main BEFORE the db open, so `-append` can hand 'apndvfs' to sqlite3_open_v2 — the Pascal shell only registered it per-connection after a successful open ("no such vfs: apndvfs"); ported the main-startup call before the openDb arm in shellMain; (b) `.q` — shell.c.in:10448 dispatches quit via `cli_strncmp(azArg[0],"quit",n)`, any non-empty prefix matches; doMetaCommand only accepted the exact spellings — ported quit-prefix (and exit-prefix at length>=2, since C's exit arm at shell.c.in:9507 sits after echo/eqp).  avfs.test PASS 16/16; TestShellMeta 60/60, TestShellMisc 30/30, TestShellEcho 5/5, TestShellRepl 8/8; TestExplainParity 1026/1026.
 - [X] **9.4.divbug.99** soak.test deferral — CLOSED 2026-06-10: PASS 175 subtests / 34.8 s, promoted to pas-strict.  Harness gap, not an engine divergence.  Fixes: (a) ported the test_thread.c clock commands — `clock_seconds` (thread-interp spelling, test_thread.c:119) plus `clock_second`/`clock_milliseconds` (main-interp spellings, test_thread.c:643..644) — into Sqlite3_Init (PasTclSqlite.pas, Tcl_GetTime-backed like clock_seconds_proc at test_thread.c:368..395; sqlthread itself stays unported); (b) driver grew PER_TEST_ARGV_OVERRIDES — soak.test gets `::argv {-timeout 1}`, mirroring `testfixture test/soak.test -timeout N` (soak.test:27..38), so the run loop (soak.test:75) executes exactly one iteration: fuzz.test in quick mode (`G(isquick)=1` → REPEATS 20, fuzz.test:30..32), which sidesteps (c) fuzz.test's full-REPEATS slowness (divbug.94 still open for standalone fuzz.test).  Per-test watchdog override 300 s (measured 35 s > 30 s default).
 - [X] **9.4.divbug.100** walcrash / walcrash3 stale pas-strict — CLOSED 2026-06-10: walcrash PASS 2970 subtests / 517 s (/tmp/run_walcrash.log); walcrash3 PASS 20996 subtests / 1278 s (/tmp/run_walcrash3.log), oracle parity (C testfixture baseline /tmp/owc3/out.log: "0 errors out of 20997 tests", 20996 Ok lines).  Three stacked causes.  (1) HARNESS root cause — the crash VFS (TestModuleCrash.pas) left xShmMap/xShmLock/xShmBarrier/xShmUnmap nil, so in the child `sqlite3PagerWalSupported()` silently refused `PRAGMA journal_mode=WAL`: the crash-armed test.db-wal was never created, cfSync never fired, and the child exited NORMALLY (`expected [1 {child process exited abnormally}] got [0 {}]` + follow-on `expected wal got delete`).  Ported the test6.c:548..592 pass-throughs (dispatch on pReal->pMethods->xShm*, as in C); also env-gated CRASHTRACE debug prints mirroring TRACE_CRASHTEST.  (2) HARNESS — tester_min.tcl `crashsql` wrote `catch { sqlite3_test_control_pending_byte \$::sqlite_pending_byte }` into the child script: deferred `\$` + catch made the child silently keep the default PENDING_BYTE 0x40000000 while the parent uses 0x10000, so child-written pages at the parent's locking page read back as corruption (walcrash-5/6).  Upstream tester.tcl:1794 interpolates the value with no catch — now we do too.  (3) ENGINE — unixLockSharedMemory carried a local "only truncate when -shm <= 3 bytes" guard; os_unix.c:4906 truncates UNCONDITIONALLY, because a leftover -shm from a crashed process holds an internally-valid wal-index header — skipping the truncate skips WAL recovery and trusts stale frame counts.  The guard existed to protect same-process second connections, but those never reach this path in C or Pas: unixOpenSharedMemory reuses pInode^.pShmNode.  Removed the guard.  Per-test watchdog overrides added (walcrash 1200 s, walcrash3 7200 s); both tests promoted back to pas-strict. (discovered 2026-06-10 during divbug.94 e_walauto triage; pre-existing at HEAD f4c05d1, verified with BOTH the old real-fsync build and the new NO_SYNC build — identical failures, so NOT caused by the NO_SYNC change).  Two layers: (a) at HEAD both tests blow the 240 s watchdog (real fsyncs); (b) with NO_SYNC walcrash completes (230 s) but 1683 of 2970 subtests fail — the `crashsql` child process exits NORMALLY instead of crashing (`expected [1 {child process exited abnormally}] got [0 {}]`, e.g. walcrash-1.1.1/1.1.4, and follow-on `expected wal got delete` journal-mode checks).  The crash-VFS cfSync trigger (TestModuleCrash.pas, port of test6.c:469..496) is apparently never reached for the WAL-file sync the test arms (`-file test.db-wal -delay N`) — suspect the Pas WAL/pager sync-path gating or the crash-VFS wiring in the child; root-cause against test6.c + wal.c sync arms.  walcrash/walcrash3 STATUS flipped pas-strict → pas-soft citing this bucket.
@@ -1498,9 +1513,9 @@ and can be added later via a small C entry stub.
    `btree.c` lines 2400–2600" is a natural commit unit; (b) grep in a 5 k-line
    file beats grep in a 250 k-line one; (c) upstream patches land in specific
    files — tracking what needs re-porting is trivial with split, painful with
-   amalgamation; (d) using upstream's own `./configure && make` to build the
-   oracle means compile flags, generated headers, and link order all stay
-   correct by construction, without a bespoke gcc invocation that would drift.
+   amalgamation. (d) Upstream `configure --disable-amalgamation` and
+   `make libsqlite3.so` handle generated headers and link order. The default
+   `all` target would also build the amalgamation for the regular shell.
 
 4. **`{$MODE OBJFPC}`, not `{$MODE DELPHI}`.** Matches pas-core-math and
    pas-bzip2. Enables `inline`, operator overloading, and modern syntax.

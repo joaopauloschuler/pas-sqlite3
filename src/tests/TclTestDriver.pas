@@ -1,6 +1,6 @@
 { TclTestDriver — 9.4.3.a skeleton.
 
-  Reads src/tests/tcl/MANIFEST.txt.  For each `tcl-feature` entry,
+  Reads src/tests/tcl/MANIFEST.txt.  For each selected entry,
   spawns `tclsh` with an in-memory script that:
 
       load <abs>/bin/libpassqlite3tcl.so Sqlite3
@@ -18,8 +18,9 @@
       PASS|FAIL|SKIP <path> <nTest> <duration_ms>
 
   CLI:
-      --limit N           cap number of tcl-feature entries processed
-      --pct P             run only P percent of the post-filter tcl-feature
+      --category TAG      tcl-feature (default), tcl-internal, tcl-perf or all
+      --limit N           cap number of entries before sharding
+      --pct P             run only P percent of the post-filter
                           entries, taken as an EVENLY-SPACED sample across
                           the (filtered) manifest so the subset is
                           representative of the whole suite rather than a
@@ -29,11 +30,12 @@
                           --shard slice that thinned set.  At least one entry
                           is always kept when P>0 and the filtered set is
                           non-empty.
-      --filter SUBSTR     only paths whose name contains SUBSTR
+      --filter SUBSTR     case-sensitive basename substring, exit 2 if
+                          no matches in the selected category before sharding
       --manifest PATH     override manifest location
       --shard I/N         (9.4.5.b) run only entries in slice I of N
-                          where entries are sliced AFTER --filter but
-                          BEFORE --limit.  I is 0-based, 0<=I<N.
+                          after --filter, --pct and --limit.
+                          I is 0-based, 0<=I<N.
       --build PROFILE     (9.4.7.i) select which engine shared-object to
                           load.  PROFILE is appended as a suffix:
                             default   -> bin/libpassqlite3tcl.so
@@ -89,8 +91,8 @@
                           COVERAGE_GAPS.md snapshot).  Defaults off so
                           the standard sweep pays zero extra cost.
 
-  No top-level gate yet — wiring deferred to 9.4.4.a.  Skip-list hook
-  is in place but empty.
+  PASS requires a positive subtest count. A clean exit without any
+  reported subtests is a non-blocking SKIP, including under --gate strict.
 }
 program TclTestDriver;
 
@@ -241,6 +243,7 @@ var
   gLimit      : Integer = -1;
   gPct        : Double  = -1;       { evenly-spaced %-sample of filtered set; -1 = unset }
   gPctFmt     : TFormatSettings;    { '.'-separator parse for --pct (locale-independent) }
+  gCategory   : string  = 'tcl-feature';
   gFilter     : string  = '';
   gShardI     : Integer = -1;       { 9.4.5.b — -1 = no sharding }
   gShardN     : Integer = -1;
@@ -258,7 +261,7 @@ var
   gSkipList   : TStringList;
   gResults    : TStringList;        { 9.4.8.c — captures one PASS|FAIL|SKIP line per test for the strict gate }
 
-  nPass, nFail, nSkip, nTotal : Integer;
+  nPass, nFail, nSkip, nEmpty, nTotal : Integer;
 
 {----------------------------------------------------------------------------
   Resolve absolute path of executable's project root.
@@ -380,6 +383,11 @@ begin
   end;
 end;
 
+function IsTestCategory(const tag: string): Boolean;
+begin
+  Result := (tag = 'tcl-feature') or (tag = 'tcl-internal') or (tag = 'tcl-perf');
+end;
+
 procedure ParseArgs;
 var i: Integer; a, g: string;
 begin
@@ -395,8 +403,18 @@ begin
         Writeln(StdErr, 'TclTestDriver: --pct expects a number in (0, 100], got: ', ParamStr(i));
         Halt(2);
       end;
+    end else if a = '--category' then begin
+      Inc(i); gCategory := ParamStr(i);
+      if (gCategory <> 'all') and not IsTestCategory(gCategory) then begin
+        Writeln(StdErr, 'TclTestDriver: --category expects tcl-feature, tcl-internal, tcl-perf or all, got: ', gCategory);
+        Halt(2);
+      end;
     end else if a = '--filter' then begin
       Inc(i); gFilter := ParamStr(i);
+      if (gFilter = '') or (Copy(gFilter, 1, 2) = '--') then begin
+        Writeln(StdErr, 'TclTestDriver: --filter expects a non-empty basename substring');
+        Halt(2);
+      end;
     end else if a = '--manifest' then begin
       Inc(i); gManifest := ExpandFileName(ParamStr(i));
     end else if a = '--shard' then begin
@@ -896,9 +914,10 @@ end;
 
 {----------------------------------------------------------------------------
   ParseNTest — pull the "N errors out of M tests" line from stdout.
-  Returns M, or 0 if not found.
+  Returns M, or 0 if not found. Keep do_test failures visible even
+  when the script exits before finalize_testing prints its summary.
 ----------------------------------------------------------------------------}
-function ParseNTest(const sOut: AnsiString): Integer;
+function ParseNTest(const sOut: AnsiString; out failed: Boolean): Integer;
 var
   lines: TStringList;
   i    : Integer;
@@ -907,15 +926,21 @@ var
   numStr: string;
 begin
   Result := 0;
+  failed := False;
   lines := TStringList.Create;
   try
     lines.Text := sOut;
     for i := 0 to lines.Count - 1 do begin
       ln := lines[i];
+      { tester_min.tcl:129,197 — do_test reports these on stdout. }
+      if (Length(ln) >= 2) and (ln[1] = '!') and (ln[2] = ' ') and
+         ((Pos(' expected: [', ln) > 0) or (Pos(' error: ', ln) > 0)) then
+        failed := True;
       p1 := Pos('errors out of', ln);
       if p1 = 0 then Continue;
       p2 := Pos(' tests', ln);
       if p2 = 0 then Continue;
+      if StrToIntDef(Trim(Copy(ln, 1, p1 - 1)), 0) > 0 then failed := True;
       { extract digits between 'of ' and ' tests' }
       numStr := Trim(Copy(ln, p1 + Length('errors out of'),
                           p2 - (p1 + Length('errors out of'))));
@@ -930,14 +955,18 @@ end;
 {----------------------------------------------------------------------------
   Classify result.
 ----------------------------------------------------------------------------}
-function Classify(rc: Integer; const sOut, sErr: AnsiString): string;
+function Classify(rc, nTest: Integer; failed: Boolean; const sErr: AnsiString): string;
 begin
   if rc = -2 then Exit('FAIL');             { timeout }
-  if rc = -1 then Exit('SKIP');             { spawn failure }
+  if rc = -1 then Exit('SKIP');             { skipped, missing or spawn failure }
   if rc = 0 then begin
+    if failed then Exit('FAIL');
     if (Pos('Expected:', sErr) > 0) or (Pos('expected:', sErr) > 0) then
       Exit('FAIL');
     if Pos('SOURCE-ERROR:', sErr) > 0 then Exit('FAIL');
+    { Capability guards can call finish_test before the first do_test.
+      An absent summary also provides no evidence of any subtests. }
+    if nTest <= 0 then Exit('SKIP');
     Exit('PASS');
   end;
   Result := 'FAIL';
@@ -1044,17 +1073,36 @@ begin
   WriteFailLogStream(errP, hdrErr, sErr);
 end;
 
-{----------------------------------------------------------------------------
-  ProcessEntry — handle one manifest line that has tag 'tcl-feature'.
-----------------------------------------------------------------------------}
+{ Keep the serial and worker paths identical, including the gate's view
+  of skipped files. Always called on the main thread in manifest order. }
+procedure ReportResult(const relPath: string; rc: Integer;
+                       const sOut, sErr: AnsiString; durMs: Int64);
+var
+  cls: string;
+  nT: Integer;
+  failed: Boolean;
+begin
+  nT := ParseNTest(sOut, failed);
+  cls := Classify(rc, nT, failed, sErr);
+  Writeln(cls, ' ', relPath, ' ', nT, ' ', durMs);
+  Flush(Output);
+  gResults.Add(cls + #9 + relPath);
+  if cls = 'PASS' then Inc(nPass)
+  else if cls = 'SKIP' then begin
+    Inc(nSkip);
+    if rc = 0 then Inc(nEmpty);
+  end else begin
+    Inc(nFail);
+    WriteFailLogs(relPath, rc, sOut, sErr);
+  end;
+end;
+
 procedure ProcessEntry(const relPath: string);
 var
   absPath   : string;
   sOut, sErr: AnsiString;
   durMs     : Int64;
   rc        : Integer;
-  cls       : string;
-  nT        : Integer;
 begin
   { 9.4.4.b.2: resolve to an *absolute* path.  The 9.4.7.f per-test
     tmpdir isolation cd's tclsh into a throwaway directory, so a
@@ -1071,28 +1119,12 @@ begin
   Inc(nTotal);
 
   if IsSkipped(relPath) or (not FileExists(absPath)) then begin
-    Writeln('SKIP ', relPath, ' 0 0');
-    Inc(nSkip);
+    ReportResult(relPath, -1, '', '', 0);
     Exit;
   end;
 
   rc := RunOne(absPath, sOut, sErr, durMs);
-  nT := ParseNTest(sOut);
-  cls := Classify(rc, sOut, sErr);
-
-  Writeln(cls, ' ', relPath, ' ', nT, ' ', durMs);
-  { 9.4.8.c: capture <classification><TAB><path> so the strict gate
-    can re-classify against STATUS.txt without re-parsing stdout. }
-  if gResults <> nil then
-    gResults.Add(cls + #9 + relPath);
-  if cls = 'PASS' then Inc(nPass)
-  else if cls = 'SKIP' then Inc(nSkip)
-  else begin
-    Inc(nFail);
-    WriteFailLogs(relPath, rc, sOut, sErr);
-  end;
-
-  Flush(Output);
+  ReportResult(relPath, rc, sOut, sErr, durMs);
 end;
 
 {----------------------------------------------------------------------------
@@ -1110,9 +1142,9 @@ var
   statusPath : string;
   statusLines: TStringList;
   statusMap  : TStringList;   { name=path, value=tag }
-  i, tab1, tab2, j: Integer;
-  ln, tag, path, cls, expect, observed: string;
-  regressions, unknowns: Integer;
+  i, tab1, tab2: Integer;
+  ln, tag, path, cls, expect: string;
+  regressions, unknowns, strictSkipped: Integer;
 begin
   Result := 0;
   statusPath := IncludeTrailingPathDelimiter(gTclDir) + 'STATUS.txt';
@@ -1145,6 +1177,7 @@ begin
 
     regressions := 0;
     unknowns    := 0;
+    strictSkipped := 0;
     Writeln(StdErr, '--- 9.4.8.c strict gate ---');
     if gResults <> nil then begin
       for i := 0 to gResults.Count - 1 do begin
@@ -1159,37 +1192,19 @@ begin
           Writeln(StdErr, '  WARN unknown (not in STATUS.txt): ', path, ' [', cls, ']');
           Continue;
         end;
-        if (expect = 'pas-strict') and (cls = 'FAIL') then begin
+        if expect <> 'pas-strict' then Continue;
+        if cls = 'FAIL' then begin
           Inc(regressions);
           Writeln(StdErr, '  REGRESSION (pas-strict FAIL): ', path);
-        end;
+        end else if cls = 'SKIP' then
+          Inc(strictSkipped)
+        else if cls <> 'PASS' then
+          Writeln(StdErr, '  WARN unclassified result for pas-strict: ', path, ' [', cls, ']');
       end;
     end;
 
-    { Also surface pas-strict entries that were *expected* to run but
-      that this sweep never touched — useful when a shard config
-      silently drops a test. }
-    if gResults <> nil then begin
-      for j := 0 to statusMap.Count - 1 do begin
-        path := statusMap.Names[j];
-        tag  := statusMap.ValueFromIndex[j];
-        if tag <> 'pas-strict' then Continue;
-        observed := '';
-        for i := 0 to gResults.Count - 1 do begin
-          ln := gResults[i];
-          tab1 := Pos(#9, ln);
-          if tab1 = 0 then Continue;
-          if Copy(ln, tab1 + 1, MaxInt) = path then begin
-            observed := Copy(ln, 1, tab1 - 1);
-            Break;
-          end;
-        end;
-        { absence from result log is silently OK — shard/filter/limit. }
-        if (observed <> '') and (observed <> 'PASS') and (observed <> 'FAIL') and (observed <> 'SKIP') then
-          Writeln(StdErr, '  WARN unclassified result for pas-strict: ', path, ' [', observed, ']');
-      end;
-    end;
-
+    if strictSkipped > 0 then
+      Writeln(StdErr, 'WARN: ', strictSkipped, ' pas-strict file(s) skipped.');
     if regressions > 0 then
       Writeln(StdErr, 'FAIL: ', regressions, ' pas-strict regression(s).')
     else
@@ -1204,7 +1219,7 @@ end;
 {----------------------------------------------------------------------------
   9.4.8.d — write src/tests/tcl/COVERAGE_DELTA.md.
 
-  Lists opcodes hit by the tcl-feature corpus that are catalogued cold
+  Lists opcodes hit by the selected Tcl corpus that are catalogued cold
   in src/tests/corpus/COVERAGE_GAPS.md (i.e. hot HERE, cold THERE).
   Those are the opcodes the corpus oracle never reaches but that the
   upstream .test files do — driving the categorization step Phase
@@ -1262,7 +1277,7 @@ begin
     md.Add('');
     md.Add('Generated by `bin/TclTestDriver --coverage` (Phase 9.4.8.d).');
     md.Add('');
-    md.Add('Opcodes hit by the tcl-feature corpus that are catalogued cold');
+    md.Add('Opcodes hit by the selected Tcl files (`--category ' + gCategory + '`) that are catalogued cold');
     md.Add('in `src/tests/corpus/COVERAGE_GAPS.md` (i.e. unreached by the');
     md.Add('9.1 / 9.2 .pas spine corpus).  These are the opcodes only the');
     md.Add('Tcl driver exercises today.  When the 9.1 corpus closes one of');
@@ -1303,15 +1318,9 @@ end;
   When --jobs N>1, the serial `for i := shardLo to shardHi-1` loop is
   replaced with N worker threads that pull the next pending test index
   from a shared cursor (guarded by a critical section).  Each worker
-  runs a test to completion via RunOne (which spawns its own tclsh
-  process via TProcess — true OS-level parallelism), then stashes the
-  PASS|FAIL|SKIP line, stderr (for --fail-log-dir), and stdout (for
-  ParseNTest / classification trace) into its slot in a shared results
-  array.  The main thread, after joining all workers, walks the array
-  in MANIFEST order and emits the per-test lines + side-effects
-  (WriteFailLogs, counter updates, gResults.Add).  This keeps output
-  byte-identical to the serial path *modulo* ordering of stderr
-  diagnostics (timeout: ...) — those are buffered per-slot too.
+  runs a test to completion via RunOneCapture, then stashes the exit
+  status and output in a shared results array. The main thread joins
+  all workers and calls ReportResult in MANIFEST order.
 
   Per-test isolation (9.4.7.f) already creates a fresh tmpdir per
   RunOne call, so workers do not race on CWD.  Coverage merge
@@ -1322,15 +1331,10 @@ end;
 type
   TJobSlot = record
     Path        : string;
-    Classified  : string;     { 'PASS' | 'FAIL' | 'SKIP' }
-    Line        : string;     { "<cls> <relPath> <nT> <durMs>" }
     StdOut      : AnsiString;
     StdErr      : AnsiString;
     DurMs       : Int64;
-    NTest       : Integer;
     Rc          : Integer;
-    Skipped     : Boolean;    { skipped-or-missing, no RunOne issued }
-    Done        : Boolean;
     CovDumpPath : string;     { non-empty iff coverage harvest pending }
   end;
   PJobSlot = ^TJobSlot;
@@ -1390,13 +1394,7 @@ begin
       absPath := ExpandFileName(IncludeTrailingPathDelimiter(gRoot) + '..' + DirectorySeparator + slot^.Path);
 
     if IsSkipped(slot^.Path) or (not FileExists(absPath)) then begin
-      slot^.Skipped    := True;
-      slot^.Classified := 'SKIP';
-      slot^.Line       := 'SKIP ' + slot^.Path + ' 0 0';
-      slot^.DurMs      := 0;
-      slot^.NTest      := 0;
-      slot^.Rc         := 0;
-      slot^.Done       := True;
+      slot^.Rc := -1;
       Continue;
     end;
 
@@ -1413,12 +1411,6 @@ begin
 
     slot^.Rc := RunOneCapture(absPath, slot^.CovDumpPath,
                               slot^.StdOut, slot^.StdErr, slot^.DurMs);
-    slot^.NTest      := ParseNTest(slot^.StdOut);
-    slot^.Classified := Classify(slot^.Rc, slot^.StdOut, slot^.StdErr);
-    slot^.Line       := slot^.Classified + ' ' + slot^.Path + ' '
-                        + IntToStr(slot^.NTest) + ' ' + IntToStr(slot^.DurMs);
-    slot^.Skipped    := False;
-    slot^.Done       := True;
   end;
 end;
 
@@ -1439,16 +1431,7 @@ begin
   SetLength(slots, slotCount);
   for k := 0 to slotCount - 1 do begin
     slots[k].Path        := filtered[shardLo + k];
-    slots[k].Classified  := '';
-    slots[k].Line        := '';
-    slots[k].StdOut      := '';
-    slots[k].StdErr      := '';
-    slots[k].DurMs       := 0;
-    slots[k].NTest       := 0;
-    slots[k].Rc          := 0;
-    slots[k].Skipped     := False;
-    slots[k].Done        := False;
-    slots[k].CovDumpPath := '';
+    slots[k].Rc          := -3;   { FAIL if a worker never returns a result }
   end;
 
   cursor := 0;
@@ -1474,22 +1457,7 @@ begin
     s := @slots[k];
     Inc(nTotal);
     Inc(nDone);
-    { Surface any stderr captured during the run that the serial path
-      would have printed live (timeout diagnostics, spawn fail msgs).
-      Workers don't write to StdErr directly, but RunOneCapture's
-      `Writeln(StdErr, 'timeout: ...')` will have been emitted from
-      the worker thread already; that's a best-effort interleave and
-      doesn't affect the gate. }
-    Writeln(s^.Line);
-    Flush(Output);
-    if gResults <> nil then
-      gResults.Add(s^.Classified + #9 + s^.Path);
-    if s^.Classified = 'PASS' then Inc(nPass)
-    else if s^.Classified = 'SKIP' then Inc(nSkip)
-    else begin
-      Inc(nFail);
-      WriteFailLogs(s^.Path, s^.Rc, s^.StdOut, s^.StdErr);
-    end;
+    ReportResult(s^.Path, s^.Rc, s^.StdOut, s^.StdErr, s^.DurMs);
     if s^.CovDumpPath <> '' then begin
       MergeCoverageDump(s^.CovDumpPath);
       DeleteFile(s^.CovDumpPath);
@@ -1497,12 +1465,26 @@ begin
   end;
 end;
 
+procedure StartCoverage;
+begin
+  { Stage a persistent tmpdir for per-test dumps after validating the selection. }
+  gCovTmpDir := GetTempDir(False);
+  if gCovTmpDir = '' then gCovTmpDir := '/tmp/';
+  gCovTmpDir := IncludeTrailingPathDelimiter(gCovTmpDir)
+                + 'pastcl_cov_' + IntToStr(GetProcessID);
+  if not ForceDirectories(gCovTmpDir) then begin
+    Writeln(StdErr, 'TclTestDriver --coverage: cannot create ', gCovTmpDir);
+    Halt(2);
+  end;
+  Writeln(StdErr, 'TclTestDriver: --coverage enabled (9.4.8.d) tmp=', gCovTmpDir);
+end;
+
 {----------------------------------------------------------------------------
   Main.
 ----------------------------------------------------------------------------}
 var
   manifest : TStringList;
-  filtered : TStringList;        { 9.4.5.b — tcl-feature paths post-filter }
+  filtered : TStringList;        { 9.4.5.b — selected paths in manifest order }
   i, nDone : Integer;
   line, tag, p: string;
   tabIdx   : Integer;
@@ -1566,19 +1548,6 @@ begin
     Writeln(StdErr, 'TclTestDriver: --gate strict enabled (9.4.8.c)');
   if gJobs > 1 then
     Writeln(StdErr, 'TclTestDriver: --jobs ', gJobs, ' (9.4.7.g parallel pool)');
-  if gCoverage then begin
-    { 9.4.8.d: stage a persistent tmpdir for per-test dumps that
-      survives the per-test tmpdir wipe in RunOne's finally. }
-    gCovTmpDir := GetTempDir(False);
-    if gCovTmpDir = '' then gCovTmpDir := '/tmp/';
-    gCovTmpDir := IncludeTrailingPathDelimiter(gCovTmpDir)
-                  + 'pastcl_cov_' + IntToStr(GetProcessID);
-    if not ForceDirectories(gCovTmpDir) then begin
-      Writeln(StdErr, 'TclTestDriver --coverage: cannot create ', gCovTmpDir);
-      Halt(2);
-    end;
-    Writeln(StdErr, 'TclTestDriver: --coverage enabled (9.4.8.d) tmp=', gCovTmpDir);
-  end;
 
   if not FileExists(gSoPath) then begin
     Writeln(StdErr, 'TclTestDriver: missing ', gSoPath);
@@ -1600,10 +1569,10 @@ begin
   manifest := TStringList.Create;
   try
     manifest.LoadFromFile(gManifest);
-    nPass := 0; nFail := 0; nSkip := 0; nTotal := 0; nDone := 0;
+    nPass := 0; nFail := 0; nSkip := 0; nEmpty := 0; nTotal := 0; nDone := 0;
     startTotal := GetTickCount64;
 
-    { 9.4.5.b: build the filtered tcl-feature list first.  Then --limit
+    { 9.4.5.b: filter by category and basename, then sample.  Then --limit
       truncates the list, and --shard slices the *truncated* list — so
       `--shard I/N --limit M` partitions the first M entries into N
       contiguous, non-overlapping chunks (CI workers each get their own
@@ -1617,10 +1586,24 @@ begin
         if tabIdx = 0 then Continue;
         tag := Copy(line, 1, tabIdx - 1);
         p   := Copy(line, tabIdx + 1, MaxInt);
-        if tag <> 'tcl-feature' then Continue;
+        if not IsTestCategory(tag) then Continue;
+        if (gCategory <> 'all') and (tag <> gCategory) then Continue;
         if (gFilter <> '') and (Pos(gFilter, ExtractFileName(p)) = 0) then Continue;
         filtered.Add(p);
       end;
+
+      { An empty shard of a nonempty selection is legitimate. Reject a
+        misspelled or excluded filename before sampling and sharding. }
+      if (gFilter <> '') and (filtered.Count = 0) then begin
+        Writeln(StdErr, 'TclTestDriver: --filter "', gFilter, '" matched no files in --category ',
+                gCategory, ' (', gManifest, ')');
+        if gCategory <> 'all' then
+          Writeln(StdErr, '  Try --category all to include tcl-feature, tcl-internal and tcl-perf.');
+        Halt(2);
+      end;
+      Writeln(StdErr, 'TclTestDriver: --category ', gCategory, ' selected ', filtered.Count,
+              ' file(s) before sampling, limits and sharding');
+      if gCoverage then StartCoverage;
 
       { --pct: thin the filtered set to an evenly-spaced P% sample BEFORE
         --limit/--shard, so the kept entries are spread across the suite
@@ -1661,7 +1644,6 @@ begin
         [shardLo, shardHi, filtered.Count]));
 
       if gJobs <= 1 then begin
-        { Serial path — byte-identical to pre-9.4.7.g behaviour. }
         for i := shardLo to shardHi - 1 do begin
           Inc(nDone);
           ProcessEntry(filtered[i]);
@@ -1673,6 +1655,8 @@ begin
       filtered.Free;
     end;
 
+    if nEmpty > 0 then
+      Writeln(StdErr, 'SKIP: ', nEmpty, ' file(s) exited successfully with no reported subtests.');
     Writeln(StdErr, Format('Total: %d pass / %d fail / %d skip / %d total in %d ms',
       [nPass, nFail, nSkip, nTotal, Int64(GetTickCount64 - startTotal)]));
   finally

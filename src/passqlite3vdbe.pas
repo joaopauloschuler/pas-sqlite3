@@ -4200,7 +4200,9 @@ begin
   { Port of vdbeaux.c:2714/2737-2738 — allocate aVar[] and set nVar so
     OP_Variable / sqlite3_bind_* can resolve `?N`/`:name`/`@name`/`$name`
     parameters.  Each slot is initialised to MEM_Null with a back-pointer
-    to db (initMemArray contract). }
+    to db (initMemArray contract). Set aVar even for zero parameters,
+    since sqlite3VdbeClearObject tests this pointer on finalize. }
+  p^.aVar := nil;
   if vdbeDbMallocFailed(db) then
     p^.nVar := 0
   else
