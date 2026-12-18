@@ -246,6 +246,28 @@ begin
               '(WITH t AS (SELECT 1) SELECT 1 FROM t), (SELECT 1 FROM t)',
               'no such table: t');
 
+  { select.c:2377..2398 — a compound column's affinity controls how
+    the comparisons inside sum() convert the right-hand operands. }
+  RjRunDdl(db, 'CREATE TABLE q(i INTEGER, r REAL, s TEXT)');
+  RjRunDdl(db, 'INSERT INTO q VALUES (1,2.0,''3'')');
+  RjExpect(db, 'T46 numeric columns and text concatenation retain affinity',
+           'SELECT sum(x=''01''),sum(y=3) FROM ' +
+           '(SELECT i x,s y FROM q UNION SELECT r,s||s FROM q)',
+           '1|1', failures);
+  RjExpect(db, 'T47 unary minus and a numeric scalar subquery',
+           'SELECT sum(x=''01''),sum(y=''01'') FROM ' +
+           '(SELECT i x,i y FROM q UNION SELECT -2,(SELECT r FROM q))',
+           '1|1', failures);
+  RjExpect(db, 'T48 CASE considers all result branches and ignores the condition',
+           'SELECT sum(x=''01''),sum(y=''01'') FROM ' +
+           '(SELECT i x,i y FROM q UNION SELECT CASE WHEN s THEN 3 ELSE r END,' +
+           ' CASE WHEN i THEN r ELSE s END FROM q)',
+           '1|0', failures);
+  RjExpect(db, 'T49 BLOB cast and unknown function result discard numeric affinity',
+           'SELECT sum(x=''01''),sum(y=''01'') FROM ' +
+           '(SELECT i x,i y FROM q UNION SELECT CAST(2 AS BLOB),abs(r) FROM q)',
+           '0|0', failures);
+
   sqlite3_close(db);
 
   if failures = 0 then begin

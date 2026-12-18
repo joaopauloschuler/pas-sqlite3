@@ -5434,34 +5434,51 @@ begin
   Result := p^.affExpr;
 end;
 
+{ expr.c:99..165 — possible result types of a compound SELECT arm.
+  Bit 0 denotes numeric data, bit 1 text and bit 2 blobs. }
 function sqlite3ExprDataType(const pExpr: PExpr): i32;
 var
   p:   PExpr;
-  aff: AnsiChar;
+  aff, i: i32;
+  pList: PExprList;
+  items: PExprListItem;
 begin
   p := pExpr;
   while p <> nil do
   begin
     case p^.op of
       TK_COLLATE, TK_IF_NULL_ROW, TK_UPLUS: p := p^.pLeft;
-      TK_NULL: begin Result := 0; Exit; end;
-      TK_STRING: begin Result := 2; Exit; end;
-      TK_INTEGER, TK_FLOAT: begin Result := 1; Exit; end;
-      TK_BLOB: begin Result := 4; Exit; end;
-      TK_CAST:
+      TK_NULL: Exit(0);
+      TK_STRING: Exit($02);
+      TK_BLOB: Exit($04);
+      TK_CONCAT: Exit($06);
+      TK_VARIABLE, TK_AGG_FUNCTION, TK_FUNCTION: Exit($07);
+      TK_COLUMN, TK_AGG_COLUMN, TK_SELECT, TK_CAST, TK_SELECT_COLUMN, TK_VECTOR:
         begin
-          if not ExprHasProperty(p, EP_IntValue) then
+          aff := Ord(sqlite3ExprAffinity(p));
+          if aff >= SQLITE_AFF_NUMERIC then Exit($05);
+          if aff = SQLITE_AFF_TEXT then Exit($06);
+          Exit($07);
+        end;
+      TK_CASE:
+        begin
+          { Only THEN and ELSE expressions contribute a result type. }
+          pList := p^.x.pList;
+          Assert(ExprUseXList(p) and (pList <> nil) and (pList^.nExpr > 0));
+          items := ExprListItems(pList);
+          Result := 0;
+          i := 1;
+          while i < pList^.nExpr do
           begin
-            aff := sqlite3AffinityType(p^.u.zToken, nil);
-            if Byte(aff) >= SQLITE_AFF_NUMERIC then Result := 1
-            else if Byte(aff) = SQLITE_AFF_TEXT then Result := 2
-            else Result := 4;
-          end else Result := 0;
+            Result := Result or sqlite3ExprDataType(items[i].pExpr);
+            Inc(i, 2);
+          end;
+          if Odd(pList^.nExpr) then
+            Result := Result or sqlite3ExprDataType(items[pList^.nExpr-1].pExpr);
           Exit;
         end;
     else
-      Result := 7;  { may be any type }
-      Exit;
+      Exit($01);
     end;
   end;
   Result := 0;
