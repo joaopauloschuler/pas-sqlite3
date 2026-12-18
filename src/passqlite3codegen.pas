@@ -10507,6 +10507,7 @@ procedure resolveSubqueryOuterRefs(pParse: PParse; pOuterSrc: PSrcList;
 var
   i:      i32;
   pInner: PSelect;
+  pSavedWith: PWith;
   bCorr:  Boolean;
 
   procedure WalkInnerList(pList: PExprList);
@@ -10564,12 +10565,16 @@ begin
         pInner^.selFlags := pInner^.selFlags or SF_Correlated;
       end;
       { Recurse into inner clause expressions to handle deeper nested
-        subqueries (e.g. UPDATE t SET b=(SELECT (SELECT … t.a …) FROM …)). }
+        subqueries (e.g. UPDATE t SET b=(SELECT (SELECT … t.a …) FROM …)).
+        They expand here, so use the WITH chain established for pInner. }
+      pSavedWith := pParse^.pWith;
+      if pInner^.pWith <> nil then pParse^.pWith := pInner^.pWith;
       WalkInnerList(pInner^.pEList);
       resolveSubqueryOuterRefs(pParse, pOuterSrc, pInner^.pWhere);
       resolveSubqueryOuterRefs(pParse, pOuterSrc, pInner^.pHaving);
       WalkInnerList(pInner^.pGroupBy);
       WalkInnerList(pInner^.pOrderBy);
+      pParse^.pWith := pSavedWith;
     end;
   end
   else if pE^.x.pList <> nil then
@@ -16101,6 +16106,7 @@ var
 
 var
   pTopSel:    PSelect;
+  pSavedWith: PWith;
   isCompound: Boolean;
   deferOB:    Boolean;
   i_:         i32;          { 9.4.divbug.30 — ORDER BY alias walk index }
@@ -16120,6 +16126,11 @@ begin
     aggregate function's FILTER subtree (resolve.c:1297 with !pWin). }
   savedNcAllowAggWin := gNcAllowAggWin;
   gNcAllowAggWin := NC_AllowAgg or NC_AllowWin;
+  { In C, selectExpander visits expression subqueries before the WITH
+    stack is popped. This resolver expands them lazily in ResolveExpr.
+    Reuse the chain linked by sqlite3SelectExpand for that traversal. }
+  pSavedWith := pParse^.pWith;
+  if p^.pWith <> nil then pParse^.pWith := p^.pWith;
   { Walk the compound pPrior chain so every leaf SELECT in a UNION ALL
     has its expressions resolved against its own FROM clause.  Mirrors
     C resolve.c which dispatches per-Select via the walker. }
@@ -16410,6 +16421,7 @@ begin
   p := p^.pPrior;
   end;
   p := pTopSel;
+  pParse^.pWith := pSavedWith;
   { filter1-2.2/2.3 — restore the unit-level NC_AllowAgg/NC_AllowWin tracker
     so that an outer (caller's) sqlite3ResolveSelectNames invocation sees
     its own previously-saved flag state.  The local 'savedNcAllowAggWin' was
@@ -18175,7 +18187,7 @@ function findRightmost(p: PSelect): PSelect; forward;
 
 procedure sqlite3SelectPopWith(pWalker: PWalker; pSel: PSelect); cdecl;
 { Port of sqlite3SelectPopWith — select.c:5857..5866.  xSelectCallback2 used
-  by sqlite3SelectExpand.  When unwinding back through the rightmost SELECT
+  by sqlite3SelectExpand.  When unwinding back through the leftmost SELECT
   of a compound, pop its WITH clause off the parser's pWith stack. }
 var
   pPrs:  PParse;
@@ -32801,7 +32813,8 @@ begin
     end;
     if pParse^.nErr = 0 then
     begin
-      PPointer(PByte(pw) + 8)^ := pParse^.pWith; { pw->pOuter = pParse->pWith }
+      Assert(pParse^.pWith <> pw);
+      pw^.pOuter := pParse^.pWith;
       pParse^.pWith := pw;
     end;
   end;
@@ -34655,9 +34668,9 @@ begin
   Result := WRC_Continue;
 end;
 
-procedure sqlite3SelectExpand(pParse: PParse; pSelect: PSelect);
+{ Iterative equivalent of selectExpander for the terms of a compound. }
+procedure expandSelectTerms(pParse: PParse; pSelect: PSelect);
 var
-  w:        TWalker;
   pSrc:     PSrcList;
   pItem:    PSrcItem;
   base:     PSrcItem;
@@ -34683,7 +34696,6 @@ var
   iLtoR_LT, iLtoR_LC: i32;
   zSavedAuthCtx: PAnsiChar;  { resolve.c:1921 — saved pParse->zAuthContext }
   pVwBody:    PSelect;       { view body SELECT being expanded }
-  pSavedWith: PWith;         { BUG-2 — saved use-site pParse->pWith }
   pVwWith:    PWith;         { BUG-2 — view body's own bView-marked With }
   zVwMsg:     PAnsiChar;     { BUG-1 — column-count mismatch message buffer }
   db:         PTsqlite3;
@@ -34691,21 +34703,6 @@ var
   riskThreshold: u8;                   { 1 if SQLITE_TrustedSchema else 0 }
 begin
   db := pParse^.db;
-  FillChar(w, SizeOf(w), 0);
-  w.pParse := pParse;
-  w.xExprCallback := TExprCallback(@sqlite3ExprWalkNoop);
-  if pParse^.parseFlags and PARSEFLAG_HasCompound <> 0 then
-  begin
-    w.xSelectCallback := @convertCompoundSelectToSubquery;
-    w.xSelectCallback2 := nil;
-    sqlite3WalkSelect(@w, pSelect);
-  end;
-  { Push the SELECT's WITH onto pParse^.pWith for CTE name lookup
-    (select.c:5991).  bFree=0 — the WITH is owned by the Select, freed
-    when the Select is freed.  The post-walk sqlite3SelectPopWith pops
-    it back. }
-  if (pSelect <> nil) and (pSelect^.pWith <> nil) then
-    sqlite3WithPush(pParse, pSelect^.pWith, 0);
 
   { FROM-clause resolution loop — minimum viable selectExpander.  Walks
     the compound pPrior chain so every leaf SELECT in a UNION ALL / etc.
@@ -34982,10 +34979,7 @@ begin
             so searchWith() stops at the bView barrier and never reaches the
             use-site WITH.  Here the view body (pVwBody) has pWith=nil, so
             install a bView-marked With (allocate one if absent) before the
-            recursive prep; sqlite3SelectExpand pushes pVwBody^.pWith itself.
-            Save/restore pParse^.pWith so the outer WITH stack is intact
-            afterwards (mirrors with3 commit 4925b50's pSavedWith pattern). }
-          pSavedWith := pParse^.pWith;
+            recursive prep; sqlite3SelectExpand pushes and pops this WITH. }
           pVwWith := pVwBody^.pWith;
           if pVwWith = nil then
           begin
@@ -35015,7 +35009,6 @@ begin
           sqlite3SelectPrep(pParse, pVwBody, nil);
           Dec(gViewBodyExpandDepth);
           pParse^.zAuthContext := zSavedAuthCtx;
-          pParse^.pWith := pSavedWith;
           if pParse^.nErr <> 0 then Exit;
           { BUG-1 / select.c:7773..7779 — catch a mismatch between the view's
             DECLARED column count (CREATE VIEW v(a,b) ...) and the number of
@@ -35296,9 +35289,7 @@ begin
     USING" emitted by sqlite3SrcListAppendFromTerm for `FROM t1 USING(a)`,
     which returns a nil/empty FROM); without this gate expandStar then sees an
     empty FROM and overwrites the real diagnostic with "no tables specified"
-    (join-3.5).  Honour the nErr gate so the first/authoritative message wins.
-    (Still fall through to the SelectPopWith tail-call to keep the pWith stack
-    balanced.) }
+    (join-3.5).  Honour the nErr gate so the first/authoritative message wins. }
   if pParse^.nErr = 0 then
   begin
     pCur := pSelect;
@@ -35329,14 +35320,36 @@ begin
   if (sqlite3TreeTrace and $8) <> 0 then
     sqlite3DebugPrintf('After result-set wildcard expansion:'#10, []);
   {$ENDIF}
+end;
 
-  { Tail-call sqlite3SelectPopWith via walker so the parser-supplied
-    pWith stack stays balanced.  This was the only behaviour of the
-    Phase 6.5 stub before sub-progress 6 took over. }
-  w.xSelectCallback := nil;
-  w.xSelectCallback2 := TSelectCallback2(@sqlite3SelectPopWith);
-  w.eCode := 0;
-  sqlite3WalkSelect(@w, pSelect);
+{ select.c:6369. Each invocation expands one compound and recurses into
+  FROM subqueries. Pair its push with the leftmost term's pop directly,
+  even on an early return from expandSelectTerms. A separate walk with
+  xSelectCallback=nil never invokes xSelectCallback2 (walker.c:205). }
+procedure sqlite3SelectExpand(pParse: PParse; pSelect: PSelect);
+var
+  w: TWalker;
+  pLeft: PSelect;
+begin
+  if pSelect = nil then Exit;
+  FillChar(w, SizeOf(w), 0);
+  w.pParse := pParse;
+  w.xExprCallback := @sqlite3ExprWalkNoop;
+  if pParse^.parseFlags and PARSEFLAG_HasCompound <> 0 then
+  begin
+    w.xSelectCallback := @convertCompoundSelectToSubquery;
+    sqlite3WalkSelect(@w, pSelect);
+  end;
+  if (pSelect^.pWith <> nil) and (pParse^.nErr = 0) then
+  begin
+    sqlite3WithPush(pParse, pSelect^.pWith, 0);
+    expandSelectTerms(pParse, pSelect);
+    pLeft := pSelect;
+    while pLeft^.pPrior <> nil do pLeft := pLeft^.pPrior;
+    sqlite3SelectPopWith(@w, pLeft);
+  end
+  else
+    expandSelectTerms(pParse, pSelect);
 end;
 
 { selectAddSubqueryTypeInfo — fill datatype/affinity/coll on FROM-clause
@@ -55638,7 +55651,6 @@ var
   nTab:    i32;
   nSelect: i32;
   savedXAuth: Pointer;  { build.c:3096 — saved db->xAuth }
-  pSavedWith: PWith;    { saved pParse->pWith around the throw-away body prep }
 begin
   nErr := 0;
   db := pParse^.db;
@@ -55678,21 +55690,7 @@ begin
       outer SELECT's selectExpander/SelectPrep pass (auth2-2.3). }
     savedXAuth := db^.xAuth;
     db^.xAuth := nil;
-    { Save/restore pParse^.pWith around the throw-away column-name prep.
-      sqlite3ResultSetOfSelect → sqlite3SelectPrep → sqlite3SelectExpand
-      pushes pSel^.pWith onto pParse^.pWith (select.c:5991) when the view
-      body carries a WITH clause (e.g. CREATE VIEW v AS WITH c AS(..)
-      SELECT ..).  In C that push is balanced by the sqlite3SelectPopWith
-      callback of the same walker pass; this port's iterative expander runs
-      the pop walk with a nil xSelectCallback, so the push leaks.  Because
-      pSel is a transient dup freed below (sqlite3SelectDelete), a leaked
-      pParse^.pWith would dangle into freed memory and crash a later
-      resolveFromTermToCte when the same view is referenced twice in one
-      FROM clause (a self-join), or any subsequent CTE name lookup.  Snapshot
-      and restore here so the net effect matches C's balanced pParse->pWith. }
-    pSavedWith := pParse^.pWith;
     pSelTab := sqlite3ResultSetOfSelect(pParse, pSel, AnsiChar(SQLITE_AFF_NONE));
-    pParse^.pWith := pSavedWith;
     db^.xAuth := savedXAuth;
     pParse^.nTab    := nTab;
     pParse^.nSelect := nSelect;
