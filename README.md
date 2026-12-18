@@ -192,12 +192,18 @@ design); promotion to a hard CI gate is tracked under `9.1.5`.
 
 ### Upstream Tcl test suite (`bin/TclTestDriver`)
 
-#### Current status
-```
-$ bin/TclTestDriver --timeout 2400000 --fail-log-dir bin/tcl-failure-logs
-...
-Total: 948 pass / 11 fail / 0 skip / 959 total in 29647113 ms
-```
+#### Reading results
+
+The driver writes one `PASS|FAIL|SKIP <path> <subtests> <duration_ms>` line
+per selected file to stdout. **PASS requires at least one reported subtest.**
+A clean exit with zero subtests or no summary is a `SKIP`, as can happen
+when `ifcapable` disables the file. Errors and timeouts remain `FAIL` even
+when the final subtest count is unavailable. Counts and diagnostics go to
+stderr.
+
+The [historical run](tcl-failed-tests.md) recorded 948 passes in 959 files.
+Of those, 857 reported subtests and 91 reported zero. The log checker
+counts those 91 as skips. A full rerun is still pending.
 
 #### How the integration works
 
@@ -238,26 +244,32 @@ Key points:
 - The bridge is built **separately** by `src/tests/build_tcl_lib.sh` (with
   `-dSQLITE_TEST`), **not** by `src/tests/build.sh`.  Re-run it after any
   engine edit, or the sweep silently tests a stale `.so`.
-- Each test's verdict is tracked in `src/tests/tcl/STATUS.txt` as
-  `pas-strict` (must pass — the CI gate), `pas-soft` (a documented, tracked
-  divergence), or `pas-skip` (not yet exercisable).
-  `src/tests/tcl/check_status_regression.sh` fails only when a `pas-strict`
-  test regresses.
+- `src/tests/tcl/STATUS.txt` controls the strict gate. The default exit code
+  is 1 on any `FAIL`. With `--gate strict`, only `FAIL` on a `pas-strict` row
+  is a regression. The driver and `src/tests/tcl/check_status_regression.sh`
+  warn about skipped strict files. `pas-soft` (tracked divergences) and
+  `pas-skip` (deferred files) are non-blocking. Both still run when selected.
 
 The minimal build → run → gate sequence:
 
 ```bash
 ./src/tests/build_tcl_lib.sh          # → bin/libpassqlite3tcl.so  (rerun after engine edits)
 ./src/tests/build_tcl_driver.sh       # → bin/TclTestDriver
-bin/TclTestDriver --filter select1    # run a subset (or omit --filter for all)
-bin/TclTestDriver --filter select1 | src/tests/tcl/check_status_regression.sh /dev/stdin
+bin/TclTestDriver --filter select1 --gate strict
 ```
 
-#### Running the full sweep
+#### Running the default feature sweep
 
-`TclTestDriver` walks `src/tests/tcl/MANIFEST.txt` (~959 entries) and runs
-each `.test` file under a **20 s per-test watchdog**.  Read this before
-launching a run — picking the wrong invocation costs 25+ minutes.
+`TclTestDriver` selects the 960 `tcl-feature` entries in
+`src/tests/tcl/MANIFEST.txt` by default. The other 212 `tcl-internal` and
+17 `tcl-perf` entries require explicit selection. The per-file watchdog
+defaults to 30 seconds with longer budgets for designated tests.
+`--timeout MS` overrides all budgets.
+
+Regenerate the inventory with `sh src/tests/tcl/inventory.sh`. When the
+SQLite checkout includes its Fossil manifest, only listed upstream tests
+are imported. Otherwise the script scans `test/*.test`. It also keeps the
+local `preupdate.test` port and the promotion of `date.test` to `tcl-feature`.
 
 - **Run the shards sequentially — never in parallel.**
   Running shards (or multiple `Test*` binaries) concurrently exhausts
@@ -276,26 +288,39 @@ for s in 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
     --shard $s/16 --fail-log-dir bin/tcl-failure-logs \
     > bin/shard-$s.log 2> bin/shard-$s.err
 done
-cat bin/shard-*.log | src/tests/tcl/check_status_regression.sh /dev/stdin
+src/tests/tcl/check_status_regression.sh bin/shard-*.log
 ```
 
-#### Running a single `.test` file
+#### Selecting files
 
-To iterate on one test, pass `--filter SUBSTR` — only manifest entries
-whose path contains `SUBSTR` are run.  Combine with `--limit 1` if the
-substring still matches more than one entry:
+`--category` accepts a manifest tag or `all` for all three categories.
+Within that selection,
+`--filter SUBSTR` matches a case-sensitive substring of the basename.
+An explicit filter with no matches exits 2, including under `--gate strict`.
+Selection then applies `--pct P` (an evenly spaced sample rounded up),
+`--limit N` (the first N), and finally `--shard I/N` (a contiguous,
+zero-based slice). A shard can legitimately be empty.
 
 ```bash
-./src/tests/build_tcl_lib.sh
-./src/tests/build_tcl_driver.sh
-bin/TclTestDriver --filter select1            # every entry matching "select1"
-bin/TclTestDriver --filter select1 --limit 1  # just the first match
+bin/TclTestDriver --filter autoindex5.test
+bin/TclTestDriver --category tcl-internal --filter window1.test
+bin/TclTestDriver --category tcl-perf --filter autoindex1.test
+bin/TclTestDriver --category all --filter autoindex --limit 2
+```
+
+For a backlog group in task **9.4.8.f**, select the exact paths by their
+status citation. These groups span both opt-in categories. The following
+example runs the first group and leaves failures visible.
+
+```bash
+awk -F '\t' 'NR==FNR { if ($3=="9.4.8.f.1") wanted[$2]=1; next }
+             $2 in wanted' src/tests/tcl/STATUS.txt src/tests/tcl/MANIFEST.txt > bin/tcl-f1.txt
+bin/TclTestDriver --category all --manifest bin/tcl-f1.txt
 ```
 
 Other flags accepted by the driver (see `src/tests/TclTestDriver.pas`):
 
 - `--manifest PATH` — point at an alternate manifest
-- `--shard I/N` — slice the (post-filter) entry list; `I` is 0-based
 - `--fail-log-dir DIR` — write a per-test log on FAIL
 - `--build PROFILE` — load an alternate engine `.so`
   (e.g. `threadsafe`, `memdebug`)
