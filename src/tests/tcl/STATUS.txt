@@ -700,7 +700,7 @@ pas-strict	../sqlite3/test/reindex.test	-
 pas-strict	../sqlite3/test/reservebytes.test	-
 pas-strict	../sqlite3/test/resetdb.test	-
 pas-strict	../sqlite3/test/resolver01.test	-
-pas-skip	../sqlite3/test/returning1.test	9.4.8.f.3
+pas-strict	../sqlite3/test/returning1.test	-
 pas-skip	../sqlite3/test/returningfault.test	9.4.8.f.3
 pas-strict	../sqlite3/test/rollback.test	-
 pas-strict	../sqlite3/test/rollback2.test	-

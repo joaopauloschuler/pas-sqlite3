@@ -5603,7 +5603,7 @@ end;
       emits OP_CollSeq(0,0,0,pDfltColl) before OP_Function for functions
       registered with bNC=1 (e.g. nullif).  Full collation propagation
       (COLLATE clauses on args) is deferred to a later sub-progress.
-    * SQLITE_FUNC_OFFSET, SQLITE_FUNC_INLINE, date/time fast-paths.
+    * Date/time fast-paths.
     * Aggregate function detection (caller asserts non-aggregate). }
 function emitScalarFunctionCall(pParse: PParse; pExpr: PExpr;
   target: i32): Boolean;
@@ -5753,6 +5753,26 @@ begin
       Result := True;
       Exit;
     end
+{$ifndef SQLITE_UNTESTABLE}
+    else if PtrInt(pDef^.pUserData) = INLINEFUNC_affinity then
+    begin
+      { expr.c:4666..4681 — inspect the resolved expression without
+        generating any code to evaluate its argument. }
+      Assert(n = 1);
+      case Ord(sqlite3ExprAffinity(ExprListItems(pFarg)^.pExpr)) of
+        SQLITE_AFF_BLOB:    z := 'blob';
+        SQLITE_AFF_TEXT:    z := 'text';
+        SQLITE_AFF_NUMERIC: z := 'numeric';
+        SQLITE_AFF_INTEGER: z := 'integer';
+        SQLITE_AFF_REAL:    z := 'real';
+        SQLITE_AFF_FLEXNUM: z := 'flexnum';
+      else
+        z := 'none';
+      end;
+      sqlite3VdbeLoadString(v, target, z);
+      Exit(True);
+    end
+{$endif}
     else if PtrInt(pDef^.pUserData) = INLINEFUNC_sqlite_offset then
     begin
       { expr.c:4609..4617 — sqlite_offset(col) emits OP_Offset for a real
@@ -67714,6 +67734,9 @@ const
   FUNC_DENC = SQLITE_UTF8 or SQLITE_FUNC_BUILTIN or SQLITE_FUNC_SLOCHNG;
 
 var
+{$ifndef SQLITE_UNTESTABLE}
+  aTestFuncs: array[0..0] of TFuncDef;
+{$endif}
   aBuiltinFuncs: array[0..88] of TFuncDef;
 
 procedure InitBuiltinFuncs;
@@ -67728,6 +67751,13 @@ begin
   fd.zName     := nm;
 end;
 begin
+{$ifndef SQLITE_UNTESTABLE}
+  { func.c:3270, sqliteInt.h:2152 — TEST_FUNC. Internal functions are
+    hidden by resolveFunctionName unless enabled for this connection. }
+  MakeFD(aTestFuncs[0], 1, FUNC_ENC or SQLITE_FUNC_INLINE or
+    SQLITE_FUNC_INTERNAL or SQLITE_FUNC_TEST, @versionFunc, nil, 'affinity');
+  aTestFuncs[0].pUserData := Pointer(PtrInt(INLINEFUNC_affinity));
+{$endif}
   MakeFD(aBuiltinFuncs[0],  1, FUNC_ENC or SQLITE_FUNC_LENGTH,  @lengthFunc,      nil, 'length');
   MakeFD(aBuiltinFuncs[1],  1, FUNC_ENC or SQLITE_FUNC_BYTELEN, @octetLengthFunc, nil, 'octet_length');
   MakeFD(aBuiltinFuncs[2],  1, FUNC_ENC or SQLITE_FUNC_TYPEOF,  @typeofFunc,      nil, 'typeof');
@@ -68025,6 +68055,9 @@ begin
   registerBuiltinFunctionsDone := True;
   InitBuiltinFuncs;
   InitBuiltinAgg;
+{$ifndef SQLITE_UNTESTABLE}
+  sqlite3InsertBuiltinFuncs(@aTestFuncs, Length(aTestFuncs));
+{$endif}
   sqlite3InsertBuiltinFuncs(@aBuiltinFuncs, Length(aBuiltinFuncs));
   sqlite3InsertBuiltinFuncs(@aBuiltinAgg,   Length(aBuiltinAgg));
   sqlite3PercentileFunctions;  { func.c:3365..3378 — SQLITE_ENABLE_PERCENTILE }

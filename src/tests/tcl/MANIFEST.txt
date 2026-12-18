@@ -668,7 +668,7 @@ tcl-feature	../sqlite3/test/reindex.test
 tcl-feature	../sqlite3/test/reservebytes.test
 tcl-feature	../sqlite3/test/resetdb.test
 tcl-feature	../sqlite3/test/resolver01.test
-tcl-internal	../sqlite3/test/returning1.test
+tcl-feature	../sqlite3/test/returning1.test
 tcl-internal	../sqlite3/test/returningfault.test
 tcl-feature	../sqlite3/test/rollback.test
 tcl-feature	../sqlite3/test/rollback2.test

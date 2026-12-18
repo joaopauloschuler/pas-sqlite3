@@ -148,6 +148,72 @@ begin
   sqlite3_finalize(stmt);
 end;
 
+{$ifndef SQLITE_UNTESTABLE}
+procedure TestInternalAffinity(db: PTsqlite3);
+const
+  SQLITE_TESTCTRL_INTERNAL_FUNCTIONS = 17;
+  listed = 'SELECT count(*) FROM pragma_function_list ' +
+           'WHERE name=''affinity'' AND builtin=1';
+var
+  other: PTsqlite3;
+
+  procedure CheckValue(const sql, expected: AnsiString);
+  var
+    stmt: Pointer;
+    rc: i32;
+  begin
+    rc := sqlite3_prepare_v2(db, PAnsiChar(sql), -1, @stmt, nil);
+    if rc = SQLITE_OK then rc := sqlite3_step(stmt);
+    Expect((rc = SQLITE_ROW) and (AnsiString(sqlite3_column_text(stmt, 0)) = expected),
+      sql + ' -> ' + expected);
+    sqlite3_finalize(stmt);
+  end;
+
+  procedure CheckError(conn: PTsqlite3; const sql, expected: AnsiString);
+  var
+    stmt: Pointer;
+    rc: i32;
+  begin
+    rc := sqlite3_prepare_v2(conn, PAnsiChar(sql), -1, @stmt, nil);
+    Expect((rc = SQLITE_ERROR) and (AnsiString(sqlite3_errmsg(conn)) = expected),
+      sql + ' -> ' + expected);
+    sqlite3_finalize(stmt);
+  end;
+
+begin
+  ExpectEq(sqlite3_exec(db, 'CREATE TABLE a(x); INSERT INTO a VALUES(7)',
+    nil, nil, nil), SQLITE_OK, 'affinity fixture');
+  CheckValue(listed, '0');
+  CheckError(db, 'SELECT affinity(1)', 'no such function: affinity');
+  CheckError(db, 'INSERT INTO a VALUES(affinity(1))', 'no such function: affinity');
+  CheckError(db, 'DELETE FROM a RETURNING affinity(x)', 'no such function: affinity');
+  sqlite3_test_control(SQLITE_TESTCTRL_INTERNAL_FUNCTIONS, db);
+  CheckValue(listed, '1');
+  ExpectEq(sqlite3_open(':memory:', @other), SQLITE_OK, 'second connection');
+  CheckError(other, 'SELECT affinity(1)', 'no such function: affinity');
+  sqlite3_close(other);
+
+  CheckError(db, 'SELECT affinity()', 'wrong number of arguments to function affinity()');
+  CheckError(db, 'SELECT affinity(missing)', 'no such column: missing');
+  { Evaluating abs() would raise integer overflow. }
+  CheckValue('SELECT affinity(abs(-9223372036854775808))', 'none');
+  CheckValue('SELECT affinity(x) FROM a', 'blob');
+  CheckValue('SELECT affinity(rowid) FROM a', 'integer');
+  CheckValue('SELECT affinity(CAST(1 AS TEXT) COLLATE nocase)', 'text');
+  CheckValue('SELECT affinity(CAST(1 AS NUMERIC))', 'numeric');
+  CheckValue('SELECT affinity((SELECT CAST(1 AS REAL)))', 'real');
+  CheckValue('SELECT affinity(x) FROM (SELECT CAST(1 AS INT) x UNION SELECT 2)', 'flexnum');
+  sqlite3_test_control(SQLITE_TESTCTRL_INTERNAL_FUNCTIONS, db);
+  CheckError(db, 'SELECT affinity(1)', 'no such function: affinity');
+  ExpectEq(sqlite3_create_function(db, 'affinity', 1, SQLITE_UTF8, nil,
+    @LastArg, nil, nil), SQLITE_OK, 'override internal function');
+  CheckValue('SELECT affinity(40+2)', '42');
+  sqlite3_test_control(SQLITE_TESTCTRL_INTERNAL_FUNCTIONS, db);
+  CheckValue('SELECT affinity(40+3)', '43');
+  sqlite3_test_control(SQLITE_TESTCTRL_INTERNAL_FUNCTIONS, db);
+end;
+{$endif}
+
 var
   db:  PTsqlite3;
   rc:  i32;
@@ -173,6 +239,9 @@ begin
   ExpectEq(rc, SQLITE_MISUSE, 'T3 create_function bad nArg');
 
   TestFunctionArgs(db);
+{$ifndef SQLITE_UNTESTABLE}
+  TestInternalAffinity(db);
+{$endif}
 
   { Re-registering with v2 + xDestroy: prior call had no destructor. }
   rc := sqlite3_create_function_v2(db, 'myfunc', 1, SQLITE_UTF8, nil,
