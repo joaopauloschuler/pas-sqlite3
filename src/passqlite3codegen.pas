@@ -71699,16 +71699,42 @@ type
                           out-of-range / leftover rawS) → function NULL. }
   end;
 
-function dateIsLeap(y: i32): Boolean; inline;
+{ date.c:306..322 — save the day overflow before computing the Julian day.
+  The "floor" modifier subtracts this many days from the normalized date. }
+procedure computeFloor(var dt: TDateTime2);
 begin
-  Result := ((y mod 4 = 0) and (y mod 100 <> 0)) or (y mod 400 = 0);
+  AssertH((dt.dy >= 0) and (dt.dy <= 31), 'computeFloor: day out of range');
+  AssertH((dt.mo >= 0) and (dt.mo <= 12), 'computeFloor: month out of range');
+  if dt.dy <= 28 then
+    dt.nFloor := 0
+  else if ((1 shl dt.mo) and $15aa) <> 0 then
+    dt.nFloor := 0
+  else if dt.mo <> 2 then
+    dt.nFloor := Ord(dt.dy = 31)
+  else if (dt.yr mod 4 <> 0) or
+          ((dt.yr mod 100 = 0) and (dt.yr mod 400 <> 0)) then
+    dt.nFloor := dt.dy - 28
+  else
+    dt.nFloor := dt.dy - 29;
 end;
 
-function daysInMonth(y, m: i32): i32;
-const DIM: array[1..12] of i32 = (31,28,31,30,31,30,31,31,30,31,30,31);
+{ date.c:986..999,1059..1077 — adjust calendar fields before computing JD.
+  computeYMD in C rejects out-of-range Julian days. Here fromJulianDay
+  has already run, so reject unusable fields before doing calendar math. }
+function shiftCalendar(var dt: TDateTime2; years, months: i32): i32;
+var
+  x: i32;
 begin
-  if (m = 2) and dateIsLeap(y) then Result := 29
-  else Result := DIM[m];
+  if (dt.yr < -4713) or (dt.yr > 9999) or (dt.dy < 1) or (dt.dy > 31)
+     or (dt.mo < 1) or (dt.mo > 12) then Exit(1);
+  Inc(dt.yr, years);
+  Inc(dt.mo, months);
+  if dt.mo > 0 then x := (dt.mo - 1) div 12
+  else x := (dt.mo - 12) div 12;
+  Inc(dt.yr, x);
+  Dec(dt.mo, x * 12);
+  computeFloor(dt);
+  Result := Ord((dt.yr < -4713) or (dt.yr > 9999));
 end;
 
 { toJulianDay — convert Y-M-D h:m:s to Julian Day Number.  Mirrors
@@ -71961,6 +71987,7 @@ begin
   end;
   dt.yr := y; dt.mo := m; dt.dy := d;
   dt.hr := h; dt.mi := mn; dt.s := sec;
+  computeFloor(dt);
   dt.jd := toJulianDay(y, m, d, h, mn, sec);
   if tzMin <> 0 then begin
     { date.c:computeJD — subtract tz minutes from iJD; the YMD/HMS fields
@@ -72111,16 +72138,8 @@ begin
   Result := SQLITE_OK;
 end;
 
-{ applyModifier — Phase 6.10 step 11(i): subset port of parseModifier
-  (date.c:730..1095).  Supports the most common forms:
-    "+N <unit>" / "-N <unit>" where <unit> in
-        {seconds, minutes, hours, days, months, years} (with optional 's')
-    "start of {day, month, year}"
-  Returns True on success; False on parse error / unrecognised modifier.
-  Modifies dt in place — recomputes dt.jd and re-derives YMD via
-  fromJulianDay for sub-day units; for day/month/year units bumps the
-  field directly and normalises with default-ceiling semantics
-  (matching C's computeFloor(nFloor=0)). }
+{ date.c:730..1095 — parseModifier. Where C clears validYMD and validHMS
+  after a change, refresh the cached fields from the Julian day here. }
 function applyModifier(pCtx: Psqlite3_context; z: PAnsiChar; idx: i32;
   var dt: TDateTime2): Boolean;
 var
@@ -72170,23 +72189,17 @@ begin
     Exit;
   end;
 
-  { ceiling — date.c:762..767.  Default day-overflow behaviour: clears
-    nFloor so a subsequent "floor" cannot reach back across the boundary. }
+  { date.c:762..782 — both modifiers normalize the calendar fields.
+    Only "ceiling" clears nFloor. }
   if sqlite3StrICmp(zMod, 'ceiling') = 0 then begin
+    fromJulianDay(dt.jd, dt.yr, dt.mo, dt.dy, dt.hr, dt.mi, dt.s);
     dt.nFloor := 0;
     Result := True; Exit;
   end;
 
-  { floor — date.c:777..782.  Subtract nFloor days (set by the previous
-    +N month / +N year modifier when day-of-month overflowed) so the
-    result clips to the last day of the original target month. }
   if sqlite3StrICmp(zMod, 'floor') = 0 then begin
-    if dt.nFloor <> 0 then begin
-      dt.jd := dt.jd - dt.nFloor;
-      fromJulianDay(dt.jd, dt.yr, dt.mo, dt.dy, dt.hr, dt.mi, dt.s);
-      dt.validJD := True;
-      dt.nFloor := 0;
-    end;
+    dt.jd := dt.jd - dt.nFloor;
+    fromJulianDay(dt.jd, dt.yr, dt.mo, dt.dy, dt.hr, dt.mi, dt.s);
     Result := True; Exit;
   end;
 
@@ -72293,27 +72306,11 @@ begin
              + (Ord(zMod[i+5]) - Ord('0'));     { D }
       if (nUnit >= 12) or (dadd >= 31) then Exit;
       if zMod^ = '-' then begin
-        dt.yr := dt.yr - iVal;
-        dt.mo := dt.mo - nUnit;
-        dadd  := -dadd;
-      end else begin
-        dt.yr := dt.yr + iVal;
-        dt.mo := dt.mo + nUnit;
+        iVal := -iVal;
+        nUnit := -nUnit;
+        dadd := -dadd;
       end;
-      if dt.mo > 0 then iVal := (dt.mo - 1) div 12
-      else iVal := (dt.mo - 12) div 12;
-      dt.yr := dt.yr + iVal;
-      dt.mo := dt.mo - iVal * 12;
-      if dt.dy > daysInMonth(dt.yr, dt.mo) then
-        dt.nFloor := dt.dy - daysInMonth(dt.yr, dt.mo)
-      else
-        dt.nFloor := 0;
-      while dt.dy > daysInMonth(dt.yr, dt.mo) do begin
-        dt.dy := dt.dy - daysInMonth(dt.yr, dt.mo);
-        Inc(dt.mo);
-        if dt.mo > 12 then begin dt.mo := 1; Inc(dt.yr); end;
-      end;
-      if (dt.yr < -4713) or (dt.yr > 9999) then Exit;
+      if shiftCalendar(dt, iVal, nUnit) <> 0 then Exit;
       dt.jd := toJulianDay(dt.yr, dt.mo, dt.dy, dt.hr, dt.mi, dt.s);
       dt.jd := dt.jd + dadd;
       fromJulianDay(dt.jd, dt.yr, dt.mo, dt.dy, dt.hr, dt.mi, dt.s);
@@ -72434,6 +72431,7 @@ begin
 
   rXform := 0.0;  { non-zero only for the month/year arms; gates the
                     fractional-part add (date.c:1067/1078 r-=(int)r; 1083). }
+  dt.nFloor := 0;
   if (nUnit = 6) and (sqlite3_strnicmp(unit_, 'second', 6) = 0) then begin
     dt.jd := dt.jd + r/86400.0;
     fromJulianDay(dt.jd, dt.yr, dt.mo, dt.dy, dt.hr, dt.mi, dt.s);
@@ -72444,49 +72442,28 @@ begin
     dt.jd := dt.jd + r/24.0;
     fromJulianDay(dt.jd, dt.yr, dt.mo, dt.dy, dt.hr, dt.mi, dt.s);
   end else if (nUnit = 3) and (sqlite3_strnicmp(unit_, 'day', 3) = 0) then begin
-    if r = iVal then
-      dt.dy := dt.dy + iVal
-    else begin
-      dt.jd := dt.jd + r;
-      fromJulianDay(dt.jd, dt.yr, dt.mo, dt.dy, dt.hr, dt.mi, dt.s);
-    end;
+    if Abs(r) >= 5373485.0 then Exit;
+    dt.jd := dt.jd + r;
+    fromJulianDay(dt.jd, dt.yr, dt.mo, dt.dy, dt.hr, dt.mi, dt.s);
   end else if (nUnit = 5) and (sqlite3_strnicmp(unit_, 'month', 5) = 0) then begin
     { date.c:677 aXformType[4] rXform=2592000.0 (seconds per "month"). }
-    dt.mo := dt.mo + iVal;
+    if Abs(r) >= 176546.0 then Exit;
+    if shiftCalendar(dt, 0, iVal) <> 0 then Exit;
     rXform := 2592000.0;
   end else if (nUnit = 4) and (sqlite3_strnicmp(unit_, 'year', 4) = 0) then begin
     { date.c:678 aXformType[5] rXform=31536000.0 (seconds per "year"). }
-    dt.yr := dt.yr + iVal;
+    if Abs(r) >= 14713.0 then Exit;
+    if shiftCalendar(dt, iVal, 0) <> 0 then Exit;
     rXform := 31536000.0;
   end else
     Exit;
 
-  while dt.mo > 12 do begin Inc(dt.yr); Dec(dt.mo, 12); end;
-  while dt.mo < 1  do begin Dec(dt.yr); Inc(dt.mo, 12); end;
-  { Capture day-of-month overflow into nFloor before the rollover loop;
-    a subsequent "floor" modifier rolls those days back to clip to the
-    last day of the original target month (date.c:computeFloor +
-    floor arm at date.c:777..782). }
-  if dt.dy > daysInMonth(dt.yr, dt.mo) then
-    dt.nFloor := dt.dy - daysInMonth(dt.yr, dt.mo)
-  else
-    dt.nFloor := 0;
-  while dt.dy > daysInMonth(dt.yr, dt.mo) do begin
-    dt.dy := dt.dy - daysInMonth(dt.yr, dt.mo);
-    Inc(dt.mo);
-    if dt.mo > 12 then begin dt.mo := 1; Inc(dt.yr); end;
-  end;
-  while dt.dy < 1 do begin
-    Dec(dt.mo);
-    if dt.mo < 1 then begin dt.mo := 12; Dec(dt.yr); end;
-    dt.dy := dt.dy + daysInMonth(dt.yr, dt.mo);
-  end;
-  dt.jd := toJulianDay(dt.yr, dt.mo, dt.dy, dt.hr, dt.mi, dt.s);
   { date.c:1067/1078/1083 — for "month"/"year" the integer part has been
     applied above (via iVal); add the fractional remainder as scaled seconds.
     rRounder = r<0 ? -0.5 : +0.5 ms.  e.g. "1.5 months" -> +1 month then
     +0.5*2592000 s = +15 days, giving 2003-10-22 -> 2003-12-07. }
   if rXform <> 0.0 then begin
+    dt.jd := toJulianDay(dt.yr, dt.mo, dt.dy, dt.hr, dt.mi, dt.s);
     { C works in integer milliseconds: iJD += (i64)(rFrac*1000*rXform+rRounder).
       Mirror that: truncate the ms add toward zero, then fold into the JD. }
     if r < 0.0 then
