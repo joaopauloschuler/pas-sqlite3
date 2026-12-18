@@ -16,6 +16,7 @@
 # POSIX sh only -- no bashisms.
 
 set -eu
+export LC_ALL=C
 
 SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 OUT="$SCRIPT_DIR/MANIFEST.txt"
@@ -30,6 +31,13 @@ fi
 
 # Resolve to a clean absolute path so MANIFEST entries are stable.
 TEST_DIR=$(CDPATH= cd -- "$TEST_DIR" && pwd)
+
+# When SQLite ships its Fossil manifest, restrict the scan to upstream
+# tests. Local debugging scripts in a sibling build can also end in .test.
+upstream=
+if [ -f "$TEST_DIR/../manifest" ]; then
+    upstream=$(awk '$1 == "F" && $2 ~ /^test\/[^/]*\.test$/ { printf "|%s|", $2 }' "$TEST_DIR/../manifest")
+fi
 
 # Internal-API markers. A file matching ANY of these is tcl-internal.
 # Note: the *_common.tcl source-lines are flagged because those harnesses
@@ -56,8 +64,12 @@ n_feature=0
 # Use a glob; if no matches, the loop body sees a literal pattern -- guard.
 for f in "$TEST_DIR"/*.test; do
     [ -f "$f" ] || continue
+    base=${f##*/}
+    case "$upstream" in
+        ''|*"|test/$base|"*) ;;
+        *) continue ;;
+    esac
     n_total=$((n_total + 1))
-    base=$(basename "$f")
 
     tag="tcl-feature"
 
@@ -82,6 +94,12 @@ for f in "$TEST_DIR"/*.test; do
         tag="tcl-internal"
     fi
 
+    # 9.4.divbug.94.date: the bridge now implements the only private
+    # hook used here (SQLITE_TESTCTRL_LOCALTIME_FAULT).
+    if [ "$base" = date.test ]; then
+        tag="tcl-feature"
+    fi
+
     case "$tag" in
         tcl-internal) n_internal=$((n_internal + 1)) ;;
         tcl-perf)     n_perf=$((n_perf + 1)) ;;
@@ -93,8 +111,15 @@ for f in "$TEST_DIR"/*.test; do
     printf '%s\t../sqlite3/test/%s\n' "$tag" "$base" >> "$OUT"
 done
 
+# 9.4.2.u.1: keep the local port of hook.test's preupdate section.
+if [ -f "$SCRIPT_DIR/preupdate.test" ]; then
+    printf 'tcl-feature\tsrc/tests/tcl/preupdate.test\n' >> "$OUT"
+    n_total=$((n_total + 1))
+    n_feature=$((n_feature + 1))
+fi
+
 {
-    echo "inventory.sh: scanned $n_total .test files under $TEST_DIR"
+    echo "inventory.sh: $n_total .test files from $TEST_DIR and local tests"
     echo "  tcl-internal : $n_internal"
     echo "  tcl-perf     : $n_perf"
     echo "  tcl-feature  : $n_feature"
