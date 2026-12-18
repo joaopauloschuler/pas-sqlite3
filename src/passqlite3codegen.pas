@@ -27282,6 +27282,23 @@ begin
   Result := notReady;
 end;
 
+{ where.c:6951..6955. The scalar no-FROM shortcut and the aggregate
+  scan both describe a single constant row under the current EQP parent.
+  Multi-row VALUES emits one SCAN for the whole coroutine. }
+procedure explainConstantRow(pParse: PParse; p: PSelect);
+var
+  v: PVdbe;
+begin
+  if (p = nil) or ((p^.selFlags and SF_MultiValue) <> 0)
+     or (pParse^.nMultiValueSuppress <> 0) then Exit;
+  v := sqlite3GetVdbe(pParse);
+  if v = nil then Exit;
+  sqlite3VdbeAddOp4(v, OP_Explain, sqlite3VdbeCurrentAddr(v),
+                    pParse^.addrExplain, 0,
+                    sqlite3MPrintf(pParse^.db, 'SCAN CONSTANT ROW', []),
+                    P4_DYNAMIC);
+end;
+
 { Phase 6.9-bis step 11g.2.b — productive sqlite3WhereBegin prologue.
 
   Faithful port of where.c:6828..6993 — every line up to (but not including)
@@ -27516,9 +27533,7 @@ begin
     if ((wctrlFlags and WHERE_WANT_DISTINCT) <> 0)
        and OptimizationEnabled(db, SQLITE_DistinctOpt) then
       pWInfo^.eDistinct := WHERE_DISTINCT_UNIQUE;
-    { ExplainQueryPlan("SCAN CONSTANT ROW") deferred — the explain-query-
-      plan helper macro is still stubbed in this codebase and the corpus
-      under test does not exercise EXPLAIN QUERY PLAN. }
+    explainConstantRow(pParse, pSelect);
   end
   else
   begin
@@ -38659,27 +38674,7 @@ begin
     if ((p^.selFlags and SF_MultiValue) <> 0)
        and (pDest^.eDest = SRT_Coroutine) then
       pParse^.nMem := pParse^.nMem + 3;
-    { Skip OP_Explain when this Select is the body of a multi-row VALUES
-      coroutine (SF_MultiValue set by sqlite3MultiValues recursion).  C
-      mirrors the suppression — multiSelectValues emits a single SCAN
-      Explain at the consumer level, not inside each coroutine body. }
-    if ((p^.selFlags and SF_MultiValue) = 0)
-       and (pParse^.nMultiValueSuppress = 0) then
-      { 7.4b.1 — match the C oracle's narrator on no-FROM SELECT.  C
-        runs sqlite3WhereBegin even for an empty FROM clause and emits
-        ExplainQueryPlan(("SCAN CONSTANT ROW")) at where.c:6954.  The
-        Pascal no-FROM fast path bypasses WhereBegin entirely, so we
-        emit the p4 narrator inline. }
-      { p2 = pParse^.addrExplain — the parent EQP node so this SCAN nests
-        under the enclosing SETUP / MATERIALIZE / CO-ROUTINE narrator
-        (matches ExplainQueryPlan's use of Parse.addrExplain, vdbeaux.c:534).
-        Hardcoding 0 here forced the row to the top level, e.g. under a
-        recursive-CTE SETUP node it appeared as a sibling (with3-5.1 /
-        with3-3.x). }
-      sqlite3VdbeAddOp4(v, OP_Explain, sqlite3VdbeCurrentAddr(v),
-                        pParse^.addrExplain, 0,
-                        sqlite3MPrintf(pParse^.db, 'SCAN CONSTANT ROW', []),
-                        P4_DYNAMIC);
+    explainConstantRow(pParse, p);
     { WHERE — bypass body when pWhere is false (mirrors WhereBegin's
       false-WHERE-term-bypass). }
     if p^.pWhere <> nil then
@@ -38795,129 +38790,6 @@ begin
       sqlite3VdbeResolveLabel(v, addrEndNoFrom);
     if pParse^.nErr <> 0 then Result := SQLITE_ERROR else Result := SQLITE_OK;
     Exit;
-  end;
-
-  { Aggregate-no-FROM arm — `SELECT count(*)` / `SELECT sum(5)` and similar.
-    SF_Aggregate set, no source.  No WhereBegin/End needed; the implicit
-    "single row" iterates exactly once.  Emit reset / AggStep / AggFinal
-    / ResultRow.  See 6.10 step 12(f). }
-  if ((p^.pSrc = nil) or (p^.pSrc^.nSrc = 0))
-     and ((p^.selFlags and SF_Aggregate) <> 0)
-     and ((p^.selFlags and SF_Distinct) = 0)
-     and (p^.pGroupBy = nil) and (p^.pHaving = nil)
-     and (p^.pWin     = nil) and (p^.pOrderBy = nil)
-     and (p^.pEList <> nil) and (p^.pEList^.nExpr >= 1)
-     and ((pDest^.eDest = SRT_Output) or (pDest^.eDest = SRT_Mem)
-          or (pDest^.eDest = SRT_EphemTab) or (pDest^.eDest = SRT_Table)
-          or (pDest^.eDest = SRT_Coroutine) or (pDest^.eDest = SRT_Set))
-  then
-  begin
-    v := sqlite3GetVdbe(pParse);
-    if v = nil then begin Result := SQLITE_NOMEM; Exit; end;
-
-    pAggI2 := PAggInfo(sqlite3DbMallocZero(pParse^.db, SizeOf(TAggInfo)));
-    if pAggI2 = nil then begin Result := SQLITE_NOMEM; Exit; end;
-    sqlite3ParserAddCleanup(pParse, @agginfoFreeCleanup, pAggI2);
-    pAggI2^.selId    := p^.selId;
-    pAggI2^.pGroupBy := nil;
-
-    FillChar(sNCAgg, SizeOf(sNCAgg), 0);
-    sNCAgg.pParse        := pParse;
-    sNCAgg.pSrcList      := p^.pSrc;
-    sNCAgg.uNC.pAggInfo  := pAggI2;
-    sNCAgg.ncFlags       := NC_UAggInfo;
-
-    markAggregateInExprList(pParse, p^.pEList);
-    sqlite3ExprAnalyzeAggList(@sNCAgg, p^.pEList);
-    pAggI2^.nAccumulator := pAggI2^.nColumn;
-    analyzeAggFuncArgs(pAggI2, @sNCAgg);
-
-    canUseAgg := True;
-    for jAgg := 0 to pAggI2^.nFunc - 1 do
-    begin
-      pAggFunc := @pAggI2^.aFunc[jAgg];
-      if pAggFunc^.iDistinct >= 0 then begin canUseAgg := False; break; end;
-      if ((pAggFunc^.pFExpr^.flags and EP_WinFunc) <> 0)
-         and ((pAggFunc^.pFExpr^.y.pWin = nil)
-              or (pAggFunc^.pFExpr^.y.pWin^.eFrmType <> TK_FILTER))
-      then begin canUseAgg := False; break; end;
-      { NEEDCOLL (min/max) aggregates are fine here: updateAccumulatorSimple
-        emits the OP_CollSeq before OP_AggStep (codegen.pas:34834), and with
-        no FROM source nAccumulator is 0 so its regHit gating is inert.
-        Mirrors C's general no-GROUP-BY path (select.c:8856), which runs the
-        same updateAccumulator over the dummy single-row loop. }
-    end;
-    if canUseAgg and (pAggI2^.nAccumulator > 0) then canUseAgg := False;
-
-    if canUseAgg and (pParse^.nErr = 0) then
-    begin
-      sqlite3GenerateColumnNames(pParse, p);
-      assignAggregateRegisters(pParse, pAggI2);
-      resetAccumulatorSimple(pParse, pAggI2);
-      { Honour the WHERE clause — C's no-FROM aggregate still runs through
-        sqlite3WhereBegin over a dummy single-row loop, where pWhere guards
-        the body (select.c:8872).  `SELECT count(*) WHERE 0` must skip the
-        AggStep so count stays 0 (e_select-1.1.5). }
-      if p^.pWhere <> nil then
-      begin
-        addrSkip := sqlite3VdbeMakeLabel(pParse);
-        sqlite3ExprIfFalse(pParse, p^.pWhere, addrSkip, SQLITE_JUMPIFNULL);
-        updateAccumulatorSimple(pParse, pAggI2);
-        sqlite3VdbeResolveLabel(v, addrSkip);
-      end
-      else
-        updateAccumulatorSimple(pParse, pAggI2);
-      finalizeAggFunctionsSimple(pParse, pAggI2);
-
-      nResultCol     := p^.pEList^.nExpr;
-      pDest^.nSdst   := nResultCol;
-      if pDest^.iSdst = 0 then
-      begin
-        pDest^.iSdst := pParse^.nMem + 1;
-        pParse^.nMem := pParse^.nMem + nResultCol;
-      end;
-      items := ExprListItems(p^.pEList);
-      for i := 0 to nResultCol - 1 do
-      begin
-        r1 := sqlite3ExprCodeTarget(pParse, items[i].pExpr, pDest^.iSdst + i);
-        if r1 <> pDest^.iSdst + i then
-          sqlite3VdbeAddOp2(v, OP_Copy, r1, pDest^.iSdst + i);
-      end;
-      { Single-row dispatch by destination.  An aggregate with no GROUP BY
-        over an implicit (no-FROM) single row always produces exactly one
-        result row.  When this Select is materialised as a FROM-subquery /
-        IN-RHS / coroutine the eDest is SRT_EphemTab / SRT_Table /
-        SRT_Coroutine / SRT_Set rather than SRT_Output; emit the row the
-        same way selectInnerLoop's destination arms do (select.c:1349..1416),
-        otherwise the row is computed but never handed to the consumer and
-        the subquery yields zero rows. }
-      if pDest^.eDest = SRT_Output then
-        sqlite3VdbeAddOp2(v, OP_ResultRow, pDest^.iSdst, nResultCol)
-      else if pDest^.eDest = SRT_Coroutine then
-        sqlite3VdbeAddOp1(v, OP_Yield, pDest^.iSDParm)
-      else if pDest^.eDest = SRT_Set then
-      begin
-        r1 := sqlite3GetTempReg(pParse);
-        sqlite3VdbeAddOp4(v, OP_MakeRecord, pDest^.iSdst, nResultCol, r1,
-                          pDest^.zAffSdst, nResultCol);
-        sqlite3VdbeAddOp4Int(v, OP_IdxInsert, pDest^.iSDParm, r1,
-                             pDest^.iSdst, nResultCol);
-        sqlite3ReleaseTempReg(pParse, r1);
-      end
-      else if (pDest^.eDest = SRT_EphemTab) or (pDest^.eDest = SRT_Table) then
-      begin
-        r1 := sqlite3GetTempReg(pParse);
-        r2 := sqlite3GetTempReg(pParse);
-        sqlite3VdbeAddOp3(v, OP_MakeRecord, pDest^.iSdst, nResultCol, r1);
-        sqlite3VdbeAddOp2(v, OP_NewRowid,   pDest^.iSDParm, r2);
-        sqlite3VdbeAddOp3(v, OP_Insert,     pDest^.iSDParm, r1, r2);
-        sqlite3VdbeChangeP5(v, OPFLAG_APPEND);
-        sqlite3ReleaseTempReg(pParse, r2);
-        sqlite3ReleaseTempReg(pParse, r1);
-      end;
-      if pParse^.nErr <> 0 then Result := SQLITE_ERROR else Result := SQLITE_OK;
-      Exit;
-    end;
   end;
 
   { GROUP BY aggregate path — select.c:8454..8669 (groupBySort=1 only).
@@ -39987,9 +39859,10 @@ begin
     when pWin is set so control reaches sqlite3WindowRewrite. }
   if (p^.pSrc = nil) and (p^.pWin = nil) then
     begin Result := SQLITE_OK; Exit; end;
-  { Multi-table join gate: nSrc>=1.  3+ table gate lifted 2026-05-08;
-    sqlite3WhereBegin handles arbitrary nLevel via the multi-loop driver. }
-  if (p^.pSrc <> nil) and (p^.pSrc^.nSrc < 1) and (p^.pWin = nil) then
+  { Without FROM, aggregates still use the no-GROUP-BY path below.
+    sqlite3WhereBegin treats the empty source list as one implicit row. }
+  if (p^.pSrc <> nil) and (p^.pSrc^.nSrc = 0) and (p^.pWin = nil)
+     and ((p^.selFlags and SF_Aggregate) = 0) then
     begin Result := SQLITE_OK; Exit; end;
   if p^.pEList = nil then begin Result := SQLITE_OK; Exit; end;
   if p^.pEList^.nExpr < 1 then begin Result := SQLITE_OK; Exit; end;
@@ -40769,18 +40642,14 @@ begin
     end;
   end;
 
-  { Aggregate-no-GROUP-BY general path — select.c:8819..8893.  Single-
-    table aggregate with no GROUP BY / HAVING / DISTINCT / Compound /
-    Window, single-table FROM that is an ordinary base table.  Honours
-    pWhere via sqlite3WhereBegin.  DISTINCT-arg / ORDER-BY-in-arg /
-    FILTER / NEEDCOLL aggregates re-enter the early-exit gate below
-    (i.e. fall back to the pre-agg 3-op stub) — they need extra ephem
-    table / collation plumbing not yet ported. }
+  { Aggregate without GROUP BY (select.c:8819..8898).  This also handles
+    an empty FROM list. WHERE filters input to the accumulator, then
+    HAVING and LIMIT/OFFSET filter the single finalized row. }
   if ((p^.selFlags and SF_Aggregate) <> 0)
      and ((p^.selFlags and SF_Distinct) = 0)
      and (p^.pGroupBy = nil)
      and (p^.pWin     = nil)
-     and (p^.pSrc <> nil) and (p^.pSrc^.nSrc >= 1)
+     and (p^.pSrc <> nil)
      and (p^.pEList <> nil) and (p^.pEList^.nExpr >= 1)
      and ((pDest^.eDest = SRT_Output) or (pDest^.eDest = SRT_Mem)
           or (pDest^.eDest = SRT_Exists)
@@ -40895,7 +40764,10 @@ begin
         then begin canUseAgg := False; break; end;
       end;
     end;
-    pTab := pItem^.pSTab;  { restore for downstream pTab uses }
+    if p^.pSrc^.nSrc = 0 then
+      pTab := nil
+    else
+      pTab := pItem^.pSTab;  { restore the first source }
     if canUseAgg then
     begin
       v := sqlite3GetVdbe(pParse);
@@ -40972,8 +40844,17 @@ begin
       if canUseAgg and (pParse^.nErr = 0) then
       begin
         sqlite3GenerateColumnNames(pParse, p);
-        iDb := sqlite3SchemaToIndex(pParse^.db, pTab^.pSchema);
-        if iDb >= 0 then sqlite3CodeVerifySchema(pParse, iDb);
+        if pTab <> nil then
+        begin
+          iDb := sqlite3SchemaToIndex(pParse^.db, pTab^.pSchema);
+          if iDb >= 0 then sqlite3CodeVerifySchema(pParse, iDb);
+        end;
+
+        { Compute LIMIT/OFFSET before allocating aggregate registers.
+          A zero limit jumps over the entire scan (select.c:8239..8245). }
+        addrLimitEnd := sqlite3VdbeMakeLabel(pParse);
+        if p^.pLimit <> nil then
+          computeLimitRegisters(pParse, p, addrLimitEnd);
 
         { regAcc — "have we populated bare accumulator columns yet" flag.
           Mirrors select.c:8836..8848.  Allocate only when there is at
@@ -41007,20 +40888,6 @@ begin
 
         assignAggregateRegisters(pParse, pAggI2);
         resetAccumulatorSimple(pParse, pAggI2);
-
-        { Set the limiter — select.c:8239..8245 (tag-select-0650).  The
-          single aggregate result row is emitted below straight to pDest
-          (the Pas port hand-rolls selectInnerLoop's output here); without
-          computeLimitRegisters + the codeOffset / OP_DecrJumpZero gates
-          in that output block, LIMIT / OFFSET on a no-GROUP-BY aggregate
-          (incl. the min/max single-row optimisation) is silently ignored
-          — e.g. `SELECT max(a) FROM t LIMIT 0` wrongly returned a row
-          (minmax2-6.4/6.6/6.7).  computeLimitRegisters is idempotent
-          (no-op once p^.iLimit is set) and emits OP_Goto addrLimitEnd for
-          a constant LIMIT 0, skipping the whole scan, matching C. }
-        addrLimitEnd := sqlite3VdbeMakeLabel(pParse);
-        if p^.pLimit <> nil then
-          computeLimitRegisters(pParse, p, addrLimitEnd);
 
         if isVtabAgg then
         begin

@@ -132,6 +132,33 @@ begin
   ExpectError('T10 HAVING on non-aggregate, no GROUP BY',
               'SELECT grp FROM g HAVING grp = ''a''');
 
+  { 9.4.divbug.97.d — without FROM, WHERE filters the implicit input
+    row and HAVING filters the finalized aggregate result. }
+  RjExpect(db, 'T11 HAVING accepts the aggregate row',
+           'SELECT count(*) HAVING count(*)=1', '1', failures);
+  RjExpect(db, 'T12 false HAVING rejects the row',
+           'SELECT count(*) HAVING count(*)=0', '', failures);
+  RjExpect(db, 'T13 NULL HAVING rejects the row',
+           'SELECT count(*) HAVING NULL', '', failures);
+  RjExpect(db, 'T14 HAVING reads the alias after WHERE rejects the input',
+           'SELECT count(*) AS z WHERE 0 HAVING z=0', '0', failures);
+  RjExpect(db, 'T15 aggregate used only in HAVING',
+           'SELECT sum(3) HAVING count(*)=1 LIMIT 1', '3', failures);
+  RjExpect(db, 'T16 LIMIT 0 suppresses the aggregate row',
+           'SELECT count(*) HAVING 1 LIMIT 0', '', failures);
+  RjExpect(db, 'T17 OFFSET skips the aggregate row',
+           'SELECT count(*) HAVING 1 LIMIT 1 OFFSET 1', '', failures);
+  RjExpect(db, 'T18 scalar subqueries with and without a result',
+           'SELECT (SELECT count(*) AS z HAVING z=1), ' +
+           '(SELECT count(*) HAVING count(*)=0)', '1|NULL', failures);
+  RjExpect(db, 'T19 EXISTS tests the filtered aggregate row',
+           'SELECT EXISTS(SELECT count(*) HAVING 1), ' +
+           'EXISTS(SELECT count(*) HAVING NULL)', '1|0', failures);
+  RjRunDdl(db, 'CREATE TABLE dst(v)');
+  RjRunDdl(db, 'INSERT INTO dst SELECT count(*) HAVING count(*)=1');
+  RjExpect(db, 'T20 INSERT receives the aggregate row',
+           'SELECT count(*),sum(v) FROM dst', '1|1', failures);
+
   sqlite3_close(db);
 
   if failures = 0 then begin
