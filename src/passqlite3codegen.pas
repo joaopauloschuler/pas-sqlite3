@@ -71688,6 +71688,7 @@ type
     validJD: Boolean;
     jd: Double;  { Julian Day Number }
     nFloor: i32; { day-overflow accumulator for "floor" modifier (date.c) }
+    isUtc, isLocal: u8; { known time basis for the "utc"/"localtime" modifiers }
     useSubsec: Boolean; { "subsec" / "subsecond" modifier flag (date.c) }
     rawS: Boolean;      { date.c rawS — raw numeric input pending interpretation
                           (julian day vs unix epoch).  Set by setRawDateNumber
@@ -71853,6 +71854,7 @@ var
     else if c = '+' then sgn := 1
     else if (c = 'Z') or (c = 'z') then begin
       Inc(pos);
+      dt.isUtc := 1;
       while (pos <= Length(s)) and (s[pos] = ' ') do Inc(pos);
       Result := pos > Length(s);
       Exit;
@@ -71866,6 +71868,7 @@ var
     nMn := getN(pos+3, 2); if (nMn < 0) or (nMn > 59) then Exit;
     pos := pos + 5;
     tzMin := sgn * (nMn + nHr * 60);
+    if tzMin = 0 then dt.isUtc := 1;
     while (pos <= Length(s)) and (s[pos] = ' ') do Inc(pos);
     Result := pos > Length(s);
   end;
@@ -71875,11 +71878,7 @@ begin
   if zStr = nil then Exit;
   s := AnsiString(zStr);
   h := 0; mn := 0; sec := 0.0;
-  dt.nFloor := 0;
-  dt.useSubsec := False;
-  dt.rawS := False;
-  dt.rawSec := 0.0;
-  dt.isError := False;
+  FillChar(dt, SizeOf(dt), 0);
   { date.c:430 parseDateOrTime — `now` keyword: setDateTimeToCurrent.  C gates
     this on `&& sqlite3NotPureFunc(context)`: if the func was coded as
     OP_PureFunc (used inside a CHECK/gencol/index expression), NotPureFunc
@@ -71893,6 +71892,7 @@ begin
   begin
     if sqlite3NotPureFunc(pCtx) = 0 then begin Result := False; Exit; end;
     rJD := currentJD;
+    dt.isUtc := 1;
     fromJulianDay(rJD, dt.yr, dt.mo, dt.dy, dt.hr, dt.mi, dt.s);
     dt.jd := rJD;
     dt.validJD := True;
@@ -71967,6 +71967,7 @@ begin
       are conceptually invalidated and re-derived in UTC. }
     dt.jd := dt.jd - Double(tzMin) / 1440.0;
     fromJulianDay(dt.jd, dt.yr, dt.mo, dt.dy, dt.hr, dt.mi, dt.s);
+    dt.isUtc := 1;
   end;
   dt.validJD := True;
   Result := True;
@@ -72015,70 +72016,74 @@ type
 function libc_localtime_r(t: PCTime_t; tm: PCTm): PCTm;
   cdecl; external 'c' name 'localtime_r';
 
+{ date.c:558..601 — HAVE_LOCALTIME_R branch. }
+function osLocaltime(t: PCTime_t; pTm: PCTm): i32;
+begin
+{$ifndef SQLITE_UNTESTABLE}
+  if sqlite3GlobalConfig.bLocaltimeFault <> 0 then begin
+    if Assigned(sqlite3GlobalConfig.xAltLocaltime) then
+      Exit(sqlite3GlobalConfig.xAltLocaltime(t, pTm));
+    Exit(1);
+  end;
+{$endif}
+  Result := Ord(libc_localtime_r(t, pTm) = nil);
+end;
+
 { toLocaltime — port of date.c:608..656.  Assumes dt holds a UTC instant;
   on return dt holds the corresponding localtime YMD/HMS.  Uses the
   C-style year-substitution trick when the year is outside 1970..2037
   so that libc localtime_r() never sees an out-of-range time_t. }
-function toLocaltimeDT(var dt: TDateTime2): Boolean;
+function toLocaltimeDT(var dt: TDateTime2; pCtx: Psqlite3_context): i32;
 var
-  iMs: Int64;        { ms since unix epoch }
+  iJD: i64;
   t: cint64;
   tm: TCTm;
   iYearDiff: i32;
-  yr, mo, dy, hr, mi: i32;
-  ss: Double;
-  jdSub: Double;
-  msPart: Int64;
+  x: TDateTime2;
 begin
-  Result := False;
   if not dt.validJD then begin
     dt.jd := toJulianDay(dt.yr, dt.mo, dt.dy, dt.hr, dt.mi, dt.s);
     dt.validJD := True;
   end;
-  { Convert JD → unix-epoch milliseconds.  JD 2440587.5 = 1970-01-01 00:00 UTC. }
-  iMs := Round((dt.jd - Double(2440587.5)) * Double(86400000.0));
-  { Recompute YMD from JD before the range check, since callers may pass a
-    JD-only DateTime (e.g. the toUtcDT iteration zeroes YMD and only sets jd). }
-  fromJulianDay(dt.jd, dt.yr, dt.mo, dt.dy, dt.hr, dt.mi, dt.s);
-  if (dt.yr < 1970) or (dt.yr > 2037) then begin
+  iJD := Round(dt.jd * 86400000.0);
+  if (iJD < 210866760000000) or (iJD > 213014145600000) then begin
     { year out of range; substitute an equivalent year per date.c:626..634 }
-    yr := dt.yr; mo := dt.mo; dy := dt.dy;
-    hr := dt.hr; mi := dt.mi; ss := dt.s;
-    iYearDiff := (2000 + (yr mod 4)) - yr;
-    yr := yr + iYearDiff;
-    jdSub := toJulianDay(yr, mo, dy, hr, mi, ss);
-    iMs := Round((jdSub - Double(2440587.5)) * Double(86400000.0));
-    t := cint64(iMs div 1000);
+    x := dt;
+    fromJulianDay(x.jd, x.yr, x.mo, x.dy, x.hr, x.mi, x.s);
+    iYearDiff := (2000 + (x.yr mod 4)) - x.yr;
+    Inc(x.yr, iYearDiff);
+    x.jd := toJulianDay(x.yr, x.mo, x.dy, x.hr, x.mi, x.s);
+    t := Round(x.jd * 86400000.0) div 1000 - 210866760000;
   end else begin
     iYearDiff := 0;
-    t := cint64(iMs div 1000);
+    t := iJD div 1000 - 210866760000;
   end;
   FillChar(tm, SizeOf(tm), 0);
-  if libc_localtime_r(@t, @tm) = nil then Exit;
+  if osLocaltime(@t, @tm) <> 0 then begin
+    sqlite3_result_error(pCtx, 'local time unavailable', -1);
+    Exit(SQLITE_ERROR);
+  end;
   dt.yr := tm.tm_year + 1900 - iYearDiff;
   dt.mo := tm.tm_mon + 1;
   dt.dy := tm.tm_mday;
   dt.hr := tm.tm_hour;
   dt.mi := tm.tm_min;
-  msPart := iMs mod Int64(1000);
-  if msPart < 0 then msPart := msPart + 1000;
-  dt.s  := tm.tm_sec + msPart * 0.001;
-  dt.validJD := False;
+  dt.s := tm.tm_sec + (iJD mod 1000) * 0.001;
   dt.jd := toJulianDay(dt.yr, dt.mo, dt.dy, dt.hr, dt.mi, dt.s);
   dt.validJD := True;
   dt.rawS := False;
-  Result := True;
+  dt.isError := False;
+  Result := SQLITE_OK;
 end;
 
 { toUtcDT — port of date.c:837..865 'utc' arm.  Assumes dt holds a local
   time; on return dt holds the UTC equivalent. }
-function toUtcDT(var dt: TDateTime2): Boolean;
+function toUtcDT(var dt: TDateTime2; pCtx: Psqlite3_context): i32;
 var
   iOrig, iGuess, iErr: Int64;
   cnt: i32;
   nx: TDateTime2;
 begin
-  Result := False;
   if not dt.validJD then begin
     dt.jd := toJulianDay(dt.yr, dt.mo, dt.dy, dt.hr, dt.mi, dt.s);
     dt.validJD := True;
@@ -72093,15 +72098,17 @@ begin
     iGuess := iGuess - iErr;
     nx.jd := Double(2440587.5) + Double(iGuess) / Double(86400000.0);
     nx.validJD := True;
-    if not toLocaltimeDT(nx) then Exit;
+    Result := toLocaltimeDT(nx, pCtx);
+    if Result <> SQLITE_OK then Exit;
     iErr := Round((nx.jd - Double(2440587.5)) * Double(86400000.0)) - iOrig;
     Inc(cnt);
   until (iErr = 0) or (cnt > 3);
   FillChar(dt, SizeOf(dt), 0);
   dt.jd := Double(2440587.5) + Double(iGuess) / Double(86400000.0);
   dt.validJD := True;
+  dt.isUtc := 1;
   fromJulianDay(dt.jd, dt.yr, dt.mo, dt.dy, dt.hr, dt.mi, dt.s);
-  Result := True;
+  Result := SQLITE_OK;
 end;
 
 { applyModifier — Phase 6.10 step 11(i): subset port of parseModifier
@@ -72239,7 +72246,9 @@ begin
     rc at its error default → modifier fails (Result stays False). }
   if sqlite3StrICmp(zMod, 'localtime') = 0 then begin
     if sqlite3NotPureFunc(pCtx) = 0 then begin Result := False; Exit; end;
-    Result := toLocaltimeDT(dt);
+    Result := (dt.isLocal <> 0) or (toLocaltimeDT(dt, pCtx) = SQLITE_OK);
+    dt.isUtc := 0;
+    dt.isLocal := 1;
     Exit;
   end;
 
@@ -72248,7 +72257,7 @@ begin
     Same NotPureFunc gate as localtime (date.c:837). }
   if sqlite3StrICmp(zMod, 'utc') = 0 then begin
     if sqlite3NotPureFunc(pCtx) = 0 then begin Result := False; Exit; end;
-    Result := toUtcDT(dt);
+    Result := (dt.isUtc <> 0) or (toUtcDT(dt, pCtx) = SQLITE_OK);
     Exit;
   end;
 

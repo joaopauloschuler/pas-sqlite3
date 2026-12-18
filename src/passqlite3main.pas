@@ -541,6 +541,7 @@ function sqlite3_test_control(op: i32; db: PTsqlite3): i32; cdecl; overload;
 function sqlite3_test_control(op: i32; db: PTsqlite3; a: i32): i32; cdecl; overload;
 function sqlite3_test_control(op: i32; db: PTsqlite3; pN: Pi32): i32; cdecl; overload;
 function sqlite3_test_control(op: i32; mode: i32; pVal: Pu32): i32; cdecl; overload;
+function sqlite3_test_control(op: i32; mode: i32; xAlt: Tsqlite3Localtime): i32; cdecl; overload;
 function sqlite3_test_control(op: i32; pVal: Pi32): i32; cdecl; overload;
 function sqlite3_test_control(op: i32; db: PTsqlite3; zDbName: PAnsiChar;
                               mode: i32; tnum: i32): i32; cdecl; overload;
@@ -5569,11 +5570,13 @@ begin
       if (db <> nil) and (pPtr32i <> nil) then pPtr32i^ := i32(db^.dbOptFlags);
     end;
 
-    { main.c:4499 — LOCALTIME_FAULT(int onoff[, xAlt]).  We ignore the
-      xAlt callback (test-only). }
+    { main.c:4499 — LOCALTIME_FAULT(int onoff[, xAlt]). }
     SQLITE_TESTCTRL_LOCALTIME_FAULT_OP: begin
       sqlite3GlobalConfig.bLocaltimeFault := iArg1;
-      sqlite3GlobalConfig.xAltLocaltime := nil;
+      if iArg1 = 2 then
+        sqlite3GlobalConfig.xAltLocaltime := Tsqlite3Localtime(pArg2)
+      else
+        sqlite3GlobalConfig.xAltLocaltime := nil;
     end;
 
     { main.c:4515 — INTERNAL_FUNCTIONS(sqlite3 *db) — toggle bit. }
@@ -5662,6 +5665,11 @@ end;
 function sqlite3_test_control(op: i32; mode: i32; pVal: Pu32): i32; cdecl;
 begin
   Result := testCtrlImpl(op, mode, Pointer(pVal), nil, nil);
+end;
+
+function sqlite3_test_control(op: i32; mode: i32; xAlt: Tsqlite3Localtime): i32; cdecl;
+begin
+  Result := testCtrlImpl(op, mode, Pointer(xAlt), nil, nil);
 end;
 
 function sqlite3_test_control(op: i32; pVal: Pi32): i32; cdecl;

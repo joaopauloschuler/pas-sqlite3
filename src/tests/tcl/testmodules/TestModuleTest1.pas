@@ -10573,12 +10573,42 @@ begin
   if clientData = nil then ;
 end;
 
-{ test1.c:8023..8126 — TCLCMD: sqlite3_test_control VERB ARGS...
-  The aVerb[] name table and per-verb argument shapes mirror the C
-  test_test_control exactly.  LOCALTIME_FAULT: the C harness passes the
-  testLocaltime callback as a third argument; the Pascal engine's
-  LOCALTIME_FAULT op ignores/clears xAltLocaltime, so only the integer
-  is forwarded (passqlite3main.pas LOCALTIME_FAULT_OP). }
+{ test1.c:7937..7966 — deterministic alternative to localtime_r() for
+  date.test.  The offset alternates between -30 and +30 minutes every day. }
+function testLocaltime(aliasT, aliasTM: Pointer): cint; cdecl;
+var
+  t, altT: clong;
+  pTm: PCTm;
+  iJD: i64;
+  Z, A, B, C, D, E, X1, S: cint;
+begin
+  t := PTimeT(aliasT)^;
+  pTm := PCTm(aliasTM);
+  if ((t div 86400) and 1) <> 0 then
+    altT := t + 1800
+  else
+    altT := t - 1800;
+  iJD := i64(altT) + 210866760000;
+  Z := (iJD + 43200) div 86400;
+  A := Trunc((Z - 1867216.25) / 36524.25);
+  A := Z + 1 + A - (A div 4);
+  B := A + 1524;
+  C := Trunc((B - 122.1) / 365.25);
+  D := (36525 * (C and 32767)) div 100;
+  E := Trunc((B - D) / 30.6001);
+  X1 := Trunc(30.6001 * E);
+  pTm^.tm_mday := B - D - X1;
+  if E < 14 then pTm^.tm_mon := E - 2 else pTm^.tm_mon := E - 14;
+  if pTm^.tm_mon > 1 then pTm^.tm_year := C - 4716 - 1900
+  else pTm^.tm_year := C - 4715 - 1900;
+  S := (iJD + 43200) mod 86400;
+  pTm^.tm_hour := S div 3600;
+  pTm^.tm_min := (S div 60) mod 60;
+  pTm^.tm_sec := S mod 60;
+  Result := Ord(t = 959609760);  { 2000-05-29 14:16:00 fails }
+end;
+
+{ test1.c:8023..8126 — TCLCMD: sqlite3_test_control VERB ARGS... }
 function test_test_control(clientData: TClientData; interp: PTclInterp;
   objc: cint; objv: PPTclObj): cint; cdecl;
 const
@@ -10642,7 +10672,7 @@ begin
       begin
         Result := TCL_ERROR; Exit;
       end;
-      sqlite3_test_control(iFlag, val);
+      sqlite3_test_control(iFlag, val, Tsqlite3Localtime(@testLocaltime));
     end;
     SQLITE_TESTCTRL_FK_NO_ACTION_OP:
     begin
