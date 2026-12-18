@@ -9898,8 +9898,8 @@ begin
   end;
 end;
 
-{ triggerColIndex — return the resolved column index of zCol in the RETURNING
-  modified table, or -2 if it does not resolve there.  Folds in the rowid
+{ triggerColIndex — resolve zCol for RETURNING or UPSERT, returning -2
+  if it does not resolve against the target table.  Folds in the rowid
   alias (-1) and the INTEGER-PRIMARY-KEY collapse to -1, matching
   resolve.c:560..569. }
 function triggerColIndex(pTab: PTable2; zCol: PAnsiChar): i32;
@@ -10076,97 +10076,75 @@ begin
   end;
 end;
 
-{ resolveUpsertExcludedRefs — walk pE rewriting any excluded.<col> qualified
-  references against pUpsert->pUpsertSrc->a[0].pSTab.  Mirrors resolve.c
-  lookupName's NC_UUpsert arm (resolve.c:547..588).
-
-  C resolve.c:522 only enters this arm when the qualified name failed to
-  match any table in pSrcList (`cnt==0`).  Hence if the *outer* SrcList
-  contains a real table aliased/named "excluded" (the very case
-  upsert3-200 exercises — `CREATE TABLE excluded(...)`), the standard
-  resolver wins and `excluded.c` reads the existing row's c rather than
-  the proposed-insert register.  Bug 9.4.divbug.74 was an unconditional
-  rewrite that bypassed that precedence. }
-procedure resolveUpsertExcludedRefs(pNC: PNameContext; pE: PExpr); forward;
-
-function upsertExcludedShadowed(pSrc: PSrcList): Boolean;
+{ resolve.c:522..586 — an actual source column named excluded.X wins
+  over the proposed row (upsert3-200).  A rowid alias is considered only
+  after the proposed row, even when the target is itself named excluded. }
+function resolveUpsertExcludedRef(pWalker: PWalker; pE: PExpr): i32; cdecl;
+const
+  EXCLUDED_TABLE_NUMBER = 2;  { resolve.c:22 }
 var
-  i:      i32;
-  sItems: PSrcItem;
-  zNm:    PAnsiChar;
-begin
-  Result := False;
-  if (pSrc = nil) or (pSrc^.nSrc <= 0) then Exit;
-  sItems := SrcListItems(pSrc);
-  if sItems = nil then Exit;
-  for i := 0 to pSrc^.nSrc - 1 do
-  begin
-    if sItems[i].zAlias <> nil then
-      zNm := sItems[i].zAlias
-    else
-      zNm := sItems[i].zName;
-    if (zNm <> nil) and (sqlite3StrICmp(zNm, 'excluded') = 0) then
-    begin
-      Result := True;
-      Exit;
-    end;
-  end;
-end;
-
-procedure resolveUpsertExcludedRefs(pNC: PNameContext; pE: PExpr);
-var
-  pUps:  PUpsert;
+  pNC: PNameContext;
+  pUps: PUpsert;
   pItem: PSrcItem;
-  iCol:  i32;
-  pList: PExprList;
-  i:     i32;
-  items: PExprListItem;
+  pTab: PTable2;
+  zCol: PAnsiChar;
+  iCol: i32;
 begin
-  if (pE = nil) or (pNC = nil) then Exit;
+  if pE^.op <> TK_DOT then Exit(WRC_Continue);
+  { A three-part name has a database qualifier.  Never reinterpret its
+    inner TK_DOT as an unqualified reference to the proposed row. }
+  Result := WRC_Prune;
+  if (pE^.pLeft = nil) or (pE^.pLeft^.op <> TK_ID)
+     or (pE^.pRight = nil) or (pE^.pRight^.op <> TK_ID)
+     or (sqlite3StrICmp(pE^.pLeft^.u.zToken, 'excluded') <> 0) then Exit;
+
+  pNC := pWalker^.u.pNC;
+  zCol := pE^.pRight^.u.zToken;
+  { A nearer SELECT may bind the name, including its own visible rowid. }
+  while (pNC^.ncFlags and NC_UUpsert) = 0 do
+  begin
+    if srcItemMatchesName(pNC^.pSrcList, 'excluded', pItem)
+       and (pItem^.pSTab <> nil)
+       and (triggerColIndex(pItem^.pSTab, zCol) <> -2) then Exit;
+    pNC := pNC^.pNext;
+  end;
+  if srcItemMatchesName(pNC^.pSrcList, 'excluded', pItem)
+     and (pItem^.pSTab <> nil)
+     and (sqlite3ColumnIndex(pItem^.pSTab, zCol) >= 0) then Exit;
   pUps := pNC^.uNC.pUpsert;
-  if (pUps = nil) or (pUps^.pUpsertSrc = nil) then Exit;
-  if (pE^.op = TK_DOT)
-     and (pE^.pLeft <> nil) and (pE^.pLeft^.op = TK_ID)
-     and (pE^.pRight <> nil) and (pE^.pRight^.op = TK_ID)
-     and (sqlite3StrICmp(pE^.pLeft^.u.zToken, 'excluded') = 0)
-     and (not upsertExcludedShadowed(pNC^.pSrcList)) then
+  if pUps^.pUpsertSrc = nil then Exit;
+  pTab := SrcListItems(pUps^.pUpsertSrc)^.pSTab;
+  if pTab = nil then Exit;
+  iCol := triggerColIndex(pTab, zCol);
+  if iCol = -2 then Exit;  { leave TK_DOT for the normal no-such-column error }
+
+  if InRenameObject(pWalker^.pParse) then
   begin
-    pItem := SrcListItems(pUps^.pUpsertSrc);
-    if (pItem <> nil) and (pItem^.pSTab <> nil) then
-    begin
-      iCol := sqlite3ColumnIndex(pItem^.pSTab, pE^.pRight^.u.zToken);
-      if (iCol < 0) and (sqlite3IsRowid(pE^.pRight^.u.zToken) <> 0)
-         and HasRowid(pItem^.pSTab) then
-        iCol := -1
-      else if (iCol >= 0) and (pItem^.pSTab^.iPKey = iCol) then
-        iCol := -1;
-      if (iCol >= -1) and (iCol < pItem^.pSTab^.nCol) then
-      begin
-        { Mirror resolve.c:574..587 — collapse excluded.<col> directly to
-          TK_REGISTER pointing at pUps->regData + storage(iCol). }
-        pE^.op      := TK_REGISTER;
-        pE^.op2     := TK_COLUMN;
-        pE^.iColumn := i16(iCol);
-        pE^.y.pTab  := pItem^.pSTab;
-        { sqlite3TableColumnToStorage(pTab, iCol) collapses VIRTUAL gen
-          cols so the storage offset stays dense (gencol1-20.2). }
-        pE^.iTable  := pUps^.regData + i32(
-                         sqlite3TableColumnToStorage(pItem^.pSTab, i16(iCol)));
-        pE^.pLeft   := nil;
-        pE^.pRight  := nil;
-        Exit;
-      end;
-    end;
-  end;
-  if pE^.pLeft  <> nil then resolveUpsertExcludedRefs(pNC, pE^.pLeft);
-  if pE^.pRight <> nil then resolveUpsertExcludedRefs(pNC, pE^.pRight);
-  if not ExprUseXSelect(pE) and (pE^.x.pList <> nil) then
+    { resolve.c:1101..1105 — preserve both source tokens for ALTER. }
+    sqlite3RenameTokenRemap(pWalker^.pParse, pE, pE^.pRight);
+    sqlite3RenameTokenRemap(pWalker^.pParse, @pE^.y.pTab, pE^.pLeft);
+    pE^.op      := TK_COLUMN;
+    pE^.iTable  := EXCLUDED_TABLE_NUMBER;
+    pE^.iColumn := i16(iCol);
+    pE^.y.pTab  := pTab;
+  end
+  else
   begin
-    pList := pE^.x.pList;
-    items := ExprListItems(pList);
-    for i := 0 to pList^.nExpr - 1 do
-      resolveUpsertExcludedRefs(pNC, items[i].pExpr);
+    pE^.op     := TK_REGISTER;
+    pE^.iTable := pUps^.regData + sqlite3TableColumnToStorage(pTab, i16(iCol));
   end;
+  sqlite3ExprDelete(pWalker^.pParse^.db, pE^.pLeft);
+  sqlite3ExprDelete(pWalker^.pParse^.db, pE^.pRight);
+  pE^.pLeft  := nil;
+  pE^.pRight := nil;
+  ExprSetProperty(pE, EP_Leaf);
+  { resolve.c:845..853 — mark every intervening subquery correlated. }
+  pNC := pWalker^.u.pNC;
+  repeat
+    Inc(pNC^.nRef);
+    if (pNC^.ncFlags and NC_UUpsert) <> 0 then Break;
+    pNC := pNC^.pNext;
+  until pNC = nil;
 end;
 
 { bareColInSrcList — return True (and the matching SrcItem + column index)
@@ -10528,20 +10506,26 @@ end;
   d WHERE d.a=t.a)` would parse-error with "no such column: t.a"
   because the inner SelectPrep runs against `T d` only. }
 procedure resolveSubqueryOuterRefs(pParse: PParse; pOuterSrc: PSrcList;
-  pE: PExpr);
+  pE: PExpr; pUpsertWalker: PWalker);
 var
   i:      i32;
-  pInner: PSelect;
+  pInner, pArm: PSelect;
   pSavedWith: PWith;
   bCorr:  Boolean;
+  innerNC: TNameContext;
+
+  procedure WalkInnerExpr(pExpr: PExpr);
+  begin
+    if pUpsertWalker <> nil then sqlite3WalkExpr(pUpsertWalker, pExpr);
+    resolveSubqueryOuterRefs(pParse, pOuterSrc, pExpr, pUpsertWalker);
+  end;
 
   procedure WalkInnerList(pList: PExprList);
   var k: i32;
   begin
     if pList = nil then Exit;
     for k := 0 to pList^.nExpr - 1 do
-      resolveSubqueryOuterRefs(pParse, pOuterSrc,
-                               ExprListItems(pList)[k].pExpr);
+      WalkInnerExpr(ExprListItems(pList)[k].pExpr);
   end;
 
 begin
@@ -10570,44 +10554,63 @@ begin
           pInner^.selFlags := pInner^.selFlags or SF_PasBareStar;
         sqlite3SelectExpand(pParse, pInner);
       end;
-      bCorr :=
-        exprListHasOuterDot(pInner^.pEList,   pOuterSrc, pInner^.pSrc) or
-        exprHasOuterDot   (pInner^.pWhere,    pOuterSrc, pInner^.pSrc) or
-        exprHasOuterDot   (pInner^.pHaving,   pOuterSrc, pInner^.pSrc) or
-        exprListHasOuterDot(pInner^.pGroupBy, pOuterSrc, pInner^.pSrc) or
-        exprListHasOuterDot(pInner^.pOrderBy, pOuterSrc, pInner^.pSrc);
-      if bCorr then
-      begin
-        resolveOuterDotInList(pInner^.pEList,   pOuterSrc, pInner^.pSrc);
-        resolveOuterDotInExpr(pInner^.pWhere,   pOuterSrc, pInner^.pSrc);
-        resolveOuterDotInExpr(pInner^.pHaving,  pOuterSrc, pInner^.pSrc);
-        resolveOuterDotInList(pInner^.pGroupBy, pOuterSrc, pInner^.pSrc);
-        resolveOuterDotInList(pInner^.pOrderBy, pOuterSrc, pInner^.pSrc);
-        { Mark as correlated so codegen re-evaluates per outer row instead
-          of treating it as an invariant scalar.  Without this, the inner
-          OP_Once short-circuit caches a stale value. }
-        ExprSetProperty(pE, EP_VarSelect);
-        pInner^.selFlags := pInner^.selFlags or SF_Correlated;
-      end;
+      bCorr := False;
       { Recurse into inner clause expressions to handle deeper nested
         subqueries (e.g. UPDATE t SET b=(SELECT (SELECT … t.a …) FROM …)).
         They expand here, so use the WITH chain established for pInner. }
       pSavedWith := pParse^.pWith;
       if pInner^.pWith <> nil then pParse^.pWith := pInner^.pWith;
-      WalkInnerList(pInner^.pEList);
-      resolveSubqueryOuterRefs(pParse, pOuterSrc, pInner^.pWhere);
-      resolveSubqueryOuterRefs(pParse, pOuterSrc, pInner^.pHaving);
-      WalkInnerList(pInner^.pGroupBy);
-      WalkInnerList(pInner^.pOrderBy);
+      pArm := pInner;
+      repeat
+        { Resolve excluded.X after the arm's local sources are expanded.
+          LIMIT and OFFSET have an independent name context. }
+        if pUpsertWalker <> nil then
+        begin
+          FillChar(innerNC, SizeOf(innerNC), 0);
+          innerNC.pNext := pUpsertWalker^.u.pNC;
+          innerNC.pSrcList := pArm^.pSrc;
+          pUpsertWalker^.u.pNC := @innerNC;
+        end;
+        WalkInnerList(pArm^.pEList);
+        WalkInnerExpr(pArm^.pWhere);
+        WalkInnerExpr(pArm^.pHaving);
+        WalkInnerList(pArm^.pGroupBy);
+        WalkInnerList(pArm^.pOrderBy);
+        if pUpsertWalker = nil then Break;
+        pUpsertWalker^.u.pNC := innerNC.pNext;
+        if innerNC.nRef > 0 then bCorr := True;
+        pArm := pArm^.pPrior;
+      until pArm = nil;
       pParse^.pWith := pSavedWith;
+      { Resolve ordinary outer references after the proposed row.  This
+        preserves the rowid precedence when the target is named excluded. }
+      if exprListHasOuterDot(pInner^.pEList,   pOuterSrc, pInner^.pSrc) or
+        exprHasOuterDot   (pInner^.pWhere,    pOuterSrc, pInner^.pSrc) or
+        exprHasOuterDot   (pInner^.pHaving,   pOuterSrc, pInner^.pSrc) or
+        exprListHasOuterDot(pInner^.pGroupBy, pOuterSrc, pInner^.pSrc) or
+        exprListHasOuterDot(pInner^.pOrderBy, pOuterSrc, pInner^.pSrc) then
+      begin
+        bCorr := True;
+        resolveOuterDotInList(pInner^.pEList,   pOuterSrc, pInner^.pSrc);
+        resolveOuterDotInExpr(pInner^.pWhere,   pOuterSrc, pInner^.pSrc);
+        resolveOuterDotInExpr(pInner^.pHaving,  pOuterSrc, pInner^.pSrc);
+        resolveOuterDotInList(pInner^.pGroupBy, pOuterSrc, pInner^.pSrc);
+        resolveOuterDotInList(pInner^.pOrderBy, pOuterSrc, pInner^.pSrc);
+      end;
+      if bCorr then
+      begin
+        { Re-evaluate the subquery for each outer row. }
+        ExprSetProperty(pE, EP_VarSelect);
+        pInner^.selFlags := pInner^.selFlags or SF_Correlated;
+      end;
     end;
   end
   else if pE^.x.pList <> nil then
     for i := 0 to pE^.x.pList^.nExpr - 1 do
       resolveSubqueryOuterRefs(pParse, pOuterSrc,
-                               ExprListItems(pE^.x.pList)[i].pExpr);
-  resolveSubqueryOuterRefs(pParse, pOuterSrc, pE^.pLeft);
-  resolveSubqueryOuterRefs(pParse, pOuterSrc, pE^.pRight);
+                               ExprListItems(pE^.x.pList)[i].pExpr, pUpsertWalker);
+  resolveSubqueryOuterRefs(pParse, pOuterSrc, pE^.pLeft, pUpsertWalker);
+  resolveSubqueryOuterRefs(pParse, pOuterSrc, pE^.pRight, pUpsertWalker);
 end;
 
 { 9.4.divbug.87.039 — rewriteTrueFalseAndTruth: always-on companion to
@@ -10898,6 +10901,8 @@ end;
 
 function sqlite3ResolveExprNames(pNC: PNameContext; pExpr: PExpr): i32;
 var
+  w: TWalker;
+  pUpsertWalker: PWalker;
   nErrSweep: i32;   { window1-7.1.5 — nErr snapshot to tell a fresh bad-column
                       sweep error apart from a pre-existing one }
 begin
@@ -10919,11 +10924,19 @@ begin
       resolveTriggerNewOld(pNC^.pParse, pExpr);
     if (pNC^.pParse <> nil) and ((pNC^.ncFlags and NC_UBaseReg) <> 0) then
       resolveBareIdToTrigger(pNC^.pParse, pNC^.uNC.iBaseReg, pExpr, nil);
+    pUpsertWalker := nil;
     if ((pNC^.ncFlags and NC_UUpsert) <> 0) and (pNC^.uNC.pUpsert <> nil) then
-      resolveUpsertExcludedRefs(pNC, pExpr);
+    begin
+      FillChar(w, SizeOf(w), 0);
+      w.pParse := pNC^.pParse;
+      w.u.pNC := pNC;
+      w.xExprCallback := @resolveUpsertExcludedRef;
+      pUpsertWalker := @w;
+      sqlite3WalkExpr(@w, pExpr);
+    end;
     resolveExprAgainstSrcList(pNC^.pParse, pNC^.pSrcList, pExpr, pNC^.ncFlags);
     if (pNC^.pParse <> nil) and (pNC^.pSrcList <> nil) then
-      resolveSubqueryOuterRefs(pNC^.pParse, pNC^.pSrcList, pExpr)
+      resolveSubqueryOuterRefs(pNC^.pParse, pNC^.pSrcList, pExpr, pUpsertWalker)
     else if pNC^.pParse <> nil then
     begin
       { No outer FROM clause: resolveSubqueryOuterRefs (and the SELECT-prep

@@ -627,7 +627,7 @@ regressions without human triage.
     - [ ] **9.4.8.f.1** sweep shard 1/5 — alphabetical rows 1–46. `analyze9.test` and `atomic2.test` exit cleanly with zero reported subtests on this build. Recheck with stat4 and atomic batch write support respectively.
       - [X] **9.4.8.f.1.a** `alter.test` passes 119/119 and joins tcl-feature / pas-strict. Fixed internal function visibility (9.3), nested WITH scope during trigger rename (19.1), ORDER BY plan lifetime (19.3) and STRICT default validation (20.2). TestExplainParity 1026/1026.
       - [ ] **9.4.8.f.1.b** `autoindex1.test` fails 7/39 checks (211, 212, 500.1, 501, 600a, 900, 901). Compare step and autoindex counters and query plans with C testfixture, which passes.
-      - [ ] **9.4.8.f.1.c** `altercol.test` now passes 14.3. Four of 255 checks still fail against C testfixture, covering view aliases (15.2), trigger updates (16.1.5–6) and a single-quoted index column (first 23.0).
+      - [ ] **9.4.8.f.1.c** `altercol.test` passes 253/255, including 14.3 and the trigger UPSERT renames (16.1.5–6). C testfixture also passes the two remaining cases, a view alias (15.2) and a single-quoted index column (first 23.0).
     - [ ] **9.4.8.f.2** sweep shard 2/5 — rows 47–92
     - [ ] **9.4.8.f.3** sweep shard 3/5 — rows 93–138
     - [ ] **9.4.8.f.4** sweep shard 4/5 — rows 139–184
@@ -749,6 +749,8 @@ regressions without human triage.
 - [X] **9.4.divbug.72** row-value misuse detection — rowvalue PASS
 - [X] **9.4.divbug.73** `rowid` post-INSERT resolution returns 0
 - [X] **9.4.divbug.74** UPSERT `ON CONFLICT DO UPDATE` increments target row
+  - [X] **9.4.divbug.74.a** Reject unknown `excluded` columns, honor visible rowids and local aliases, bind correlated scalar expressions per proposed row and preserve column tokens during ALTER. `upsert1`–`upsert5`, `upsertfault` and `gencol1` pass.
+  - [ ] **9.4.divbug.74.b** Resolve `excluded` inside a derived table before SELECT expansion. With `t(k INT PRIMARY KEY,v)` containing key 1, `INSERT INTO t VALUES(1,42) ON CONFLICT(k) DO UPDATE SET v=(SELECT * FROM (SELECT excluded.v))` writes 42 in C. Pascal reports `no such column: excluded.v`.
 - [X] **9.4.divbug.75** select7 correlated `no such column: P.pk`
 - [X] **9.4.divbug.76** View-column resolution / no-FROM-inside-FROM-subquery
 - [X] **9.4.divbug.77** Cross-schema trigger validation error text
