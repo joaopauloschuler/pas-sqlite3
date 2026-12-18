@@ -9554,6 +9554,8 @@ begin
   if pE = nil then Exit;
   if pParse = nil then Exit;
   if pParse^.pTriggerTab = nil then Exit;
+  { resolve.c:528..540 — NEW and OLD can be local aliases in RETURNING. }
+  if (pParse^.parseFlags and PARSEFLAG_BReturning) <> 0 then Exit;
   pTab := PTable2(pParse^.pTriggerTab);
   if (pE^.op = TK_DOT)
      and (pE^.pLeft <> nil) and (pE^.pLeft^.op = TK_ID)
@@ -9942,137 +9944,58 @@ begin
   end;
 end;
 
-procedure resolveTriggerRefsInSelect(pParse: PParse; iBaseReg: i32;
-  p: PSelect); forward;
-
-function bareColInSrcList(pSrc: PSrcList; zCol: PAnsiChar;
-  out pMatch: PSrcItem; out iColOut: i32): Boolean; forward;
-
-{ resolveBareIdToTrigger — RETURNING context companion to
-  resolveTriggerNewOld.  When NC_UBaseReg is set (codeReturningTrigger /
-  upsertDoUpdate path) and pTriggerTab is bound, column refs are resolved
-  against the table being modified, matching resolve.c lookupName's
-  pParse->bReturning arm (resolve.c:522..616):
-
-    * a bare TK_ID column resolves to NEW.x (INSERT/UPDATE) or OLD.x (DELETE);
-    * a TABLE.col TK_DOT whose qualifier equals the modified table's real
-      name (NOT an alias — returning1-7.7) also resolves there;
-
-  References inside RETURNING subqueries that fail to bind against the
-  subquery's own FROM but match the modified table likewise resolve to it
-  (the C name resolver reaches pParse->pTriggerTab via the pNC->pNext climb).
-  pInnerSrc is the innermost subquery FROM currently being descended (nil at
-  the RETURNING top level); a ref is only bound to the modified table when it
-  does not already resolve against that subquery's own sources. }
-procedure resolveBareIdToTrigger(pParse: PParse; iBaseReg: i32; pE: PExpr;
-  pInnerSrc: PSrcList);
-var
-  pTab:    PTable2;
-  iCol:    i32;
-  i:       i32;
-  pList_:  PExprList;
-  zTab, zCol: PAnsiChar;
-  pSubItem, pBareItem: PSrcItem;
-  iDummy:  i32;
+{ resolve.c:228..250, 426..431 — a schema table on root page 1 also
+  accepts its preferred spelling. For the temp table, sqlite_schema and
+  sqlite_master require an explicit database qualifier. }
+function isValidSchemaTableName(zTab: PAnsiChar; pTab: PTable2;
+  zDb: PAnsiChar): Boolean;
 begin
-  if (pE = nil) or (pParse = nil) or (pParse^.pTriggerTab = nil) then Exit;
-  pTab := PTable2(pParse^.pTriggerTab);
-  if pE^.op = TK_ID then
-  begin
-    if (pE^.u.zToken = nil) or (pE^.u.zToken^ = #0) then Exit;
-    { Inside a subquery, a bare column that matches the subquery's own FROM
-      must bind there, not to the modified table. }
-    if (pInnerSrc <> nil)
-       and bareColInSrcList(pInnerSrc, pE^.u.zToken, pBareItem, iDummy) then
-      Exit;
-    iCol := triggerColIndex(pTab, pE^.u.zToken);
-    if iCol = -2 then Exit;
-    bindExprToTriggerCol(pParse, iBaseReg, pE, iCol);
-    Exit;
-  end;
-  if pE^.op = TK_DOT then
-  begin
-    { TABLE.col — bind to the modified table when the qualifier is its real
-      name and (inside a subquery) the qualifier does not name one of the
-      subquery's own sources (returning1-8.4: t1.a binds to trigger, t2.b to
-      the subquery FROM). }
-    if (pE^.pLeft <> nil) and (pE^.pLeft^.op = TK_ID)
-       and (pE^.pLeft^.u.zToken <> nil)
-       and (pE^.pRight <> nil) and (pE^.pRight^.op = TK_ID)
-       and (pE^.pRight^.u.zToken <> nil) then
-    begin
-      zTab := pE^.pLeft^.u.zToken;
-      zCol := pE^.pRight^.u.zToken;
-      { Bind only when the qualifier is the modified table's real name and
-        (inside a subquery) does NOT also name one of the subquery's own
-        sources — in which case the normal subquery resolver handles it. }
-      if (pTab^.zName <> nil) and (sqlite3StrICmp(zTab, pTab^.zName) = 0)
-         and not ((pInnerSrc <> nil)
-                  and srcItemMatchesName(pInnerSrc, zTab, pSubItem)) then
-      begin
-        iCol := triggerColIndex(pTab, zCol);
-        if iCol <> -2 then
-        begin
-          bindExprToTriggerCol(pParse, iBaseReg, pE, iCol);
-          pE^.pLeft  := nil;
-          pE^.pRight := nil;
-          Exit;
-        end;
-      end;
-    end;
-  end;
-  if ExprHasProperty(pE, EP_TokenOnly or EP_Leaf) then Exit;
-  resolveBareIdToTrigger(pParse, iBaseReg, pE^.pLeft, pInnerSrc);
-  resolveBareIdToTrigger(pParse, iBaseReg, pE^.pRight, pInnerSrc);
-  if (pE^.flags and EP_xIsSelect) <> 0 then
-  begin
-    { Descend into a RETURNING subquery so correlated references to the
-      modified table resolve (returning1-5.x/8.4).  Track the subquery's own
-      FROM so locally-resolvable columns are left for the subquery resolver. }
-    if pE^.x.pSelect <> nil then
-      resolveTriggerRefsInSelect(pParse, iBaseReg, pE^.x.pSelect);
-  end
+  if pTab^.tnum <> 1 then Exit(False);
+  if sqlite3StrICmp(pTab^.zName, LEGACY_TEMP_SCHEMA_TABLE) = 0 then
+    Result := (sqlite3StrICmp(zTab, PREFERRED_TEMP_SCHEMA_TABLE) = 0)
+           or ((zDb <> nil) and
+               ((sqlite3StrICmp(zTab, LEGACY_SCHEMA_TABLE) = 0)
+                or (sqlite3StrICmp(zTab, PREFERRED_SCHEMA_TABLE) = 0)))
   else
-  begin
-    pList_ := pE^.x.pList;
-    if pList_ <> nil then
-      for i := 0 to pList_^.nExpr - 1 do
-        resolveBareIdToTrigger(pParse, iBaseReg,
-          ExprListItems(pList_)[i].pExpr, pInnerSrc);
-  end;
+    Result := sqlite3StrICmp(zTab, PREFERRED_SCHEMA_TABLE) = 0;
 end;
 
-{ resolveTriggerRefsInSelect — descend a RETURNING subquery binding any column
-  reference that fails to match the subquery's own FROM but matches the
-  modified table to that table.  Walks every compound arm and the standard
-  expression slots, passing the arm's own pSrc as pInnerSrc so locally
-  resolvable columns are left for the normal subquery resolver. }
-procedure resolveTriggerRefsInSelect(pParse: PParse; iBaseReg: i32;
-  p: PSelect);
+{ resolve.c:522..596 — the RETURNING context supplies the modified row
+  only after lookup has exhausted the SELECT sources nearer the expression.
+  A two-part name uses the target's real name, even for an aliased UPDATE. }
+function resolveReturningColumn(pNC: PNameContext; pE: PExpr): Boolean;
 var
-  pArm: PSelect;
-
-  procedure walkList(lst: PExprList; src: PSrcList);
-  var k: i32;
-  begin
-    if lst = nil then Exit;
-    for k := 0 to lst^.nExpr - 1 do
-      resolveBareIdToTrigger(pParse, iBaseReg,
-        ExprListItems(lst)[k].pExpr, src);
-  end;
-
+  pTab: PTable2;
+  zCol: PAnsiChar;
+  iCol: i32;
 begin
-  pArm := p;
-  while pArm <> nil do
+  Result := False;
+  pTab := PTable2(pNC^.pParse^.pTriggerTab);
+  if pTab = nil then Exit;
+  if pE^.op = TK_ID then
+    zCol := pE^.u.zToken
+  else
   begin
-    resolveBareIdToTrigger(pParse, iBaseReg, pArm^.pWhere, pArm^.pSrc);
-    resolveBareIdToTrigger(pParse, iBaseReg, pArm^.pHaving, pArm^.pSrc);
-    resolveBareIdToTrigger(pParse, iBaseReg, pArm^.pLimit, pArm^.pSrc);
-    walkList(pArm^.pEList, pArm^.pSrc);
-    walkList(pArm^.pGroupBy, pArm^.pSrc);
-    walkList(pArm^.pOrderBy, pArm^.pSrc);
-    pArm := pArm^.pPrior;
+    if (pE^.op <> TK_DOT)
+       or (pE^.pLeft = nil) or (pE^.pLeft^.op <> TK_ID)
+       or (pE^.pRight = nil) or (pE^.pRight^.op <> TK_ID)
+       or ((sqlite3StrICmp(pE^.pLeft^.u.zToken, pTab^.zName) <> 0)
+           and not isValidSchemaTableName(pE^.pLeft^.u.zToken, pTab, nil)) then Exit;
+    zCol := pE^.pRight^.u.zToken;
   end;
+  if zCol = nil then Exit;
+  iCol := triggerColIndex(pTab, zCol);
+  if iCol = -2 then Exit;
+  if pE^.op = TK_DOT then
+  begin
+    sqlite3ExprDelete(pNC^.pParse^.db, pE^.pLeft);
+    sqlite3ExprDelete(pNC^.pParse^.db, pE^.pRight);
+    pE^.pLeft := nil;
+    pE^.pRight := nil;
+  end;
+  bindExprToTriggerCol(pNC^.pParse, pNC^.uNC.iBaseReg, pE, iCol);
+  ExprSetProperty(pE, EP_Leaf);
+  Result := True;
 end;
 
 { resolve.c:522..586 — an actual source column named excluded.X wins
@@ -10764,46 +10687,44 @@ begin
   end;
 end;
 
-{ resolveExprSubqueries — descend pE and run a full sqlite3SelectPrep on any
-  un-prepped subquery (TK_IN / TK_EXISTS / scalar TK_SELECT operand).  This
-  mirrors C's resolveExprStep TK_IN/TK_SELECT/TK_EXISTS arm (resolve.c:1365..
-  1391) which calls sqlite3WalkSelect on pExpr->x.pSelect regardless of
-  whether the enclosing NameContext has a FROM clause.  The Pascal resolver
-  only preps subqueries through resolveSubqueryOuterRefs, which is gated on a
-  non-nil outer pSrcList; lean entry points with no FROM (e.g. the DETACH /
-  ATTACH argument resolved via resolveAttachExpr) therefore never prepped the
-  inner SELECT, so a missing-table reference inside it was not reported here
-  and a later codegen-time error surfaced instead (attach-7.1: the IN-subquery
-  `SELECT "AAAAAA".*` left the bad table unresolved, and RAISE() in the DETACH
-  expression then wrongly raised "RAISE() may only be used within a
-  trigger-program" during sqlite3ExprCode).  Running prep here surfaces the
-  "no such table" first, matching the C ordering.  sqlite3SelectPrep is a
-  no-op on a select that already has SF_HasTypeInfo, so this is safe for
-  subqueries already prepped by the SELECT walker. }
-procedure resolveExprSubqueries(pParse: PParse; pE: PExpr);
-var i: i32;
+{ resolve.c:1368..1391, 1861..1870 — even a context with no FROM must
+  prepare expression subqueries here, so errors inside them are reported
+  before code generation (attach-7.1). For RETURNING, the enclosing context
+  supplies registers only for names left over after SELECT expansion. }
+procedure resolveExprSubqueries(pParse: PParse; pE: PExpr;
+  pReturning: PNameContext);
+var
+  i, nRef: i32;
 begin
-  if pE = nil then Exit;
-  if pParse = nil then Exit;
-  if pParse^.nErr <> 0 then Exit;
+  if (pE = nil) or (pParse^.nErr <> 0) then Exit;
+  if (pReturning <> nil) and (pE^.op in [TK_ID, TK_DOT]) then
+  begin
+    resolveReturningColumn(pReturning, pE);
+    Exit;
+  end;
   if ExprHasProperty(pE, EP_TokenOnly or EP_Leaf) then Exit;
   if (pE^.flags and EP_xIsSelect) <> 0 then
   begin
     if pE^.x.pSelect <> nil then
     begin
-      sqlite3SelectPrep(pParse, pE^.x.pSelect, nil);
+      if pReturning <> nil then nRef := pReturning^.nRef else nRef := 0;
+      sqlite3SelectPrep(pParse, pE^.x.pSelect, pReturning);
       if pParse^.nErr <> 0 then Exit;
+      if (pReturning <> nil) and (pReturning^.nRef <> nRef) then
+      begin
+        ExprSetProperty(pE, EP_VarSelect);
+        pE^.x.pSelect^.selFlags := pE^.x.pSelect^.selFlags or SF_Correlated;
+      end;
     end;
   end
   else if pE^.x.pList <> nil then
     for i := 0 to pE^.x.pList^.nExpr - 1 do
     begin
-      resolveExprSubqueries(pParse, ExprListItems(pE^.x.pList)[i].pExpr);
+      resolveExprSubqueries(pParse, ExprListItems(pE^.x.pList)[i].pExpr, pReturning);
       if pParse^.nErr <> 0 then Exit;
     end;
-  resolveExprSubqueries(pParse, pE^.pLeft);
-  if pParse^.nErr <> 0 then Exit;
-  resolveExprSubqueries(pParse, pE^.pRight);
+  resolveExprSubqueries(pParse, pE^.pLeft, pReturning);
+  resolveExprSubqueries(pParse, pE^.pRight, pReturning);
 end;
 
 { notValidImpl — port of resolve.c:907..925.  Raises "<zMsg> prohibited in
@@ -10933,8 +10854,6 @@ begin
     end;
     if pNC^.pParse <> nil then
       resolveTriggerNewOld(pNC^.pParse, pExpr);
-    if (pNC^.pParse <> nil) and ((pNC^.ncFlags and NC_UBaseReg) <> 0) then
-      resolveBareIdToTrigger(pNC^.pParse, pNC^.uNC.iBaseReg, pExpr, nil);
     pUpsertWalker := nil;
     if ((pNC^.ncFlags and NC_UUpsert) <> 0) and (pNC^.uNC.pUpsert <> nil) then
     begin
@@ -10953,7 +10872,10 @@ begin
       { No outer FROM clause: resolveSubqueryOuterRefs (and the SELECT-prep
         walker) never reach the inner subquery, so prep it here to surface
         missing-table / bad-column errors in C's order (attach-7.1). }
-      resolveExprSubqueries(pNC^.pParse, pExpr);
+      if (pNC^.ncFlags and NC_UBaseReg) <> 0 then
+        resolveExprSubqueries(pNC^.pParse, pExpr, pNC)
+      else
+        resolveExprSubqueries(pNC^.pParse, pExpr, nil);
       if pNC^.pParse^.nErr > 0 then
       begin
         Result := SQLITE_ERROR; Exit;
@@ -12110,6 +12032,13 @@ var
     nSub := 1;
     while (pNC <> nil) and (pNC^.pWinSelect <> nil) do
     begin
+      { ResolveOuterRefs already handled qualified SELECT columns.
+        Only an enclosing RETURNING context can still bind the name. }
+      if pE^.op = TK_DOT then
+      begin
+        pNC := pNC^.pNext;
+        Continue;
+      end;
       { An alias never supersedes a column of its own SELECT (shell5-5.1).
         The outer-column passes handle declared columns separately. }
       if ColumnInSrcList(pNC^.pSrcList, pE^.u.zToken, pMatch, iCol) then Exit;
@@ -12151,7 +12080,10 @@ var
       pNC := pNC^.pNext;
       Inc(nSub);
     end;
-    if (pNC = nil) or (pNC^.pWinSelect = nil) then Exit;
+    if pNC = nil then Exit;
+    if (pNC^.pWinSelect = nil) and
+       (((pNC^.ncFlags and NC_UBaseReg) = 0)
+        or not resolveReturningColumn(pNC, pE)) then Exit;
     { resolve.c:845..852 — record correlation through every intervening
       SELECT, including through a FROM subquery. }
     pRef := pOuterNC;
@@ -13889,7 +13821,9 @@ var
           begin
             if sqlite3StrICmp(pItem^.zAlias, pE^.pLeft^.u.zToken) <> 0 then Continue;
           end else begin
-            if sqlite3StrICmp(pItem^.pSTab^.zName, pE^.pLeft^.u.zToken) <> 0 then Continue;
+            if (sqlite3StrICmp(pItem^.pSTab^.zName, pE^.pLeft^.u.zToken) <> 0)
+               and not isValidSchemaTableName(pE^.pLeft^.u.zToken, pItem^.pSTab, zDb) then
+              Continue;
           end;
           iCol := sqlite3ColumnIndex(pItem^.pSTab, pE^.pRight^.u.zToken);
           if iCol >= 0 then
@@ -14012,6 +13946,8 @@ var
           Exit;
         end;
       end;
+      if (zDb = nil) and ((pParse^.parseFlags and PARSEFLAG_BReturning) <> 0)
+         and ResolveOuterName(pE) then Exit;
       { resolve.c:784..795 — an enclosing SELECT has already had its
         qualified references bound by ResolveOuterRefs. Its alias context
         must not suppress a missing-column error. A non-SELECT caller can
@@ -14021,7 +13957,8 @@ var
          and (pE^.pLeft^.u.zToken <> nil)
          and (pE^.pRight^.u.zToken <> nil)
          and (((p^.pSrc <> nil) and (p^.pSrc^.nSrc > 0))
-              or (pOuterNC = nil) or (pOuterNC^.pWinSelect <> nil)) then
+              or (pOuterNC = nil) or (pOuterNC^.pWinSelect <> nil)
+              or ((pOuterNC^.ncFlags and NC_UBaseReg) <> 0)) then
       begin
         { resolve.c:785..788 — a database qualifier (zDb, captured from the
           3-part `db.tab.col` form before the tree was collapsed to 2-part)
@@ -34330,6 +34267,7 @@ var
   joinFlag: u32;
   pSubSel:  PSelect;
   rcCte:    i32;
+  nRef:     i32;
   pCur:     PSelect;
   pRightTab: PTable2;
   pSynthUsing: PIdList;
@@ -34377,6 +34315,10 @@ begin
     for i := 0 to pSrc^.nSrc - 1 do
     begin
       pItem := PSrcItem(PByte(base) + i * SizeOf(TSrcItem));
+      { resolve.c:1920..1937 — the CTE and subquery paths below both
+        prepare a SELECT. Count references here as a RETURNING register
+        has no outer cursor for fromSubqueryIsCorrelated to detect. }
+      if pOuterNC <> nil then nRef := pOuterNC^.nRef else nRef := 0;
       { Subquery FROM-item arm — when SrcItem is flagged as a subquery,
         recursively prepare the inner SELECT then materialise a Table*
         from its result columns via sqlite3ExpandSubquery.  Mirrors the
@@ -34450,17 +34392,9 @@ begin
             sqlite3SelectPrep(pParse, pSubSel, pOuterNC);
           pParse^.zAuthContext := zSavedAuthCtx;
           if pParse^.nErr <> 0 then Exit;
-          { resolve.c:1929..1938 — if resolving the FROM sub-query's names
-            registered a reference to an outer context, the sub-query is
-            correlated.  C tracks this through pOuterNC->nRef; this port
-            resolves the body here in selectExpander instead of inside the
-            resolver's FROM loop, and the body's outer references are flagged
-            on the sub-SELECT as SF_Correlated (by the pre-resolve passes and
-            ResolveOuterIDs).  Propagate that to the SrcItem's isCorrelated
-            bit so the WHERE planner does NOT build a once-gated AUTOMATIC
-            INDEX / BLOOM FILTER over a per-outer-row correlated source
-            (where.c:4070, tkt-54844eea3f-1.2). }
-          if ((pSubSel^.selFlags and SF_Correlated) <> 0)
+          { References pre-bound to outer cursors may already be resolved. }
+          if ((pOuterNC <> nil) and (pOuterNC^.nRef > nRef))
+             or ((pSubSel^.selFlags and SF_Correlated) <> 0)
              or fromSubqueryIsCorrelated(pSubSel) then
             pItem^.fg.fgBits := pItem^.fg.fgBits or SRCITEM_FG_IS_CORRELATED;
         end;
@@ -34506,6 +34440,8 @@ begin
         if rcCte > 1 then Exit;
         if rcCte = 1 then
         begin
+          if (pOuterNC <> nil) and (pOuterNC^.nRef > nRef) then
+            pItem^.fg.fgBits := pItem^.fg.fgBits or SRCITEM_FG_IS_CORRELATED;
           if pItem^.iCursor < 0 then
           begin
             pItem^.iCursor := pParse^.nTab;
