@@ -260,7 +260,7 @@ const
   SQLITE_MAX_SRCLIST     = 200;    { build.c:4768 — max FROM-clause terms }
 
   { DBFLAG_* flags (sqliteInt.h) }
-  DBFLAG_InternalFunc = u32($0008);
+  DBFLAG_InternalFunc = u32($0020);  { sqliteInt.h:1891 }
 
   { SQLITE_PREPARE_FROM_DDL flag — sqlite3.h:4486 public value }
   SQLITE_PREPARE_FROM_DDL = $20;
@@ -9665,6 +9665,42 @@ begin
   end;
 end;
 
+{ resolve.c:1130..1138,1215..1225,1268..1279 — common TK_FUNCTION
+  lookup for SELECT and standalone expressions. Only a failed lookup
+  needs an arity-independent retry. A matching internal function is
+  hidden from ordinary SQL even though it has the right arity. }
+function resolveFunctionName(pParse: PParse; pExpr: PExpr; nArg: i32): PTFuncDef;
+var
+  db: PTsqlite3;
+  zName, zMsg: PAnsiChar;
+  wrongNumArgs: i32;
+begin
+  db := pParse^.db;
+  zName := pExpr^.u.zToken;
+  wrongNumArgs := 0;
+  Result := sqlite3FindFunction(db, zName, nArg, db^.enc, 0);
+  if Result = nil then
+    wrongNumArgs := Ord(sqlite3FindFunction(db, zName, -2, db^.enc, 0) <> nil)
+  else if ((Result^.funcFlags and SQLITE_FUNC_INTERNAL) <> 0)
+          and (pParse^.nested = 0)
+          and ((db^.mDbFlags and DBFLAG_InternalFunc) = 0) then
+    Result := nil
+  else
+    Exit;
+
+  { The rename pass only needs token positions (resolve.c:1234). }
+  if InRenameObject(pParse) then Exit;
+  if wrongNumArgs <> 0 then
+    zMsg := sqlite3MPrintf(db, 'wrong number of arguments to function %s()', [zName])
+  else if db^.init.busy = 0 then
+    zMsg := sqlite3MPrintf(db, 'no such function: %s', [zName])
+  else
+    Exit;
+  sqlite3ErrorMsg(pParse, zMsg);
+  sqlite3DbFree(db, zMsg);
+  sqlite3RecordErrorOffsetOfExpr(db, pExpr);
+end;
+
 { flagUnresolvedTKID — Phase 7.4e companion.  After the SrcList-bound and
   trigger-NEW/OLD passes, any surviving TK_ID is genuinely unresolved.
   Mirror resolve.c:lookupName tail (resolve.c:784..795): try the
@@ -9678,7 +9714,6 @@ procedure flagUnresolvedTKID(pParse: PParse; pE: PExpr; ncIsDDL: Boolean);
 var
   i:      i32;
   pList_: PExprList;
-  pFnDef: PTFuncDef;
   dqsOK:  Boolean;
   dbFlags: u64;
 begin
@@ -9800,25 +9835,8 @@ begin
     if (pE^.u.zToken <> nil) and ExprUseXList(pE) then
     begin
       if pE^.x.pList <> nil then i := pE^.x.pList^.nExpr else i := 0;
-      pFnDef := sqlite3FindFunction(pParse^.db, pE^.u.zToken, i,
-                                    pParse^.db^.enc, 0);
-      if pFnDef = nil then
-      begin
-        pFnDef := sqlite3FindFunction(pParse^.db, pE^.u.zToken, -2,
-                                      pParse^.db^.enc, 0);
-        if pParse^.db^.init.busy = 0 then
-        begin
-          if pFnDef = nil then
-            sqlite3ErrorMsg(pParse, sqlite3MPrintf(pParse^.db,
-              'no such function: %s', [pE^.u.zToken]))
-          else
-            sqlite3ErrorMsg(pParse, sqlite3MPrintf(pParse^.db,
-              'wrong number of arguments to function %s()',
-              [pE^.u.zToken]));
-          sqlite3RecordErrorOffsetOfExpr(pParse^.db, pE);
-          Exit;
-        end;
-      end;
+      resolveFunctionName(pParse, pE, i);
+      if pParse^.nErr <> 0 then Exit;
     end;
   end;
   if ExprHasProperty(pE, EP_TokenOnly or EP_Leaf) then Exit;
@@ -15093,40 +15111,8 @@ var
       if (pE^.u.zToken <> nil) and ExprUseXList(pE) then
       begin
         if pE^.x.pList <> nil then nArg_ := pE^.x.pList^.nExpr else nArg_ := 0;
-        pDef_ := sqlite3FindFunction(pParse^.db, pE^.u.zToken, nArg_,
-                                     pParse^.db^.enc, 0);
-        if pDef_ = nil then
-        begin
-          { Faithful arm of resolve.c:1131..1137 — second lookup with
-            nArg=-2 distinguishes "no such function" from "wrong number
-            of arguments to function".  matchQuality treats nArg=-2 as
-            an arity-agnostic perfect match for any registered FuncDef
-            with xSFunc set. }
-          pDef_ := sqlite3FindFunction(pParse^.db, pE^.u.zToken, -2,
-                                       pParse^.db^.enc, 0);
-          { resolve.c:1234 — the entire error-emission block is wrapped in
-            `if( 0==IN_RENAME_OBJECT )`.  Under ALTER ... RENAME re-parse
-            (eParseMode>=PARSE_MODE_RENAME) C leaves pDef=0 as a no-op
-            placeholder and does NOT raise "no such function" / "wrong
-            number of arguments"; the rename machinery only needs token
-            positions, not a resolvable function. }
-          if (pParse^.db^.init.busy = 0) and (not InRenameObject(pParse)) then
-          begin
-            if pDef_ = nil then
-              sqlite3ErrorMsg(pParse, sqlite3MPrintf(pParse^.db,
-                'no such function: %s', [pE^.u.zToken]))
-            else
-              sqlite3ErrorMsg(pParse, sqlite3MPrintf(pParse^.db,
-                'wrong number of arguments to function %s()',
-                [pE^.u.zToken]));
-            { Mirror C's %#T format spec (printf.c:954..962), which records
-              the start-byte offset of the offending function-call expression
-              on db^.errByteOffset so that the CLI caret marker (10.1.bug.80)
-              points at the failing token rather than column 0. }
-            sqlite3RecordErrorOffsetOfExpr(pParse^.db, pE);
-          end;
-        end
-        else if (pDef_^.funcFlags and SQLITE_FUNC_UNLIKELY) <> 0 then
+        pDef_ := resolveFunctionName(pParse, pE, nArg_);
+        if (pDef_ <> nil) and ((pDef_^.funcFlags and SQLITE_FUNC_UNLIKELY) <> 0) then
         begin
           ExprSetProperty(pE, EP_Unlikely);
           if nArg_ = 2 then
