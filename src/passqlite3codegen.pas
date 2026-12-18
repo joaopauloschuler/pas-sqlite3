@@ -9920,9 +9920,10 @@ begin
 end;
 
 { srcItemMatchesName — True if any source in pSrc is named zName (by alias
-  when aliased, otherwise by table name). }
+  when aliased, otherwise by table name).  With zCol, look for a source
+  that also exposes that column. Multiple sources can share an alias. }
 function srcItemMatchesName(pSrc: PSrcList; zName: PAnsiChar;
-  out pItemOut: PSrcItem): Boolean;
+  out pItemOut: PSrcItem; zCol: PAnsiChar = nil): Boolean;
 var
   base, pIt: PSrcItem;
   j: i32;
@@ -9934,12 +9935,13 @@ begin
   begin
     pIt := PSrcItem(PByte(base) + j * SizeOf(TSrcItem));
     if pIt^.zAlias <> nil then begin
-      if sqlite3StrICmp(pIt^.zAlias, zName) = 0 then
-      begin pItemOut := pIt; Result := True; Exit; end;
-    end else if pIt^.pSTab <> nil then begin
-      if sqlite3StrICmp(pIt^.pSTab^.zName, zName) = 0 then
-      begin pItemOut := pIt; Result := True; Exit; end;
-    end;
+      if sqlite3StrICmp(pIt^.zAlias, zName) <> 0 then Continue;
+    end else if (pIt^.pSTab = nil)
+             or (sqlite3StrICmp(pIt^.pSTab^.zName, zName) <> 0) then Continue;
+    if (zCol <> nil) and ((pIt^.pSTab = nil)
+       or (triggerColIndex(pIt^.pSTab, zCol) = -2)) then Continue;
+    pItemOut := pIt;
+    Exit(True);
   end;
 end;
 
@@ -10103,9 +10105,7 @@ begin
   { A nearer SELECT may bind the name, including its own visible rowid. }
   while (pNC^.ncFlags and NC_UUpsert) = 0 do
   begin
-    if srcItemMatchesName(pNC^.pSrcList, 'excluded', pItem)
-       and (pItem^.pSTab <> nil)
-       and (triggerColIndex(pItem^.pSTab, zCol) <> -2) then Exit;
+    if srcItemMatchesName(pNC^.pSrcList, 'excluded', pItem, zCol) then Exit;
     pNC := pNC^.pNext;
   end;
   if srcItemMatchesName(pNC^.pSrcList, 'excluded', pItem)

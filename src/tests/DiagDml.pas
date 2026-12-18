@@ -233,6 +233,13 @@ begin
         'INSERT INTO t VALUES(1,20) ON CONFLICT DO UPDATE ' +
         'SET b=(SELECT excluded.b FROM (SELECT 30 AS b) AS excluded)',
         'SELECT b FROM t');
+  Probe('upsert later source with same alias shadows excluded column',
+        ['CREATE TABLE t(a INTEGER PRIMARY KEY,b)', 'INSERT INTO t VALUES(1,10)',
+         'CREATE TABLE u(x)', 'INSERT INTO u VALUES(1)',
+         'CREATE TABLE w(b)', 'INSERT INTO w VALUES(30)'],
+        'INSERT INTO t VALUES(1,20) ON CONFLICT DO UPDATE ' +
+        'SET b=(SELECT excluded.b FROM u AS excluded,w AS excluded)',
+        'SELECT b FROM t');
   Probe('upsert excluded column after rename in trigger',
         ['CREATE TABLE s(k,v)', 'CREATE TABLE t(a INT PRIMARY KEY,b)',
          'INSERT INTO t VALUES(1,10)',
