@@ -43,7 +43,7 @@ uses
   SysUtils,
   StrUtils,
   Strings,
-  Process,
+  TestFts3Common,
   passqlite3types,
   passqlite3util,
   passqlite3os,
@@ -112,20 +112,6 @@ begin
   Check(got = exp, what + ': expected [' + exp + '] got [' + got + ']');
 end;
 
-{ Run an SQL script through the C oracle shell and capture stdout, joining
-  shell '|'-separated rows by ';' (the shell already uses '|' for columns). }
-function OracleRun(const zScript: string): string;
-var
-  outp: AnsiString;
-begin
-  outp := '';
-  if not RunCommand('../sqlite3/sqlite3', [':memory:', zScript], outp) then begin
-    Result := 'ORACLE_ERR'; Exit;
-  end;
-  outp := StringReplace(Trim(string(outp)), #13, '', [rfReplaceAll]);
-  Result := StringReplace(string(outp), #10, ';', [rfReplaceAll]);
-end;
-
 procedure PopulateBasic(db: PTsqlite3);
 begin
   ExecOK(db, 'INSERT INTO t(content) VALUES(''hello world hello'')', 'ins 1');
@@ -137,7 +123,6 @@ var
   db: PTsqlite3;
   rc: i32;
   oracleOut, mineOut: string;
-  haveOracle: Boolean;
   diffScript: string;
 begin
   db := nil;
@@ -192,22 +177,18 @@ begin
     +'SELECT term, documents, occurrences FROM terms WHERE col=''*'';'
     +'SELECT term, documents, occurrences FROM terms WHERE col=''*'' AND term>=''h'' AND term<''w'';'
     +'SELECT term, documents, occurrences FROM terms WHERE col=''*'' AND term=''hello'';';
-  oracleOut := OracleRun(diffScript);
-  haveOracle := (oracleOut <> 'ORACLE_ERR') and (oracleOut <> '');
-  if haveOracle then begin
-    db := nil;
-    sqlite3_open(':memory:', @db);
-    ExecOK(db, 'CREATE VIRTUAL TABLE t USING fts4(content)', 'diff create');
-    PopulateBasic(db);
-    ExecOK(db, 'CREATE VIRTUAL TABLE terms USING fts4aux(t)', 'diff create aux');
-    mineOut := QueryRows(db, 'SELECT term, documents, occurrences FROM terms WHERE col=''*''') + ';'
-             + QueryRows(db, 'SELECT term, documents, occurrences FROM terms WHERE col=''*'' AND term>=''h'' AND term<''w''') + ';'
-             + QueryRows(db, 'SELECT term, documents, occurrences FROM terms WHERE col=''*'' AND term=''hello''');
-    sqlite3_close(db);
-    Check(mineOut = oracleOut,
-      'differential parity vs C oracle: mine=[' + mineOut + '] oracle=[' + oracleOut + ']');
-  end else
-    WriteLn('NOTE: oracle shell not available; differential check skipped.');
+  oracleOut := RunFtsOracle(diffScript, ';');
+  db := nil;
+  sqlite3_open(':memory:', @db);
+  ExecOK(db, 'CREATE VIRTUAL TABLE t USING fts4(content)', 'diff create');
+  PopulateBasic(db);
+  ExecOK(db, 'CREATE VIRTUAL TABLE terms USING fts4aux(t)', 'diff create aux');
+  mineOut := QueryRows(db, 'SELECT term, documents, occurrences FROM terms WHERE col=''*''') + ';'
+           + QueryRows(db, 'SELECT term, documents, occurrences FROM terms WHERE col=''*'' AND term>=''h'' AND term<''w''') + ';'
+           + QueryRows(db, 'SELECT term, documents, occurrences FROM terms WHERE col=''*'' AND term=''hello''');
+  sqlite3_close(db);
+  Check(mineOut = oracleOut,
+    'differential parity vs C oracle: mine=[' + mineOut + '] oracle=[' + oracleOut + ']');
 
   if g_fail = 0 then begin
     WriteLn('TestFts3Aux: PASS');
