@@ -914,9 +914,10 @@ end;
 
 {----------------------------------------------------------------------------
   ParseNTest — pull the "N errors out of M tests" line from stdout.
-  Returns M, or 0 if not found.
+  Returns M, or 0 if not found. Keep do_test failures visible even
+  when the script exits before finalize_testing prints its summary.
 ----------------------------------------------------------------------------}
-function ParseNTest(const sOut: AnsiString): Integer;
+function ParseNTest(const sOut: AnsiString; out failed: Boolean): Integer;
 var
   lines: TStringList;
   i    : Integer;
@@ -925,15 +926,21 @@ var
   numStr: string;
 begin
   Result := 0;
+  failed := False;
   lines := TStringList.Create;
   try
     lines.Text := sOut;
     for i := 0 to lines.Count - 1 do begin
       ln := lines[i];
+      { tester_min.tcl:129,197 — do_test reports these on stdout. }
+      if (Length(ln) >= 2) and (ln[1] = '!') and (ln[2] = ' ') and
+         ((Pos(' expected: [', ln) > 0) or (Pos(' error: ', ln) > 0)) then
+        failed := True;
       p1 := Pos('errors out of', ln);
       if p1 = 0 then Continue;
       p2 := Pos(' tests', ln);
       if p2 = 0 then Continue;
+      if StrToIntDef(Trim(Copy(ln, 1, p1 - 1)), 0) > 0 then failed := True;
       { extract digits between 'of ' and ' tests' }
       numStr := Trim(Copy(ln, p1 + Length('errors out of'),
                           p2 - (p1 + Length('errors out of'))));
@@ -948,11 +955,12 @@ end;
 {----------------------------------------------------------------------------
   Classify result.
 ----------------------------------------------------------------------------}
-function Classify(rc, nTest: Integer; const sErr: AnsiString): string;
+function Classify(rc, nTest: Integer; failed: Boolean; const sErr: AnsiString): string;
 begin
   if rc = -2 then Exit('FAIL');             { timeout }
   if rc = -1 then Exit('SKIP');             { skipped, missing or spawn failure }
   if rc = 0 then begin
+    if failed then Exit('FAIL');
     if (Pos('Expected:', sErr) > 0) or (Pos('expected:', sErr) > 0) then
       Exit('FAIL');
     if Pos('SOURCE-ERROR:', sErr) > 0 then Exit('FAIL');
@@ -1072,9 +1080,10 @@ procedure ReportResult(const relPath: string; rc: Integer;
 var
   cls: string;
   nT: Integer;
+  failed: Boolean;
 begin
-  nT := ParseNTest(sOut);
-  cls := Classify(rc, nT, sErr);
+  nT := ParseNTest(sOut, failed);
+  cls := Classify(rc, nT, failed, sErr);
   Writeln(cls, ' ', relPath, ' ', nT, ' ', durMs);
   Flush(Output);
   gResults.Add(cls + #9 + relPath);
