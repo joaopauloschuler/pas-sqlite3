@@ -9,9 +9,9 @@
 #   status<TAB>path<TAB>cite
 #
 # `status` one of:
-#   pas-strict  the test PASSes under bin/TclTestDriver with 0 errors.
-#               This is the CI gate (9.4.8.c) — a divergence in a
-#               pas-strict row fails the binary.  `cite` is `-`.
+#   pas-strict  FAIL blocks the strict gate (9.4.8.c). PASS requires
+#               a positive subtest count. A clean run reporting no
+#               subtests is a non-blocking SKIP. `cite` is `-`.
 #   pas-soft    the test FAILs but the failure is a documented, tracked
 #               divergence.  Non-blocking.  `cite` must name an OPEN
 #               `9.4.divbug.*` checkbox in tasklist.md.  A cite pointing
