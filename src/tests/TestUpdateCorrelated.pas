@@ -7,9 +7,8 @@
   entry point used by UPDATE / DELETE / nested clauses) did not pre-
   resolve outer-alias TK_DOTs inside SET-expression subqueries.
 
-  The SELECT path works because it routes through the heavier
-  sqlite3ResolveSelectNames walker which performs the bCorr +
-  ResolveOuterRefs pass.  This regression exercises both arms.
+  Cover qualification in SELECT and DML, including repeated aliases
+  where the nearest source has a different set of columns.
 }
 {$I ../passqlite3.inc}
 program TestUpdateCorrelated;
@@ -23,13 +22,33 @@ uses
 var
   db: PTsqlite3;
 
-procedure CheckReturning(const label_, sql, want: AnsiString);
+procedure CheckRows(const label_, sql, want: AnsiString);
 var
   oldFailures: i32;
 begin
   oldFailures := gOracleFail;
   RjExpect(db, label_, sql, want, gOracleFail);
   if gOracleFail = oldFailures then Inc(gOraclePass);
+end;
+
+procedure CheckNameError(const sql, want: AnsiString);
+var
+  stmt: PVdbe;
+  rc: i32;
+begin
+  stmt := nil;
+  rc := sqlite3_prepare_v2(db, PAnsiChar(sql), -1, @stmt, nil);
+  if (rc = SQLITE_ERROR) and (AnsiString(sqlite3_errmsg(db)) = want) then
+  begin
+    WriteLn('PASS  ', want);
+    Inc(gOraclePass);
+  end
+  else
+  begin
+    WriteLn('FAIL  ', sql, ' expected "', want, '" got "', sqlite3_errmsg(db), '"');
+    Inc(gOracleFail);
+  end;
+  sqlite3_finalize(stmt);
 end;
 
 begin
@@ -69,42 +88,80 @@ begin
   OracleCheckScalar(db, 'SELECT b FROM T WHERE a=1', '1',
               'two-level nested subquery sees t.a');
 
+  { 9.4.divbug.74.c — a qualifier can name a different source in
+    each scope. Two outer rows expose incorrect Once caching. }
+  OracleRun(db, 'CREATE TABLE u(v); INSERT INTO u(rowid,v) VALUES(5,54),(9,87);' +
+                'CREATE TABLE w(x); INSERT INTO w(rowid,x) VALUES(7,3);' +
+                'CREATE TABLE d(v); INSERT INTO d VALUES(100);' +
+                'CREATE TABLE k(x PRIMARY KEY) WITHOUT ROWID; INSERT INTO k VALUES(11);' +
+                'CREATE TABLE r(rowid); INSERT INTO r VALUES(50);');
+  CheckRows('Qualified names bind to the nearest matching column',
+    'SELECT (SELECT z.v FROM w AS z),(SELECT z.x FROM w AS z),' +
+    '(SELECT z.v+z.x FROM w z) FROM u z ORDER BY v',
+    '54|3|57;87|3|90');
+  CheckRows('An intervening scope or derived table can supply the column',
+    'SELECT (SELECT (SELECT z.v FROM w z) FROM d z),' +
+    '(SELECT * FROM (SELECT z.v FROM d z)),' +
+    '(SELECT (SELECT z.v FROM w z) FROM w z) FROM u z ORDER BY v',
+    '100|100|54;100|100|87');
+  CheckRows('Each compound arm uses its own sources',
+    'SELECT (SELECT z.v FROM w z UNION ALL SELECT z.v FROM d z),' +
+    '(SELECT 0 WHERE 0 UNION ALL SELECT z.v FROM w z) FROM u z ORDER BY v',
+    '54|54;87|87');
+  CheckRows('Declared columns precede visible rowids in each scope',
+    'SELECT (SELECT z.rowid FROM w z),(SELECT z.rowid FROM k z),' +
+    '(SELECT z.rowid FROM w z,r z),(SELECT z.rowid FROM (SELECT x FROM w) z)' +
+    ' FROM u z ORDER BY v', '7|5|50|5;7|9|50|9');
+  CheckRows('Search every outer source with the same alias',
+    'SELECT (SELECT z.v FROM w z) FROM w z,u z ORDER BY v', '54;87');
+
+  CheckNameError('SELECT (SELECT z.v FROM w z) FROM u z,d z',
+                 'ambiguous column name: z.v');
+  CheckNameError('SELECT (SELECT z.rowid FROM w z,w z) FROM u z',
+                 'ambiguous column name: z.rowid');
+  CheckNameError('SELECT (SELECT z.missing FROM w z) FROM u z',
+                 'no such column: z.missing');
+
   { returning1.test 20.1–3, reduced to three rows. The aggregate reads
     the surviving rows and t1.a in the aliased query reads the deleted row. }
   OracleRun(db, 'CREATE TABLE t1(a INTEGER PRIMARY KEY, b INT);' +
                 'INSERT INTO t1 VALUES(1,10),(2,20),(3,30); BEGIN;');
-  CheckReturning('DELETE reads the remaining rows',
+  CheckRows('DELETE reads the remaining rows',
     'DELETE FROM t1 RETURNING a,(SELECT min(a) FROM t1),' +
     '(SELECT max(a) FROM t1),(SELECT avg(a) FROM t1),(SELECT count(*) FROM t1)',
     '1|2|3|2.5|2;2|3|3|3.0|1;3|NULL|NULL|NULL|0');
   OracleRun(db, 'ROLLBACK; BEGIN;');
-  CheckReturning('DELETE distinguishes local alias and outer row',
+  CheckRows('DELETE distinguishes local alias and outer row',
     'DELETE FROM t1 RETURNING a,(SELECT min(t2.a)+t1.a*100 FROM t1 AS t2)',
     '1|102;2|203;3|NULL');
   OracleRun(db, 'ROLLBACK;');
-  CheckReturning('UPDATE distinguishes local and outer rowids',
+  CheckRows('UPDATE distinguishes local and outer rowids',
     'UPDATE t1 SET b=b+1 RETURNING a,(SELECT max(b) FROM t1),' +
     '(SELECT min(rowid) FROM t1),(SELECT rowid)',
     '1|30|1|1;2|30|1|2;3|31|1|3');
-  CheckReturning('INSERT reads each new table total',
+  CheckRows('INSERT reads each new table total',
     'INSERT INTO t1 VALUES(4,40),(5,50) RETURNING a,(SELECT sum(a) FROM t1)',
     '4|10;5|15');
 
   { returning1.test 5.5 and 8.4 with more than one modified row. }
   OracleRun(db, 'CREATE TABLE t2(x,y); INSERT INTO t2 VALUES(1,111),(2,222);');
-  CheckReturning('UPDATE re-evaluates references through SELECT and WITH',
+  CheckRows('UPDATE re-evaluates references through SELECT and WITH',
     'UPDATE t1 SET b=b+1 WHERE a<=2 RETURNING a,(SELECT b FROM t2),' +
     '(SELECT y FROM t2 WHERE t2.x=t1.a),(WITH u AS (SELECT b) SELECT * FROM u)',
     '1|12|111|12;2|22|222|22');
-  CheckReturning('A local OLD alias is an ordinary source',
+  CheckRows('A local OLD alias is an ordinary source',
     'UPDATE t1 SET b=b+1 WHERE a<=2 RETURNING a,(SELECT min(old.a) FROM t1 AS old)',
     '1|1;2|1');
 
+  CheckRows('DELETE resolves the inner alias and modified row separately',
+    'DELETE FROM t1 WHERE a<=2 RETURNING a,(SELECT y FROM t2 AS t1 WHERE t1.x=t1.a)',
+    '1|111;2|222');
+
   { returning1.test 21.0–1. Roll back the writable-schema probes. }
   OracleRun(db, 'PRAGMA writable_schema=ON; BEGIN;');
-  CheckReturning('Main schema target',
+  CheckRows('Main schema target',
     'INSERT INTO sqlite_schema DEFAULT VALUES RETURNING sqlite_schema.name', 'NULL');
-  CheckReturning('Temporary schema target',
+  CheckRows('Temporary schema target',
     'INSERT INTO sqlite_temp_schema DEFAULT VALUES RETURNING sqlite_temp_schema.name', 'NULL');
   OracleRun(db, 'ROLLBACK; PRAGMA writable_schema=OFF;');
 
