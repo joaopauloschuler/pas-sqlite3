@@ -13,7 +13,7 @@ tcl-feature	../sqlite3/test/alter3.test
 tcl-feature	../sqlite3/test/alter4.test
 tcl-feature	../sqlite3/test/alterauth.test
 tcl-feature	../sqlite3/test/alterauth2.test
-tcl-internal	../sqlite3/test/altercol.test
+tcl-feature	../sqlite3/test/altercol.test
 tcl-feature	../sqlite3/test/altercons.test
 tcl-feature	../sqlite3/test/altercons2.test
 tcl-feature	../sqlite3/test/altercorrupt.test
@@ -25,7 +25,7 @@ tcl-internal	../sqlite3/test/altermalloc.test
 tcl-internal	../sqlite3/test/altermalloc2.test
 tcl-internal	../sqlite3/test/altermalloc3.test
 tcl-internal	../sqlite3/test/alterqf.test
-tcl-internal	../sqlite3/test/altertab.test
+tcl-feature	../sqlite3/test/altertab.test
 tcl-feature	../sqlite3/test/altertab2.test
 tcl-feature	../sqlite3/test/altertab3.test
 tcl-feature	../sqlite3/test/altertrig.test
