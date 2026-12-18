@@ -170,6 +170,34 @@ begin
   CheckPrepareError('INSERT INTO dst VALUES(1,42) ON CONFLICT(k) DO UPDATE ' +
     'SET v=(SELECT * FROM (SELECT 1 LIMIT excluded.k))', 'no such column: excluded.k');
 
+  { 9.4.divbug.74.d — the alias a refers to dst in SET and d in WHERE.
+    Only the first a.v tracks dst.v. Both aliases survive a table rename. }
+  OracleRun(db, 'UPDATE dst SET v=10*k; CREATE TABLE src(id,y);' +
+    'CREATE TRIGGER tr AFTER INSERT ON src BEGIN INSERT INTO dst ' +
+    'VALUES(new.id,new.y) ON CONFLICT(k) DO UPDATE ' +
+    'SET v=(SELECT a.v FROM dst AS a WHERE a.k=new.y) ' +
+    'WHERE (SELECT dst.v < a.v FROM dst,d AS a WHERE dst.k=new.id); END;' +
+    'ALTER TABLE dst RENAME COLUMN v TO "new v";');
+  OracleCheckScalar(db, 'SELECT sql FROM sqlite_schema WHERE name=''tr''',
+    'CREATE TRIGGER tr AFTER INSERT ON src BEGIN INSERT INTO dst ' +
+    'VALUES(new.id,new.y) ON CONFLICT(k) DO UPDATE ' +
+    'SET "new v"=(SELECT a."new v" FROM dst AS a WHERE a.k=new.y) ' +
+    'WHERE (SELECT dst."new v" < a.v FROM dst,d AS a WHERE dst.k=new.id); END',
+    'RENAME COLUMN updates qualified references to dst in the stored trigger');
+  OracleRun(db, 'INSERT INTO src VALUES(1,2)');
+  CheckRows('Trigger copies the selected value after RENAME COLUMN',
+    'SELECT * FROM dst ORDER BY k', '1|20;2|20');
+  OracleRun(db, 'ALTER TABLE dst RENAME TO target');
+  OracleCheckScalar(db, 'SELECT sql FROM sqlite_schema WHERE name=''tr''',
+    'CREATE TRIGGER tr AFTER INSERT ON src BEGIN INSERT INTO "target" ' +
+    'VALUES(new.id,new.y) ON CONFLICT(k) DO UPDATE ' +
+    'SET "new v"=(SELECT a."new v" FROM "target" AS a WHERE a.k=new.y) ' +
+    'WHERE (SELECT "target"."new v" < a.v FROM "target",d AS a WHERE "target".k=new.id); END',
+    'RENAME TABLE preserves aliases in the stored trigger');
+  OracleRun(db, 'UPDATE target SET "new v"=96 WHERE k=2; INSERT INTO src VALUES(1,2)');
+  CheckRows('Trigger copies the selected value after RENAME TABLE',
+    'SELECT * FROM target ORDER BY k', '1|96;2|96');
+
   { returning1.test 20.1–3, reduced to three rows. The aggregate reads
     the surviving rows and t1.a in the aliased query reads the deleted row. }
   OracleRun(db, 'CREATE TABLE t1(a INTEGER PRIMARY KEY, b INT);' +
