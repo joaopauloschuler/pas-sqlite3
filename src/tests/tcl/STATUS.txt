@@ -1180,7 +1180,7 @@ pas-strict	../sqlite3/test/win32heap.test	-
 pas-skip	../sqlite3/test/win32lock.test	9.4.8.f.5
 pas-strict	../sqlite3/test/win32longpath.test	-
 pas-strict	../sqlite3/test/win32nolock.test	-
-pas-skip	../sqlite3/test/window1.test	9.4.8.f.5
+pas-strict	../sqlite3/test/window1.test	-
 pas-strict	../sqlite3/test/window2.test	-
 pas-strict	../sqlite3/test/window3.test	-
 pas-strict	../sqlite3/test/window4.test	-

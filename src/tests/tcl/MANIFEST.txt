@@ -1148,7 +1148,7 @@ tcl-feature	../sqlite3/test/win32heap.test
 tcl-internal	../sqlite3/test/win32lock.test
 tcl-feature	../sqlite3/test/win32longpath.test
 tcl-feature	../sqlite3/test/win32nolock.test
-tcl-internal	../sqlite3/test/window1.test
+tcl-feature	../sqlite3/test/window1.test
 tcl-feature	../sqlite3/test/window2.test
 tcl-feature	../sqlite3/test/window3.test
 tcl-feature	../sqlite3/test/window4.test

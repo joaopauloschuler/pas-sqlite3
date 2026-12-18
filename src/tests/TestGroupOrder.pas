@@ -49,7 +49,7 @@ var
   db: PTsqlite3;
   failures: i32 = 0;
 
-{ Invalid aggregate use must fail during preparation, before any write. }
+{ Invalid queries must fail during preparation, before any write. }
 procedure ExpectError(const label_, sql, want: AnsiString);
 var
   pStmt: PVdbe;
@@ -230,6 +230,21 @@ begin
   RjExpect(db, 'T42 aggregate belongs to the intermediate SELECT',
            'SELECT (SELECT (SELECT sum((SELECT v UNION SELECT val))) FROM g) FROM dst ORDER BY v',
            '12;18', failures);
+
+  { window1-67.1/2. Table lookup precedes compound ORDER BY matching. }
+  ExpectError('T43 missing source in a named window',
+              'SELECT grp FROM g UNION SELECT val FROM g ORDER BY ' +
+              '(SELECT row_number() OVER w WINDOW w AS (ORDER BY (SELECT 1 FROM missing)))',
+              'no such table: missing');
+  ExpectError('T44 named window sees the local CTE',
+              'SELECT grp FROM g UNION SELECT val FROM g ORDER BY ' +
+              '(WITH t AS (SELECT 1) SELECT row_number() OVER w ' +
+              'WINDOW w AS (ORDER BY (SELECT 1 FROM t)))',
+              '1st ORDER BY term does not match any column in the result set');
+  ExpectError('T45 CTE scope ends before the next ORDER BY term',
+              'SELECT grp FROM g UNION SELECT val FROM g ORDER BY ' +
+              '(WITH t AS (SELECT 1) SELECT 1 FROM t), (SELECT 1 FROM t)',
+              'no such table: t');
 
   sqlite3_close(db);
 
