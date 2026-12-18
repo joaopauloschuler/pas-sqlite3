@@ -53,54 +53,52 @@ Run the dependency checker:
 src/tests/build.sh
 ```
 
-This will:
+The script prepares the C reference library, compiles the Pascal programs
+into `bin/` and runs the regression gate. Use `SKIP_REGRESSION=1` for a
+build only. Some specialized tests also launch an existing upstream shell
+at `../sqlite3/sqlite3`.
 
-1. Build `libsqlite3.so` from `../sqlite3/` via upstream's own build system
-   (with `SQLITE_DEBUG`, `SQLITE_ENABLE_EXPLAIN_COMMENTS`, and
-   `SQLITE_ENABLE_API_ARMOR` for differential-testing fidelity).
-2. Compile all Pascal test binaries into `bin/`.
+### C reference library
 
-### Compile-time feature parity with the oracle
+`src/tests/build_oracle.sh` runs upstream `configure --enable-shared
+--disable-amalgamation` in a temporary directory under `bin/`, then
+`make libsqlite3.so`. The library uses the individual SQLite objects and
+`-O2 -fPIC -UNDEBUG -DSQLITE_DEBUG -DSQLITE_ENABLE_EXPLAIN_COMMENTS
+-DSQLITE_ENABLE_API_ARMOR`. The Pascal debug switch is independent.
+The build leaves `../sqlite3/` untouched. Upstream's default make target
+would generate the amalgamation even with this configure switch.
 
-Because correctness is defined **differentially against the C oracle**, the
-Pascal port and the Tcl harness must expose the *same compile-time feature set*
-as the oracle build. A mismatch makes tests fail (or pass) for the wrong
-reason, even when the engine itself is correct.
+The helper checks the recipe, GCC executable, SQLite version, build files,
+split sources and library checksum before reusing `bin/libsqlite3.so`.
+It repairs both relative links in `src/` (`libsqlite3.so` and
+`libsqlite3.so.0`) on each run. To force a fresh C build, remove
+`bin/libsqlite3.stamp` and run `src/tests/build_oracle.sh`.
 
-Inspect the oracle's flags at any time with:
+### Compile-time feature parity
+
+Inspect the library loaded by the Pascal bindings after building the tests.
+The smoke program writes the SQLite version and source ID to stderr and
+one `sqlite3_compileoption_get()` entry per line to stdout.
 
 ```bash
-../sqlite3/sqlite3 :memory: "SELECT name FROM pragma_compile_options;"
+LD_LIBRARY_PATH=src/ bin/TestSmoke --compile-options
 ```
 
-As of 3.53.0 the oracle build **enables** `ENABLE_FTS3`/`FTS4`, `ENABLE_RTREE`,
-`ENABLE_PERCENTILE`, `ENABLE_OFFSET_SQL_FUNC`, `ENABLE_DBPAGE_VTAB`,
-`ENABLE_DBSTAT_VTAB`, `ENABLE_BYTECODE_VTAB`, `ENABLE_STMTVTAB`,
-`ENABLE_UNKNOWN_SQL_FUNCTION`, `ENABLE_MATH_FUNCTIONS`, `STRICT_SUBTYPE`,
-`DQS=0`; and **does not** define `ENABLE_PREUPDATE_HOOK`, `ENABLE_SNAPSHOT`,
-`ENABLE_SESSION`, `ENABLE_MEMORY_MANAGEMENT`, `ENABLE_UNLOCK_NOTIFY`,
-`ENABLE_COLUMN_METADATA`, `ENABLE_NULL_TRIM`, `ENABLE_FTS5`, or
-`ENABLE_UPDATE_DELETE_LIMIT`. The core on-disk defaults (`auto_vacuum=0`,
-`page_size=4096`, `encoding=UTF-8`, `journal=delete`, `cache_size=-2000`,
-`synchronous=2`) match the port.
+Choose the reference that matches the test. For example, the local SQLite
+3.53.0 builds have these differences.
 
-Two mechanisms keep the harness aligned:
+| Consumer | C reference | Selected compile options |
+| --- | --- | --- |
+| Pascal differential tests using `csqlite3.pas` | `bin/libsqlite3.so` | `DEBUG`, `ENABLE_API_ARMOR`, `ENABLE_EXPLAIN_COMMENTS`, `ENABLE_MATH_FUNCTIONS`, `ENABLE_PERCENTILE`, `DEFAULT_PAGE_SIZE=4096` |
+| Shell and specialized FTS tests | `../sqlite3/sqlite3` | Adds `DQS=0`, `STRICT_SUBTYPE`, `ENABLE_FTS3`, `ENABLE_FTS4`, `ENABLE_RTREE` and shell virtual tables |
+| Upstream Tcl tests | `../sqlite3/testfixture` | `TEST`, `NO_SYNC`, `ENABLE_CARRAY`, `DEFAULT_PAGE_SIZE=1024` |
 
-- **`ifcapable` flags** live in `src/tests/tcl/tester_min.tcl` (mirroring
-  upstream `test_config.c`). Any capability **not** explicitly pinned there
-  defaults to `1`, so a feature the oracle *omits* must be pinned to `0` or its
-  tests will run a feature path the engine lacks (symptom: `... was omitted at
-  compile-time`, `no such function`, or a wrong-branch result). Currently
-  pinned to `0`: `columnmetadata`, `null_trim`, `preupdate`, `snapshot`,
-  `session`, `memorymanage`, `unlock_notify`, `fts3`/`fts5`, `stat4`, … Before
-  "fixing" a compile-flag-gated test, check `sqlite_compileoption_used` on the
-  real oracle `.so` rather than implementing the feature.
-- **Engine defines** live in `src/passqlite3.inc`. Keep these in lockstep with
-  the oracle. **Known divergence:** the port's parser is built
-  `SQLITE_UDL_CAPABLE_PARSER`, so it *accepts* `DELETE/UPDATE … LIMIT` whereas
-  the oracle (no `ENABLE_UPDATE_DELETE_LIMIT`) rejects it as a syntax error —
-  this diverges `e_delete`, `upfrom2`, `wherelimit2`. See `tasklist.md` 6.40 for
-  the full feature-gap inventory.
+Upstream `main.mk` builds the regular shell with its own embedded engine and
+`SHELL_OPT`. The development target `sqlite3d` uses split objects. For
+library parity, use the smoke output above. Check Pascal engine defines in
+`src/passqlite3.inc` and Tcl capabilities separately in
+`src/tests/tcl/tester_min.tcl`. For example, the harness enables `fts3` and
+disables `fts5` and `stat4`. See `tasklist.md` 6.40 and 6.41 for feature gaps.
 
 ---
 
@@ -110,20 +108,9 @@ Two mechanisms keep the harness aligned:
 LD_LIBRARY_PATH=src/ bin/TestSmoke
 ```
 
-Expected output:
-
-```
-sqlite3 version : 3.53.0
-csq_open_v2     : OK
-csq_prepare_v2  : OK
-csq_step        : SQLITE_ROW
-column value    : 1
-csq_step (done) : SQLITE_DONE
-csq_finalize    : OK
-csq_close       : OK
-
-TestSmoke PASSED.
-```
+The smoke test checks the three required debug, API armor and EXPLAIN
+options, then runs `SELECT 1` in memory. A successful run ends with
+`PASS: TestSmoke (all steps)`.
 
 ---
 

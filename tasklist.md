@@ -44,8 +44,10 @@ assertions.  Two gates matter:
   narrow runtime divergence to a numbered "Open Bugs" bullet.  When a Diag
   starts passing, tick the bullet.
 
-Build with `src/tests/build.sh`; run binaries with
-`LD_LIBRARY_PATH=src/ bin/<TestName>`.
+Build with `src/tests/build.sh` and run binaries with
+`LD_LIBRARY_PATH=src/ bin/<TestName>`. Inspect the C library used by
+`csqlite3.pas` with `LD_LIBRARY_PATH=src/ bin/TestSmoke --compile-options`.
+The upstream shell and Tcl testfixture have their own compile options.
 
 FPC porting traps that recur often enough to call out up-front:
 
@@ -194,14 +196,11 @@ FPC porting traps that recur often enough to call out up-front:
 - [X] **6.40.8** Misc test SQL fns: added test_setsubtype/test_getsubtype to
 - [~] **6.40.9** WAL/blob harness cmds: ported blob_reopen, wal_checkpoint_v2, mmap_warm, interrupt, is_interrupted, utf8_to_utf8 + utf8To8Inplace (TestModuleTest1.pas; test1.c:1824/5984/6005/7685/8734, test_hexio.c:306). incrblob3 29→4 err, badutf2/mmapwarm cmds pass. TODO: port quota_glob (test_quota.c VFS shim — large).
 
-### 6.41 — Unported features the ORACLE HAS (real coverage gaps, surfaced by the 2026-06-09 empty-PASS audit)
+### 6.41 — Feature gaps surfaced by the 2026-06-09 empty-PASS audit
 
-> These three are honest porting gaps where the oracle binary supports the
-> feature (per its `PRAGMA compile_options`), so tests COULD be verified
-> against it today — unlike the 6.40-era gaps gated on oracle absence.
-> Each currently empties its `.test` files via a `tester_min.tcl`
-> capability flag = 0 (the files record `PASS <path> 0 <ms>` — vacuous).
-> Flip the flag only when the feature lands.
+> The first three gaps affect coverage through `tester_min.tcl` capability
+> flags. Check each feature against the relevant reference build before
+> enabling it. For example, the original audit included shell-only options.
 
 - [ ] **6.41.1** **Shared-cache mode** (ENGINE, L; btree.c shared-Btree
   path + table-lock machinery). Port is deliberately on the
@@ -217,25 +216,28 @@ FPC porting traps that recur often enough to call out up-front:
   ported"); oracle has MAX_MMAP_SIZE=0x7fff0000. Gates `mmap=0` →
   empties mmap2, mmapcorrupt, bigmmap.
 - [ ] **6.41.3** **rtree extension** (EXT, L; ext/rtree/rtree.c ~4.5 kLOC
-  + geopoly). No rtree module exists anywhere in the Pascal sources;
-  oracle is compiled with ENABLE_RTREE. Gates `rtree=0` → empties
+  + geopoly). No rtree module exists anywhere in the Pascal sources.
+  Only the local C shell has ENABLE_RTREE. Gates `rtree=0` → empties
   rtree.test (permutation driver) and contributes to vtabK skip.
   Port order/precedent: follow the fts3 module pattern
   (passqlite3fts3.pas, auto-registered at openDatabase).
+- [X] **6.41.4 prerequisite** `src/tests/build_oracle.sh` builds the split-source
+  library in isolation and verifies its cached inputs and binary. The local
+  3.53.0 library reports 43 options via `bin/TestSmoke --compile-options`,
+  the regular shell 54 and the Tcl testfixture 51.
 - [ ] **6.41.4** **`PRAGMA compile_options` / `sqlite3_compileoption_used`
   divergence** (API, S; passqlite3main.pas:3676 `sqlite3azCompileOpt`).
   The port's table reports only 6 entries (`COMPILER=fpc`,
   `DIRECT_OVERFLOW_READ`, `ENABLE_MATH_FUNCTIONS`, `OMIT_DEPRECATED`,
-  `OMIT_LOAD_EXTENSION`, `THREADSAFE=1`) vs. the oracle's ~55 (audited
-  2026-06-10): missing all `MAX_*`/`DEFAULT_*` values plus `DQS=0`,
-  `STRICT_SUBTYPE`, `TEMP_STORE=1`, `ATOMIC_INTRINSICS=1`,
+  `OMIT_LOAD_EXTENSION`, `THREADSAFE=1`). The linked library also reports
+  `MAX_*`/`DEFAULT_*` values, `TEMP_STORE=1`, `ATOMIC_INTRINSICS=1`,
   `MUTEX_PTHREADS`, `SYSTEM_MALLOC`, `HAVE_ISNAN`,
-  `MALLOC_SOFT_LIMIT=1024`, and the `ENABLE_*` extension set (those
-  follow 6.40.1/6.41.x as the features land). Worse, two entries are
-  affirmatively WRONG vs. the oracle: it claims `OMIT_DEPRECATED` and
-  `OMIT_LOAD_EXTENSION` while the oracle build compiles BOTH features
-  in (neither appears in its compile_options). Also `passqlite3.inc:47`
-  defines `SQLITE_OMIT_AUTOINIT`, which the oracle does not. Any test
+  `MALLOC_SOFT_LIMIT=1024` and `ENABLE_PERCENTILE`. The old audit picked
+  up `DQS=0`, `STRICT_SUBTYPE` and extra extensions from the regular shell.
+  The port reports `OMIT_DEPRECATED` and `OMIT_LOAD_EXTENSION` even though
+  the C library compiles both features in. The apparent definition of
+  `SQLITE_OMIT_AUTOINIT` at `passqlite3.inc:47` is inside a comment and
+  FPC leaves it undefined. Any test
   branching on `sqlite_compileoption_used()` /
   `sqlite_compileoption_get()` / `PRAGMA compile_options` for an option
   in the gap silently takes a different path on the two engines —
@@ -301,8 +303,9 @@ Windows-only entry points (`sqlite3_win32_*`) and pure typedefs are excluded.
 > `corruptN-6.3`/`corruptK-3.3` need deeper btree cell-overflow / cursor-save corruption checks.
 > Many other pas-soft files now pass (joinC, windowE, collate4, count, etc.) — tasklist notes stale.
 
-Each 9.x lands a self-contained gate.  All four use the same C oracle:
-`libsqlite3.so` from `../sqlite3/` (already built by `src/tests/build.sh`).
+Each 9.x lands a self-contained gate. Pascal differential tests use
+`bin/libsqlite3.so` built from `../sqlite3/` by `src/tests/build.sh`.
+Shell and Tcl comparisons use their respective reference programs.
 Pascal output → C output diff is the only pass criterion; any deviation
 is a port bug (see top of file).  All gates must run unattended under
 `src/tests/build.sh` and exit non-zero on first divergence so CI catches
@@ -1505,9 +1508,9 @@ and can be added later via a small C entry stub.
    `btree.c` lines 2400–2600" is a natural commit unit; (b) grep in a 5 k-line
    file beats grep in a 250 k-line one; (c) upstream patches land in specific
    files — tracking what needs re-porting is trivial with split, painful with
-   amalgamation; (d) using upstream's own `./configure && make` to build the
-   oracle means compile flags, generated headers, and link order all stay
-   correct by construction, without a bespoke gcc invocation that would drift.
+   amalgamation. (d) Upstream `configure --disable-amalgamation` and
+   `make libsqlite3.so` handle generated headers and link order. The default
+   `all` target would also build the amalgamation for the regular shell.
 
 4. **`{$MODE OBJFPC}`, not `{$MODE DELPHI}`.** Matches pas-core-math and
    pas-bzip2. Enables `inline`, operator overloading, and modern syntax.

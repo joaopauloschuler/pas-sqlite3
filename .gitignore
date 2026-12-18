@@ -3,6 +3,7 @@
 *.ppu
 *.a
 *.so
+/src/libsqlite3.so.0
 *.exe
 # Test binaries
 src/test_*

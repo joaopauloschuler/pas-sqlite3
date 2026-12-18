@@ -36,6 +36,7 @@ program TestSmoke;
 
   Run with:
     LD_LIBRARY_PATH=src/ bin/TestSmoke
+    LD_LIBRARY_PATH=src/ bin/TestSmoke --compile-options
 }
 
 uses
@@ -62,11 +63,31 @@ var
   rc:   Int32;
   ver:  PChar;
   val:  Int32;
+  opt:  PChar;
+  i:    Int32;
 begin
-  { 1. Library version }
+  { 1. Library version and differential build profile. Catch an accidental
+    fallback to the system libsqlite3 before comparing the two engines. }
   ver := csq_libversion;
   if (ver = nil) or (ver^ = #0) then
     Fail('csq_libversion returned empty string');
+  if (csq_compileoption_used('DEBUG') = 0) or
+     (csq_compileoption_used('ENABLE_API_ARMOR') = 0) or
+     (csq_compileoption_used('ENABLE_EXPLAIN_COMMENTS') = 0) then
+    Fail('unexpected SQLite build, run src/tests/build_oracle.sh and set LD_LIBRARY_PATH=src');
+
+  if ParamStr(1) = '--compile-options' then
+  begin
+    WriteLn(StdErr, 'SQLite ', ver, ' ', csq_sourceid);
+    i := 0;
+    repeat
+      opt := csq_compileoption_get(i);
+      if opt = nil then Break;
+      WriteLn(opt);
+      Inc(i);
+    until False;
+    Halt(0);
+  end;
   WriteLn('sqlite3 version : ', ver);
 
   { 2. Open in-memory database }
