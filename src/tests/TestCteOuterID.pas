@@ -107,6 +107,30 @@ begin
     'SELECT 3 AS z WHERE (SELECT z-1 AS z WHERE z=2)',
     '3', 'alias definition can still reference outer alias');
 
+  { Local names in a FROM subquery or CTE may be unknown until expansion. }
+  OracleCheckScalar(db,
+    'SELECT 9 AS rowid WHERE (SELECT 1 FROM (SELECT rowid AS y FROM T) WHERE y=2)',
+    '9', 'FROM subquery sees local rowid');
+  OracleCheckScalar(db,
+    'SELECT 9 AS rowid WHERE (SELECT 1 FROM (SELECT rowid AS y FROM T) WHERE y=9)',
+    '', 'FROM subquery ignores shadowed outer rowid alias');
+  OracleCheckScalar(db,
+    'SELECT 9 AS a WHERE (SELECT 1 FROM (SELECT a AS y FROM (SELECT * FROM T)) WHERE y=2)',
+    '9', 'expanded star supplies local column');
+  OracleCheckScalar(db,
+    'SELECT 9 AS a WHERE (SELECT 1 FROM (SELECT a AS y FROM'
+    + ' (SELECT a FROM T UNION ALL SELECT 1 AS c)) WHERE y=2)',
+    '9', 'leftmost compound arm supplies local name');
+  OracleCheckScalar(db,
+    'SELECT 9 AS rowid WHERE (WITH k AS (SELECT rowid AS y FROM T) SELECT 1 FROM k WHERE y=2)',
+    '9', 'CTE sees local rowid');
+  OracleCheckScalar(db,
+    'SELECT sum(a) FROM T WHERE (SELECT 1 FROM (SELECT rowid AS y FROM T) WHERE y=2)',
+    '3', 'local rowid shadows outer table rowid');
+  OracleCheckScalar(db,
+    'SELECT sum(a) FROM T WHERE (SELECT rowid)=2',
+    '2', 'unshadowed rowid still correlates each outer row');
+
   { Hero case: WITH RECURSIVE … step references the CTE column from
     inside an EXISTS nested inside printf().  The recursion fires only
     when printf('%d', nlz)='1', which never matches for nlz=0, so the

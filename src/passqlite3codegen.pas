@@ -2516,7 +2516,8 @@ function  sqlite3ResolveExprListNames(pNC: PNameContext;
 procedure sqlite3ResolveSelectNames(pParse: PParse; p: PSelect;
   pOuterNC: PNameContext);
 { Forward decls needed by sqlite3ResolveSelectNames nested procs: }
-procedure sqlite3SelectExpand(pParse: PParse; pSelect: PSelect);
+procedure sqlite3SelectExpand(pParse: PParse; pSelect: PSelect;
+  pOuterNC: PNameContext = nil);
 procedure sqlite3SelectAddTypeInfo(pParse: PParse; pSelect: PSelect);
 function  sqlite3ResolveSelfReference(pParse: PParse; pTab: PTable2;
   type_: i32; pExpr: PExpr; pList: PExprList): i32;
@@ -11243,7 +11244,7 @@ end;
 procedure sqlite3ResolveSelectNames(pParse: PParse; p: PSelect;
   pOuterNC: PNameContext);
 var
-  ncFlags: i32;   { NC_UEList visibility in this SELECT's subqueries }
+  sSelectNC: TNameContext;  { Current arm, visible to subqueries }
   pInnerNC: PNameContext;  { Inner SELECTs traversed during pre-binding }
 
   procedure ResolveExprList(pList: PExprList); forward;
@@ -11866,13 +11867,7 @@ var
       if ColumnInSrcList(pInnerSrc, pW^.u.zToken, pInItem, iInCol) then Exit;
       if ColumnInSrcList(pOuterSrc, pW^.u.zToken, pOutItem, iOutCol) then
       begin Result := True; Exit; end;
-      { autoindex5-2.2 — bare rowid climbing to an outer VisibleRowid source
-        (resolve.c:471..503 cntTab climb).  Only when the inner scope has no
-        VisibleRowid source of its own (otherwise the inner resolver binds it). }
-      if (sqlite3IsRowid(pW^.u.zToken) <> 0)
-         and (not SrcListHasVisibleRowid(pInnerSrc))
-         and SrcListHasVisibleRowid(pOuterSrc) then
-      begin Result := True; Exit; end;
+      { A rowid match is checked after expansion by ResolveOuterName. }
       Exit;
     end;
     if pW^.op = TK_DOT then Exit;
@@ -12060,21 +12055,8 @@ var
           pOutItem^.colUsed := pOutItem^.colUsed or (Bitmask(1) shl (BMS - 1));
         Exit;
       end;
-      { autoindex5-2.2 — rowid climbs to the nearest outer VisibleRowid source
-        when the inner scope has none (resolve.c:471..503 + 619..638). }
-      if (sqlite3IsRowid(pW^.u.zToken) <> 0)
-         and (not SrcListHasVisibleRowid(pInnerSrc)) then
-      begin
-        pOutItem := FirstVisibleRowidItem(pOuterSrc);
-        if pOutItem <> nil then
-        begin
-          pW^.op      := TK_COLUMN;
-          pW^.iTable  := pOutItem^.iCursor;
-          pW^.iColumn := i16(-1);
-          pW^.y.pTab  := pOutItem^.pSTab;
-          pW^.affExpr := AnsiChar(SQLITE_AFF_INTEGER);
-        end;
-      end;
+      { An unexpanded local table may supply rowid. Leave pseudo-column
+        lookup for ResolveOuterName, after local name resolution. }
       Exit;
     end;
     if pW^.op = TK_DOT then Exit;
@@ -12140,218 +12122,76 @@ var
     end;
   end;
 
-  { resolver01-7.1/7.2 — NC_UEList outer result-alias fallback.
-    Mirrors the lookupName NameContext-chain walk (resolve.c:658..698):
-    after the inner SrcList scan fails (cnt==0) the loop advances
-    pNC=pNC->pNext, incrementing nSubquery, and for any outer NameContext
-    carrying NC_UEList it scans pNC->uNC.pEList for an ENAME_NAME alias
-    matching the bare column and calls resolveAlias(pParse,pEList,j,pExpr,
-    nSubquery).  The outer NameContext established for the outer query's
-    WHERE/HAVING/etc carries NC_UEList = the outer p->pEList (resolve.c:
-    1978..1988), and the inner result-set list is resolved with that NC as
-    sNC.pNext (resolve.c:1950..1953) — so a correlated subquery's bare
-    result expression can bind to the outer query's result-set alias.
-
-      SELECT 2 AS x WHERE (SELECT x AS y WHERE 3>y);
-
-    The inner `x` matches no inner FROM column (none) and no outer FROM
-    column (none) but matches the outer pEList alias `x`, so it is swapped
-    for a copy of the outer `2` with nSubquery=1.  The inner `WHERE 3>y`
-    binds `y` against the inner select's own pEList via ResolveAliasInWhere.
-
-    This pre-resolution runs against the OUTER p^.pEList before the inner
-    per-Select resolver; it only fires for bare TK_IDs that bind neither in
-    the inner FROM nor the outer FROM, so it cannot mask a real column. }
-  { window1-43.x — forward decl (definition at the HAVING-alias block below)
-    so the subquery-alias arm can reject "misuse of aliased window function"
-    per resolve.c:679..683. }
   function ExprIsOrContainsAggregate(pX: PExpr): i32; forward;
-  procedure ResolveOuterAliasIDsDepth(pW: PExpr; pInnerSrc: PSrcList;
-             pOuterEList: PExprList; pAliasSrc: PSrcList; nSub: i32); forward;
-  procedure WalkAliasDeepFromSubqueries(pSel: PSelect; pOuterEList: PExprList;
-             pAliasSrc: PSrcList; nSub: i32); forward;
 
-  procedure ResolveOuterAliasIDsInListDepth(pList: PExprList;
-             pInnerSrc: PSrcList; pOuterEList: PExprList; pAliasSrc: PSrcList;
-             nSub: i32);
-  var k_: i32;
-  begin
-    if pList = nil then Exit;
-    for k_ := 0 to pList^.nExpr - 1 do
-      ResolveOuterAliasIDsDepth(ExprListItems(pList)[k_].pExpr,
-                                pInnerSrc, pOuterEList, pAliasSrc, nSub);
-  end;
-
-  procedure ResolveOuterAliasIDsInSelect(pArm: PSelect; pOuterEList: PExprList;
-             pAliasSrc: PSrcList; nSub: i32);
+  { resolve.c:619..700 — consult enclosing rowids and result aliases only
+    after the current SELECT's columns and visible rowid. FROM subqueries
+    and CTEs can expose names unknown until expansion has populated their
+    tables and expanded wildcards. }
+  function ResolveOuterName(pE: PExpr): Boolean;
   var
-    sNC: TNameContext;
+    pNC, pRef: PNameContext;
+    pItem: PExprListItem;
+    pMatch: PSrcItem;
+    iCol, nSub: i32;
   begin
-    PushInnerContext(sNC, pArm);
-    ResolveOuterAliasIDsInListDepth(pArm^.pEList, pArm^.pSrc, pOuterEList, pAliasSrc, nSub);
-    sNC.uNC.pEList := pArm^.pEList;
-    ResolveOuterAliasIDsDepth(pArm^.pWhere, pArm^.pSrc, pOuterEList, pAliasSrc, nSub);
-    ResolveOuterAliasIDsDepth(pArm^.pHaving, pArm^.pSrc, pOuterEList, pAliasSrc, nSub);
-    ResolveOuterAliasIDsInListDepth(pArm^.pGroupBy, pArm^.pSrc, pOuterEList, pAliasSrc, nSub);
-    ResolveOuterAliasIDsInListDepth(pArm^.pOrderBy, pArm^.pSrc, pOuterEList, pAliasSrc, nSub);
-    pInnerNC := sNC.pNext;
-  end;
-
-  { Descend into every clause / CTE body / FROM-subquery of pSel, scanning for
-    bare TK_IDs that bind to the OUTER result-set alias pOuterEList.  nSub is
-    the subquery distance from pSel's clauses up to pOuterEList (>=1).  Mirrors
-    the lookupName pNC->pNext climb (resolve.c:658..698) that increments
-    nSubquery per NameContext level: an outer result alias is visible from
-    arbitrarily-deep correlated subqueries / CTE bodies. }
-  procedure WalkAliasDeepFromSubqueries(pSel: PSelect; pOuterEList: PExprList;
-             pAliasSrc: PSrcList; nSub: i32);
-  var
-    pWth_:  PWith;
-    pBase_: PCte;
-    pBody_: PSelect;
-    base_d: PSrcItem;
-    pIt_d:  PSrcItem;
-    iC_, j_d: i32;
-    pDeep_: PSelect;
-  begin
-    if (pSel = nil) or (pOuterEList = nil) then Exit;
-    { Sibling/nested CTE bodies of pSel's own WITH clause (e.g. with2-10.1's
-      `WITH t1(a) AS (VALUES(c))`, where c is the outer alias). }
-    pWth_ := pSel^.pWith;
-    if (pWth_ <> nil) and (pWth_^.nCte > 0) then
+    Result := False;
+    pNC := pOuterNC;
+    nSub := 1;
+    while (pNC <> nil) and (pNC^.pWinSelect <> nil) do
     begin
-      pBase_ := PCte(PByte(pWth_) + SZ_WITH_HEADER);
-      for iC_ := 0 to pWth_^.nCte - 1 do
+      { An alias never supersedes a column of its own SELECT (shell5-5.1).
+        The outer-column passes handle declared columns separately. }
+      if ColumnInSrcList(pNC^.pSrcList, pE^.u.zToken, pMatch, iCol) then Exit;
+      if sqlite3IsRowid(pE^.u.zToken) <> 0 then
       begin
-        pBody_ := pBase_[iC_].pSelect;
-        while pBody_ <> nil do
+        pMatch := FirstVisibleRowidItem(pNC^.pSrcList);
+        if pMatch <> nil then
         begin
-          if (pBody_^.selFlags and SF_HasTypeInfo) = 0 then
-          begin
-            ResolveOuterAliasIDsInSelect(pBody_, pOuterEList, pAliasSrc, nSub);
-            WalkAliasDeepFromSubqueries(pBody_, pOuterEList, pAliasSrc, nSub);
-          end;
-          pBody_ := pBody_^.pPrior;
+          pE^.op      := TK_COLUMN;
+          pE^.iTable  := pMatch^.iCursor;
+          pE^.iColumn := i16(-1);
+          pE^.y.pTab  := pMatch^.pSTab;
+          pE^.affExpr := AnsiChar(SQLITE_AFF_INTEGER);
+          pMatch^.fg.fgBits2 := pMatch^.fg.fgBits2 or $80;  { rowidUsed }
+          Break;
         end;
       end;
-    end;
-    { FROM-subqueries of pSel: one level deeper, so nSub+1. }
-    if pSel^.pSrc = nil then Exit;
-    base_d := SrcListItems(pSel^.pSrc);
-    for j_d := 0 to pSel^.pSrc^.nSrc - 1 do
-    begin
-      pIt_d := PSrcItem(PByte(base_d) + j_d * SizeOf(TSrcItem));
-      if (pIt_d^.fg.fgBits and SRCITEM_FG_IS_SUBQUERY) = 0 then Continue;
-      if pIt_d^.u4.pSubq = nil then Continue;
-      pDeep_ := pIt_d^.u4.pSubq^.pSelect;
-      while pDeep_ <> nil do
+      if (pNC^.ncFlags and NC_UEList) <> 0 then
       begin
-        ResolveOuterAliasIDsInSelect(pDeep_, pOuterEList, pAliasSrc, nSub + 1);
-        WalkAliasDeepFromSubqueries(pDeep_, pOuterEList, pAliasSrc, nSub + 1);
-        pDeep_ := pDeep_^.pPrior;
-      end;
-    end;
-  end;
-
-  procedure ResolveOuterAliasIDsDepth(pW: PExpr; pInnerSrc: PSrcList;
-             pOuterEList: PExprList; pAliasSrc: PSrcList; nSub: i32);
-  var
-    j_:                i32;
-    itemsE:            PExprListItem;
-    pOrig:             PExpr;
-    zAs:               PAnsiChar;
-    pSub_:             PSelect;
-  begin
-    if pW = nil then Exit;
-    if pW^.op = TK_ID then
-    begin
-      if (pW^.u.zToken = nil) or (pOuterEList = nil) then Exit;
-      if (pW^.flags and EP_IntValue) <> 0 then Exit;
-      if NameInInnerContext(pW, pInnerSrc) then Exit;
-      { Inner scope wins; an outer FROM column is handled by ResolveOuterIDs.
-        Mirror lookupName's `cnt==0` gate (resolve.c:658): the outer
-        result-set alias is consulted ONLY when the bare name matches no real
-        column in the inner FROM scope.  Use BareColMaybeInner (not
-        ColumnInSrcList) so an UNEXPANDED inner FROM-item — its pSTab still nil
-        because this pre-resolve pass runs before sqlite3ResolveSelectNames —
-        is matched by NAME via the schema / its result-column list.  Otherwise
-        e.g. `(SELECT b FROM t4)` nested in a HAVING subquery has t4 unexpanded,
-        ColumnInSrcList misses t4.b, and the outer alias `b` wrongly shadows the
-        inner table's real column (in-23.0). }
-      if BareColMaybeInner(pInnerSrc, pW^.u.zToken) then Exit;
-      { 9.4.divbug.93.a / shell5-5.1 — the alias's OWN NameContext FROM wins
-        over the alias too.  lookupName scans pNC->pSrcList (resolve.c:
-        445..620) before that same NC's NC_UEList alias arm (resolve.c:
-        658..698), so a bare name matching a real column of the alias-owner's
-        FROM binds as a correlated column, never the alias.  Recursive-step
-        `SELECT nlz+1 AS nlz FROM Lzn WHERE EXISTS(... nlz ...)`: the EXISTS's
-        `nlz` is Lzn.nlz, not a copy of `nlz+1` (which double-increments and
-        stops the recursion one step early).  Binding is left to the
-        ResolveOuterIDs / inner-resolver passes. }
-      if BareColMaybeInner(pAliasSrc, pW^.u.zToken) then Exit;
-      if (sqlite3IsRowid(pW^.u.zToken) <> 0) and
-         (SrcListHasVisibleRowid(pInnerSrc) or SrcListHasVisibleRowid(pAliasSrc)) then Exit;
-      { resolve.c:664..698 — scan outer NC_UEList pEList for an ENAME_NAME
-        alias match. }
-      itemsE := ExprListItems(pOuterEList);
-      for j_ := 0 to pOuterEList^.nExpr - 1 do
-      begin
-        zAs := itemsE[j_].zEName;
-        if (zAs <> nil)
-           and ((itemsE[j_].fg.eBits and $03) = ENAME_NAME)
-           and (sqlite3StrICmp(zAs, pW^.u.zToken) = 0) then
+        iCol := ResolveAsName(pNC^.uNC.pEList, pE);
+        if iCol > 0 then
         begin
-          pOrig := itemsE[j_].pExpr;
-          { resolve.c:679..683 — an alias whose target contains a window
-            function may only be referenced from the SAME NameContext
-            (pNC==pTopNC).  This resolver runs exclusively for references
-            INSIDE a subquery (nSub>=1), i.e. pNC!=pTopNC always, so any
-            window-containing alias here is "misuse of aliased window
-            function" (window1-43.1.2 / 43.2.5 / 43.2.6:
-            `... count() OVER() AS m ... ORDER BY (SELECT m)`). }
-          if ExprIsOrContainsAggregate(pOrig) = 2 then
+          pItem := @ExprListItems(pNC^.uNC.pEList)[iCol - 1];
+          if ExprIsOrContainsAggregate(pItem^.pExpr) = 2 then
           begin
-            sqlite3ErrorMsg(pParse,
-              PAnsiChar('misuse of aliased window function '
-                        + AnsiString(zAs)));
-            Exit;
+            sqlite3ErrorMsg(pParse, PAnsiChar('misuse of aliased window function '
+                                            + AnsiString(pItem^.zEName)));
+            Exit(True);
           end;
-          { resolve.c:684..687 — row value misused guard. }
-          if sqlite3ExprVectorSize(pOrig) <> 1 then
+          if sqlite3ExprVectorSize(pItem^.pExpr) <> 1 then
           begin
             sqlite3ErrorMsg(pParse, 'row value misused');
-            Exit;
+            Exit(True);
           end;
-          { nSub = subquery levels from pW up to the alias's NameContext. }
-          resolveAlias(pParse, pOuterEList, j_, pW, nSub);
-          Exit;
+          resolveAlias(pParse, pNC^.uNC.pEList, iCol - 1, pE, nSub);
+          Break;
         end;
       end;
-      Exit;
+      pNC := pNC^.pNext;
+      Inc(nSub);
     end;
-    if pW^.op = TK_DOT then Exit;
-    if ExprHasProperty(pW, EP_TokenOnly or EP_Leaf) then Exit;
-    ResolveOuterAliasIDsDepth(pW^.pLeft,  pInnerSrc, pOuterEList, pAliasSrc, nSub);
-    ResolveOuterAliasIDsDepth(pW^.pRight, pInnerSrc, pOuterEList, pAliasSrc, nSub);
-    if (pW^.flags and EP_xIsSelect) = 0 then
-      ResolveOuterAliasIDsInListDepth(pW^.x.pList, pInnerSrc, pOuterEList, pAliasSrc, nSub)
-    else if pW^.x.pSelect <> nil then
+    if (pNC = nil) or (pNC^.pWinSelect = nil) then Exit;
+    { resolve.c:845..852 — record correlation through every intervening
+      SELECT, including through a FROM subquery. }
+    pRef := pOuterNC;
+    while pRef <> nil do
     begin
-      { with2-10.1 — the alias may be referenced inside a nested correlated
-        subquery / its CTE body, one subquery level deeper.  Descend into the
-        subquery's own clauses (against its own pSrc) and CTE bodies / FROM-
-        subqueries, incrementing nSub.  Mirrors the per-level pNC->pNext climb. }
-      pSub_ := pW^.x.pSelect;
-      while pSub_ <> nil do
-      begin
-        if (pSub_^.selFlags and SF_HasTypeInfo) = 0 then
-        begin
-          ResolveOuterAliasIDsInSelect(pSub_, pOuterEList, pAliasSrc, nSub + 1);
-          WalkAliasDeepFromSubqueries(pSub_, pOuterEList, pAliasSrc, nSub + 1);
-        end;
-        pSub_ := pSub_^.pPrior;
-      end;
+      Inc(pRef^.nRef);
+      if pRef = pNC then Break;
+      pRef := pRef^.pNext;
     end;
+    Result := True;
   end;
 
   { 9.4.divbug.87.019 — recursive deep walk of FROM-subquery interiors.
@@ -12364,19 +12204,9 @@ var
     alongside ResolveOuterIDs, so the scalar/IN-RHS subquery recursion can
     descend into FROM-subqueries.) }
 
-  { with2-10.1 / with3-4.0 / with3-4.2 — pre-bind outer-column references that
-    live inside a CTE body.  resolveFromTermToCte (codegen.pas:30544) preps
-    each CTE body EAGERLY during sqlite3SelectExpand with a nil outer
-    NameContext, so a correlated reference in the body (e.g. `VALUES(c)` where
-    `c` is an outer result alias, or `SELECT a` where `a` is an outer table
-    column) aborts the prep with "no such column" before the normal deep-walk
-    machinery reaches it.  C never hits this because resolveFromTermToCte only
-    runs the EXPANDER walk on the body; name resolution happens later with the
-    full NameContext chain (select.c:5793..5816 + resolve.c lookupName
-    pNC->pNext climb).  Mirror that here by descending into every CTE body of
-    pSel^.pWith BEFORE expansion and pre-binding its outer refs against
-    pOuterSrc, using each body's own pSrc as the inner scope.  Recurse so a CTE
-    body's own FROM-subqueries and nested WITH clauses are covered too. }
+  { with2-10.1 / with3-4.0 / with3-4.2 — pre-bind outer columns in CTE
+    bodies prepared during expansion. Enclosing result aliases are resolved
+    separately, when the CTE's own FROM sources are known. }
   procedure WalkWithCteBodies(pSel: PSelect; pOuterSrc: PSrcList);
   var
     pWth_:  PWith;
@@ -13877,6 +13707,7 @@ var
     nArg_:  i32;
     pInner: PSelect;
     bCorr:  Boolean;
+    nRefBefore: i32;
     bNestedAgg: Boolean;
     pMatch: PSrcItem;
     matchCol: i32;
@@ -14198,37 +14029,16 @@ var
           Exit;
         end;
       end;
-      { Unresolved TK_DOT — mirror resolve.c lookupName cnt==0 tail:
-        emit "no such column: zTab.zCol" and stamp the offset so the
-        CLI caret marker can anchor under the qualifier.
-
-        9.4.divbug.76 — when this SELECT has no FROM clause (p^.pSrc=nil)
-        we cannot tell whether the qualifier names an outer table; the C
-        resolver in this case walks NC->pNext until a match is found or
-        until pNC is null and only then raises the error (resolve.c
-        lookupName loop @341..706).  The Pascal port's recursive
-        sqlite3SelectPrep at codegen.pas:26252 invokes us without an outer
-        NameContext, so we cannot resolve the qualifier here.  Defer the
-        error: leave the TK_DOT intact so the parent level's resolver
-        (which DOES see the outer pSrc via ResolveOuterRefs at
-        codegen.pas:10145..10162) gets a chance to bind it.  If it remains
-        unresolved at codegen time the codegen path (sqlite3ExprCodeTarget)
-        raises the same "no such column" error against the parent.
-
-        istrue-800 (chromium bug 1094247) — the deferral only holds when an
-        enclosing NameContext exists to retry the binding.  A truly top-level
-        SELECT with no FROM clause (pOuterNC=nil) is the end of the
-        NameContext chain: C's lookupName walks pNC->pNext (nil) and then
-        raises "no such column" with cnt==0.  So `SELECT 9 IN (false.false)`
-        must error here rather than silently coding the unresolved TK_DOT to
-        NULL.  Fire the error when the FROM clause has a source, OR when there
-        is no outer NameContext to defer to. }
+      { resolve.c:784..795 — an enclosing SELECT has already had its
+        qualified references bound by ResolveOuterRefs. Its alias context
+        must not suppress a missing-column error. A non-SELECT caller can
+        still defer resolution of a FROM-less expression. }
       if (pE^.pLeft <> nil) and (pE^.pLeft^.op = TK_ID)
          and (pE^.pRight <> nil) and (pE^.pRight^.op = TK_ID)
          and (pE^.pLeft^.u.zToken <> nil)
          and (pE^.pRight^.u.zToken <> nil)
          and (((p^.pSrc <> nil) and (p^.pSrc^.nSrc > 0))
-              or (pOuterNC = nil)) then
+              or (pOuterNC = nil) or (pOuterNC^.pWinSelect <> nil)) then
       begin
         { resolve.c:785..788 — a database qualifier (zDb, captured from the
           3-part `db.tab.col` form before the tree was collapsed to 2-part)
@@ -14549,6 +14359,7 @@ var
           Exit;
         end;
       end;
+      if ResolveOuterName(pE) then Exit;
       { 9.4.divbug.87.068 — port resolve.c:719..746.  Before erroring on an
         unresolved bare TK_ID, if it carries EP_DblQuoted *and* DQS-DML is
         enabled (sqlite3_db_config SQLITE_DBCONFIG_DQS_DML 1, default off in
@@ -14602,6 +14413,7 @@ var
       emit "no such column: X" (resolve.c:784..795). }
     if pE^.op = TK_ID then
     begin
+      if ResolveOuterName(pE) then Exit;
       { 9.4.divbug.87.068 — same DQS demotion arm for the no-FROM path. }
       if (pE^.flags and EP_DblQuoted) <> 0 then
       begin
@@ -14812,6 +14624,7 @@ var
           sqlite3SelectPrep (called again from sqlite3CodeSubselect →
           sqlite3Select) returns immediately without re-processing. }
         pInner := pE^.x.pSelect;
+        nRefBefore := sSelectNC.nRef;
         bCorr  := False;
         { 9.4.divbug.87.019 — pre-resolve outer refs inside deeply nested
           FROM-subqueries BEFORE expanding pInner.  sqlite3SelectExpand
@@ -14829,26 +14642,20 @@ var
           really doesn't have. }
         if (pInner^.selFlags and SF_HasTypeInfo) = 0 then
         begin
-          pCompArm := pInner;
-          while (pCompArm <> nil) and (pParse^.nErr = 0) do
+          if p^.pSrc <> nil then
           begin
-            if p^.pSrc <> nil then
+            pCompArm := pInner;
+            while pCompArm <> nil do
             begin
               WalkDeepFromSubqueries(pCompArm, p^.pSrc);
-              { aggnested-9.1 — include nested expression subqueries. }
               PreBindNestedExprSubqInSelect(pCompArm, p^.pSrc);
+              pCompArm := pCompArm^.pPrior;
             end;
-            { FROM subqueries and CTE bodies are prepared during expansion,
-              before the ordinary outer-alias pass. }
-            if ((ncFlags and NC_UEList) <> 0) and (p^.pEList <> nil) then
-              WalkAliasDeepFromSubqueries(pCompArm, p^.pEList, p^.pSrc, 1);
-            pCompArm := pCompArm^.pPrior;
           end;
-          if pParse^.nErr > 0 then Exit;
+          { resolve.c:1917..1937 — FROM subqueries inherit the outer
+            context, without visibility of the current arm's results. }
+          sqlite3SelectExpand(pParse, pInner, @sSelectNC);
         end;
-        { Step 1: expand inner pSrc (assign cursors to inner FROM tables). }
-        if (pInner^.selFlags and SF_HasTypeInfo) = 0 then
-          sqlite3SelectExpand(pParse, pInner);
         { misc5-6.2 — if expand surfaced a missing-table error (e.g. inner
           `FROM logs_base` against a nonexistent table), stop here so the
           "no such table" message is preserved.  Without this gate the
@@ -14856,40 +14663,6 @@ var
           enclosing select's later LIMIT walk can call sqlite3ErrorMsg,
           which unconditionally frees+replaces pParse^.zErrMsg, clobbering
           the original error (memory: feedback_select1_6_8c). }
-        if pParse^.nErr > 0 then Exit;
-        { resolver01-7.1/7.2 — NC_UEList outer result-alias fallback.
-          Mirror resolve.c:1950..1953 + 658..698: the inner subquery's
-          result-set list (and its other clauses) are resolved with the
-          OUTER select's NameContext as sNC.pNext, and that outer NC carries
-          NC_UEList = the outer p^.pEList.  Pre-resolve any inner bare TK_ID
-          that binds neither in the inner FROM nor the outer FROM but matches
-          an outer result-set ENAME_NAME alias, swapping it for a copy of the
-          aliased expr (resolveAlias, nSubquery=1) BEFORE the inner per-Select
-          resolver runs (which lacks the NC chain).  The outer NC exposes
-          aliases only after its result-set expressions have been resolved.
-
-          subquery-3.4.2 — this swap MUST run before the Step-2 correlation
-          detection below: an outer result-set alias inside the inner clauses
-          (e.g. inner HAVING `avg1 > avg2`) only becomes an outer-cursor
-          reference (`avg(a.y)`) AFTER the swap.  Detecting correlation first
-          would leave the subquery wrongly flagged uncorrelated → materialised
-          once → wrong rows.  Mirrors C where resolveAlias and correlation
-          tracking happen in a single resolve pass. }
-        if ((pInner^.selFlags and SF_HasTypeInfo) = 0)
-           and ((ncFlags and NC_UEList) <> 0)
-           and (p^.pEList <> nil) then
-        begin
-          pCompArm := pInner;
-          while (pCompArm <> nil) and (pParse^.nErr = 0) do
-          begin
-            ResolveOuterAliasIDsInSelect(pCompArm, p^.pEList, p^.pSrc, 1);
-            pCompArm := pCompArm^.pPrior;
-          end;
-        end;
-        { window1-43.1.2 — the alias swap above may have raised "misuse of
-          aliased window function NAME" (resolve.c:679..683 WRC_Abort).  Stop
-          here so the Step-4 inner sqlite3ResolveSelectNames doesn't clobber
-          it with "no such column: NAME" (Pas sqlite3ErrorMsg overwrites). }
         if pParse^.nErr > 0 then Exit;
         { Step 2: detect outer refs across ALL inner clauses (not just
           pWhere) — correlation can live in pEList, pHaving, pGroupBy,
@@ -15045,11 +14818,12 @@ var
             pCompArm := pCompArm^.pPrior;
           end;
         end;
-        { (resolver01-7.1/7.2 outer result-alias swap now runs above, before
-          the Step-2 correlation detection — see subquery-3.4.2 note.) }
-        { Step 4: resolve inner clauses against inner pSrc. }
+        { Step 4: resolve inner clauses. As in resolve.c:1382..1388, an
+          outer alias resolved here can introduce a correlation even if
+          the initial column scan found none (subquery-3.4.2). }
         if (pInner^.selFlags and SF_HasTypeInfo) = 0 then
-          sqlite3ResolveSelectNames(pParse, pInner, nil);
+          sqlite3ResolveSelectNames(pParse, pInner, @sSelectNC);
+        if sSelectNC.nRef <> nRefBefore then bCorr := True;
         { Step 5: Mark as prepared so sqlite3SelectPrep doesn't re-run. }
         sqlite3SelectAddTypeInfo(pParse, pInner);
         if bCorr then
@@ -15681,7 +15455,7 @@ var
   { 9.4.divbug.70.c — ExprIsOrContainsAggregate is consulted by the alias
     arm below when descending into the args of an aggregate function call
     inside HAVING (resolve.c:670..683 aliased-aggregate misuse detection);
-    its forward declaration moved up next to ResolveOuterAliasIDsDepth's
+    its forward declaration is next to ResolveOuterName
     (window1-43.x uses it there too). }
   function IsAggregateFunctionCall(pX: PExpr): Boolean;
   var
@@ -16177,9 +15951,14 @@ begin
   { resolve.c:1948..1979 — enable NC_UEList only after resolving this
     arm's result set. Otherwise a scalar subquery can expand its own
     result alias recursively (window1-61.1). }
-  ncFlags := 0;
+  FillChar(sSelectNC, SizeOf(sSelectNC), 0);
+  sSelectNC.pParse := pParse;
+  sSelectNC.pSrcList := p^.pSrc;
+  sSelectNC.pWinSelect := p;
+  sSelectNC.pNext := pOuterNC;
   ResolveExprList(p^.pEList);
-  ncFlags := NC_UEList;
+  sSelectNC.uNC.pEList := p^.pEList;
+  sSelectNC.ncFlags := NC_UEList;
   { 9.4.divbug.70.c — port of resolve.c:1261..1265 nested-aggregate detection.
     `SELECT SUM(min(f1))…` clears NC_AllowAgg when descending into SUM's args;
     if min is then detected as aggregate, resolve.c emits
@@ -32923,7 +32702,7 @@ begin
   if pParse^.db^.mallocFailed <> 0 then Exit;
   if p = nil then Exit;
   if (p^.selFlags and SF_HasTypeInfo) <> 0 then Exit;
-  sqlite3SelectExpand(pParse, p);
+  sqlite3SelectExpand(pParse, p, pOuterNC);
   if pParse^.nErr <> 0 then Exit;
   { resolve.c:2069..2074 — every arm of a compound SELECT (including a
     multi-row VALUES, which is a compound of SF_Values arms) must have the
@@ -34111,7 +33890,8 @@ end;
   1 on success, 2 on error.  Recursive-CTE arm is NOT yet ported — sets
   parse error if SF_Compound is detected on the CTE body so the caller
   surfaces a graceful failure rather than silently producing wrong rows. }
-function resolveFromTermToCte(pParse: PParse; pFrom: PSrcItem): i32;
+function resolveFromTermToCte(pParse: PParse; pFrom: PSrcItem;
+  pOuterNC: PNameContext): i32;
 var
   pCt:   PCte;
   pWthC: Pointer;
@@ -34304,7 +34084,7 @@ begin
       pCt^.zCteErr := PAnsiChar('circular reference: %s');
       Assert(pRecTerm^.pWith = nil);
       pRecTerm^.pWith := pSel^.pWith;
-      sqlite3SelectExpand(pParse, pRecTerm);
+      sqlite3SelectExpand(pParse, pRecTerm, pOuterNC);
       pRecTerm^.pWith := nil;
       pCt^.zCteErr := nil;
       pParse^.pWith := pSavedWith;
@@ -34404,7 +34184,7 @@ begin
       with zCteErr="circular reference" matches the original behaviour and
       catches an in-subquery self-reference as "circular reference"
       (with1-7.4). }
-    sqlite3SelectPrep(pParse, pSel, nil);
+    sqlite3SelectPrep(pParse, pSel, pOuterNC);
     if pParse^.nErr <> 0 then
     begin
       pParse^.pWith := pSavedWith;
@@ -34437,7 +34217,7 @@ begin
        and cteRecursiveArmsHaveExtraRef(pSel, pRecTerm, pCt^.zName) then
       pCt^.zCteErr := PAnsiChar('multiple recursive references: %s');
 
-    sqlite3SelectPrep(pParse, pSel, nil);
+    sqlite3SelectPrep(pParse, pSel, pOuterNC);
     { A self-reference bound during the prep trips zCteErr (the pre-classified
       message).  Defer the bail to AFTER the column-count check below so a
       wrong-width anchor whose expand also raised "no tables specified"
@@ -34694,7 +34474,8 @@ begin
 end;
 
 { Iterative equivalent of selectExpander for the terms of a compound. }
-procedure expandSelectTerms(pParse: PParse; pSelect: PSelect);
+procedure expandSelectTerms(pParse: PParse; pSelect: PSelect;
+  pOuterNC: PNameContext);
 var
   pSrc:     PSrcList;
   pItem:    PSrcItem;
@@ -34808,12 +34589,12 @@ begin
              and (pSubSel^.pOrderBy = nil)
              and ((pSubSel^.selFlags and SF_HasTypeInfo) = 0) then
           begin
-            sqlite3SelectExpand(pParse, pSubSel);
+            sqlite3SelectExpand(pParse, pSubSel, pOuterNC);
             if pParse^.nErr = 0 then
             begin
               pSubSel^.pOrderBy := pSelect^.pOrderBy;
               pSelect^.pOrderBy := nil;
-              sqlite3ResolveSelectNames(pParse, pSubSel, nil);
+              sqlite3ResolveSelectNames(pParse, pSubSel, pOuterNC);
               pSelect^.pOrderBy := pSubSel^.pOrderBy;
               pSubSel^.pOrderBy := nil;
               if pParse^.nErr = 0 then
@@ -34821,7 +34602,7 @@ begin
             end;
           end
           else
-            sqlite3SelectPrep(pParse, pSubSel, nil);
+            sqlite3SelectPrep(pParse, pSubSel, pOuterNC);
           pParse^.zAuthContext := zSavedAuthCtx;
           if pParse^.nErr <> 0 then Exit;
           { resolve.c:1929..1938 — if resolving the FROM sub-query's names
@@ -34876,7 +34657,7 @@ begin
           lookup.  rcCte=1 means the SrcItem was rewritten into a
           subquery FROM-item carrying the CTE body; recurse into the
           subquery branch above by jumping back to start of iteration. }
-        rcCte := resolveFromTermToCte(pParse, pItem);
+        rcCte := resolveFromTermToCte(pParse, pItem, pOuterNC);
         if rcCte > 1 then Exit;
         if rcCte = 1 then
         begin
@@ -35351,7 +35132,8 @@ end;
   FROM subqueries. Pair its push with the leftmost term's pop directly,
   even on an early return from expandSelectTerms. A separate walk with
   xSelectCallback=nil never invokes xSelectCallback2 (walker.c:205). }
-procedure sqlite3SelectExpand(pParse: PParse; pSelect: PSelect);
+procedure sqlite3SelectExpand(pParse: PParse; pSelect: PSelect;
+  pOuterNC: PNameContext);
 var
   w: TWalker;
   pLeft: PSelect;
@@ -35368,13 +35150,13 @@ begin
   if (pSelect^.pWith <> nil) and (pParse^.nErr = 0) then
   begin
     sqlite3WithPush(pParse, pSelect^.pWith, 0);
-    expandSelectTerms(pParse, pSelect);
+    expandSelectTerms(pParse, pSelect, pOuterNC);
     pLeft := pSelect;
     while pLeft^.pPrior <> nil do pLeft := pLeft^.pPrior;
     sqlite3SelectPopWith(@w, pLeft);
   end
   else
-    expandSelectTerms(pParse, pSelect);
+    expandSelectTerms(pParse, pSelect, pOuterNC);
 end;
 
 { selectAddSubqueryTypeInfo — fill datatype/affinity/coll on FROM-clause
