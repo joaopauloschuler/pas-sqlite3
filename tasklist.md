@@ -244,6 +244,16 @@ FPC porting traps that recur often enough to call out up-front:
       Scalar calls now check each argument for constant folding (expr.c:5414).
       TestRegistration exercises 33, 128, 256 and 1000 arguments. Upstream
       sqllimits1 passes 3116/3116 and func-26 passes all 6 registration cases.
+    - [ ] Recheck wide calls when the C reference changes. SQLite 3.53.0
+      and Pascal both reuse the register for the constant after 32 column
+      arguments (expr.c:5414,5444). This Tcl probe returns
+      `100 81 81 82 82 83`. The expected result, also returned by Pascal
+      before f59faf9, is `100 81 100 82 100 83`.
+      ```tcl
+      sqlite3 db :memory:
+      db eval {CREATE TABLE t(x,y); INSERT INTO t VALUES(41,81),(42,82),(43,83)}
+      puts [db eval "SELECT max([string repeat x, 32]100),min([string repeat y, 32]y) FROM t"]
+      ```
   - [ ] **6.41.4.c** Implement direct overflow reads in `accessPayload`
     (btree.c:5257), then update both the registry and Tcl capability.
     The pager helper alone does not bypass the page cache.
