@@ -95,10 +95,32 @@ Choose the reference that matches the test. For example, the local SQLite
 
 Upstream `main.mk` builds the regular shell with its own embedded engine and
 `SHELL_OPT`. The development target `sqlite3d` uses split objects. For
-library parity, use the smoke output above. Check Pascal engine defines in
-`src/passqlite3.inc` and Tcl capabilities separately in
-`src/tests/tcl/tester_min.tcl`. For example, the harness enables `fts3` and
-disables `fts5` and `stat4`. See `tasklist.md` 6.40 and 6.41 for feature gaps.
+library parity, use the smoke output above.
+
+Inspect the Pascal build with `bin/passqlite3 :memory: "PRAGMA compile_options"`.
+The public functions `sqlite3_compileoption_get` and `sqlite3_compileoption_used`
+share the pragma's sorted list with the SQL functions `sqlite_compileoption_get`
+and `sqlite_compileoption_used`. The registry in `src/passqlite3ctime.pas`
+uses the port's own defaults and FPC switches. The default Pascal build
+reports 51 entries.
+
+| Setting | Pascal production build | Linked C library |
+| --- | --- | --- |
+| Compiler and diagnostics | FPC, debug and API armor off by default | GCC, debug, API armor and EXPLAIN comments |
+| WAL atomic intrinsics | 0, plain loads and stores | 1 |
+| Initial page-cache allocation | 0 pages | 20 pages |
+| Hash allocation soft limit | 0, uncapped | 1024 bytes |
+| Function arguments per connection | 127 | 1000 |
+| Maximum mmap size | 0 | `0x7fff0000` |
+| Direct overflow reads, shared cache, run-time extension loading | Unavailable | Available |
+| Double-quoted string defaults | `DQS=0` | Both enabled |
+| Additional Pascal features | Carray, dbpage, dbstat, FTS3/4, SQL normalization, sqlite_offset, UPDATE/DELETE LIMIT | Absent |
+
+The Tcl recipe adds `TEST` and `NO_SYNC`, sets the default page size to
+1024 and makes FTS3 parentheses a run-time setting. It enables double-quoted
+strings per connection. The harness also tracks test capabilities separately
+in `src/tests/tcl/tester_min.tcl`. See `tasklist.md` 6.40 and 6.41 for feature
+gaps.
 
 ---
 

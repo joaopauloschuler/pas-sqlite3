@@ -225,29 +225,29 @@ FPC porting traps that recur often enough to call out up-front:
   library in isolation and verifies its cached inputs and binary. The local
   3.53.0 library reports 43 options via `bin/TestSmoke --compile-options`,
   the regular shell 54 and the Tcl testfixture 51.
-- [ ] **6.41.4** **`PRAGMA compile_options` / `sqlite3_compileoption_used`
-  divergence** (API, S; passqlite3main.pas:3676 `sqlite3azCompileOpt`).
-  The port's table reports only 6 entries (`COMPILER=fpc`,
-  `DIRECT_OVERFLOW_READ`, `ENABLE_MATH_FUNCTIONS`, `OMIT_DEPRECATED`,
-  `OMIT_LOAD_EXTENSION`, `THREADSAFE=1`). The linked library also reports
-  `MAX_*`/`DEFAULT_*` values, `TEMP_STORE=1`, `ATOMIC_INTRINSICS=1`,
-  `MUTEX_PTHREADS`, `SYSTEM_MALLOC`, `HAVE_ISNAN`,
-  `MALLOC_SOFT_LIMIT=1024` and `ENABLE_PERCENTILE`. The old audit picked
-  up `DQS=0`, `STRICT_SUBTYPE` and extra extensions from the regular shell.
-  The port reports `OMIT_DEPRECATED` and `OMIT_LOAD_EXTENSION` even though
-  the C library compiles both features in. The apparent definition of
-  `SQLITE_OMIT_AUTOINIT` at `passqlite3.inc:47` is inside a comment and
-  FPC leaves it undefined. Any test
-  branching on `sqlite_compileoption_used()` /
-  `sqlite_compileoption_get()` / `PRAGMA compile_options` for an option
-  in the gap silently takes a different path on the two engines —
-  latent wrong-branch divergence, same symptom class as the
-  `ifcapable` pins in tester_min.tcl. Fix: regenerate
-  `sqlite3azCompileOpt` from the oracle's actual
-  `PRAGMA compile_options` (minus DEBUG/EXPLAIN_COMMENTS/API_ARMOR
-  which are oracle-build-only, and COMPILER=), dropping the two false
-  OMIT_* claims; keep entries for not-yet-ported ENABLE_* features OUT
-  until each lands (they'd advertise capabilities the engine lacks).
+- [X] **6.41.4** Compile-option reporting. `passqlite3ctime.pas` supplies
+  one sorted table and lookup for the public API, SQL functions and pragma.
+  The core now registers percentile functions (func.c:3365..3378). The
+  deprecated APIs exist and autoinit is enabled. `OMIT_LOAD_EXTENSION`
+  reflects the disabled `sqlite3_load_extension` shim. See README for
+  differences from the 43-option linked library. TestPublicApi checks all
+  rows against the API, upstream ctime.test passes 80/80 in the Tcl build.
+  - [X] **6.41.4.a** Corrected `direct_read=0` exposes corrupt3 (12/12) and
+    pageropt (15/15). Ported the SQLITE_TEST counters (pager.c, test1.c)
+    and the omitted PAGER_GET_NOCONTENT arm (pager.c:5599..5614).
+  - [ ] **6.41.4.b** Align remaining engine defaults with the linked library.
+    Check `aHardLimit`'s 127 function arguments against sqliteLimit.h's
+    1000, the zero initial page-cache allocation against global.c's 20,
+    and uncapped hash growth against hash.c:117's 1024-byte cap. The
+    worker-thread limit is 8 but the sorter still runs single-threaded.
+  - [ ] **6.41.4.c** Implement direct overflow reads in `accessPayload`
+    (btree.c:5257), then update both the registry and Tcl capability.
+    The pager helper alone does not bypass the page cache.
+  - [ ] **6.41.4.d** Investigate savepoint4.test crash children reporting
+    `database disk image is malformed` from delay 7 and retrying indefinitely
+    in isolated Tcl runs with `PAS_TCL_PKG_DIR` set. Reproduced before
+    and after the PAGER_GET_NOCONTENT fix. Check the crash fixture and
+    child settings before changing the pager.
 
 > NOTE (2026-05-22): securedel.test failures are NOT an engine porting gap — the
 > engine returns the correct `secure_delete` propagation when driven via the CLI;

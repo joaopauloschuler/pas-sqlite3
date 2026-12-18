@@ -4,7 +4,8 @@ program TestPublicApi;
 {
   Tests for newly ported small public-API entry points:
     sqlite3_db_handle, sqlite3_db_mutex, sqlite3_db_name,
-    sqlite3_errstr, sqlite3_next_stmt, sqlite3_sql, sqlite3_expanded_sql.
+    sqlite3_errstr, sqlite3_next_stmt, sqlite3_sql, sqlite3_expanded_sql,
+    sqlite3_compileoption_get, sqlite3_compileoption_used.
 }
 
 uses
@@ -31,10 +32,47 @@ begin
   end;
 end;
 
+{ Extend upstream ctime.test 2.5 to compare every SQL row with the public
+  Pascal API.  A separate table in the API used to let these drift apart. }
+procedure CheckCompileOptions;
+var
+  stmt: Pointer;
+  i, n, resultCode: i32;
+  opts: PPAnsiChar;
+begin
+  opts := sqlite3CompileOptions(n);
+  Check(sqlite3_compileoption_used('sqlite_max_column') = 1, 'MAX_COLUMN');
+  Check(sqlite3_compileoption_used('ENABLE_PERCENTILE') = 1, 'ENABLE_PERCENTILE');
+  Check(sqlite3_compileoption_used('OMIT_DEPRECATED') = 0, 'deprecated APIs');
+  Check(sqlite3_compileoption_get(n) = nil, 'compileoption_get past end');
+  resultCode := sqlite3_prepare_v2(db,
+    'SELECT compile_options, sqlite_compileoption_get(rowid-1), ' +
+    'sqlite_compileoption_used(compile_options) FROM pragma_compile_options',
+    -1, @stmt, nil);
+  Check(resultCode = SQLITE_OK, 'prepare compile_options');
+  if resultCode <> SQLITE_OK then Exit;
+  i := 0;
+  resultCode := sqlite3_step(stmt);
+  while (resultCode = SQLITE_ROW) and (i < n) do begin
+    Check(sqlite3_compileoption_get(i) = opts[i], 'compileoption_get pointer');
+    Check(sqlite3_compileoption_used(opts[i]) = 1, 'compileoption_used');
+    Check(AnsiString(sqlite3_column_text(stmt, 0)) = AnsiString(opts[i]),
+          'pragma compile_options ' + opts[i]);
+    Check(AnsiString(sqlite3_column_text(stmt, 1)) = AnsiString(opts[i]),
+          'SQL compileoption_get ' + opts[i]);
+    Check(sqlite3_column_int(stmt, 2) = 1, 'SQL compileoption_used');
+    Inc(i);
+    resultCode := sqlite3_step(stmt);
+  end;
+  Check((resultCode = SQLITE_DONE) and (i = n), 'compile_options row count');
+  sqlite3_finalize(stmt);
+end;
+
 begin
   fails := 0;
   rc := sqlite3_open(':memory:', @db);
   Check(rc = SQLITE_OK, 'open');
+  CheckCompileOptions;
 
   { sqlite3_db_mutex / sqlite3_db_name on the connection }
   Check(sqlite3_db_mutex(db) = db^.mutex, 'db_mutex matches');

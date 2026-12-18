@@ -3430,6 +3430,7 @@ uses
   Unix, BaseUnix, ctypes,
   Math,
   passqlite3printf,
+  passqlite3ctime,
   passqlite3percentile,
   passqlite3json,
   passqlite3jsoneach,
@@ -53863,7 +53864,6 @@ const
   aCode: array[0..3] of u8 = (
     SQLITE_CREATE_TABLE, SQLITE_CREATE_TEMP_TABLE,
     SQLITE_CREATE_VIEW,  SQLITE_CREATE_TEMP_VIEW);
-  SQLITE_MAX_FILE_FORMAT = 4;          { sqliteInt.h:692 }
   TF_Imposter            = u32($00020000); { sqliteInt.h:2499 }
   { nullRow[] is an OP_Record encoding of a 5-column row of NULLs:
     header-length=6 followed by 5 type-bytes (all 0 = NULL). }
@@ -63601,6 +63601,7 @@ const
   SQLITE_Defensive_FLAG = u64($10000000);  { sqliteInt.h:1859 — db.flags bit }
 var
   v:        PVdbe;
+  zOpt:     PAnsiChar;
   zName:    AnsiString;
   zRight:   AnsiString;
   iDb:      i32;
@@ -63773,18 +63774,6 @@ const
   azFkAction: array[0..10] of PAnsiChar = (
     'NO ACTION', nil, nil, nil, nil, nil, nil,
     'RESTRICT', 'SET NULL', 'SET DEFAULT', 'CASCADE');
-  { Mirror of sqlite3azCompileOpt in passqlite3main.pas — kept local
-    here because codegen cannot use passqlite3main (circular).  Honest
-    to this port's actual default build config; keep in lockstep with
-    sqlite3azCompileOpt / azCompileOpt2. }
-  azBuildOpts: array[0..5] of PAnsiChar = (
-    'COMPILER=fpc',
-    'DIRECT_OVERFLOW_READ',
-    'ENABLE_MATH_FUNCTIONS',
-    'OMIT_DEPRECATED',
-    'OMIT_LOAD_EXTENSION',
-    'THREADSAFE=1'
-  );
   { pragma.c:555..565 — getCacheSize oplist for PRAGMA default_cache_size
     read arm.  Reads the persistent BTREE_DEFAULT_CACHE_SIZE cookie; if
     positive report it, if negative negate it, if zero substitute
@@ -64543,13 +64532,17 @@ begin
       Exit;
     end;
 
-    { pragma.c:2374 — PRAGMA compile_options.  Iterates
-      sqlite3_compileoption_get / sqlite3azCompileOpt, emitting one row
-      per defined option (passqlite3main.pas:2833). }
+    { pragma.c:2374 — PRAGMA compile_options }
     PragTyp_COMPILE_OPTIONS: begin
       pParse^.nMem := 1;
-      for i := Low(azBuildOpts) to High(azBuildOpts) do
-        sqlite3VdbeMultiLoad(v, 1, 's', [Pointer(azBuildOpts[i])]);
+      i := 0;
+      while True do begin
+        zOpt := sqlite3_compileoption_get(i);
+        if zOpt = nil then Break;
+        sqlite3VdbeLoadString(v, 1, zOpt);
+        sqlite3VdbeAddOp2(v, OP_ResultRow, 1, 1);
+        Inc(i);
+      end;
       sqlite3VdbeReusable(v);
       Exit;
     end;
@@ -67947,46 +67940,15 @@ begin
   sqlite3_result_text(pCtx, SQLITE_SOURCE_ID, -1, SQLITE_STATIC);
 end;
 
-{ Build-time compile-option list mirroring sqlite3azCompileOpt in
-  passqlite3main.pas — kept local because codegen cannot use that unit
-  (circular).  Honest to this port's actual default build config (see
-  the lockstep note in passqlite3main.pas).  Update both sites
-  together. }
-const
-  azCompileOpt2: array[0..5] of PAnsiChar = (
-    'COMPILER=fpc',
-    'DIRECT_OVERFLOW_READ',
-    'ENABLE_MATH_FUNCTIONS',
-    'OMIT_DEPRECATED',
-    'OMIT_LOAD_EXTENSION',
-    'THREADSAFE=1'
-  );
-
 { func.c:1042 — wrapper around sqlite3_compileoption_used. }
 procedure compileoptionusedFunc(pCtx: Psqlite3_context; argc: i32;
   argv: PPMem); cdecl;
 var
   zOpt: PAnsiChar;
-  i, n: i32;
-  zCur: PAnsiChar;
-  rc: i32;
 begin
   zOpt := PAnsiChar(sqlite3_value_text(Psqlite3_value(argv^)));
-  if zOpt = nil then Exit;
-  if sqlite3_strnicmp(zOpt, PAnsiChar('SQLITE_'), 7) = 0 then
-    Inc(zOpt, 7);
-  n := sqlite3Strlen30(zOpt);
-  rc := 0;
-  for i := 0 to High(azCompileOpt2) do begin
-    zCur := azCompileOpt2[i];
-    if (zCur <> nil)
-       and (sqlite3_strnicmp(zOpt, zCur, n) = 0)
-       and (sqlite3IsIdChar(u8((zCur + n)^)) = 0)
-    then begin
-      rc := 1; Break;
-    end;
-  end;
-  sqlite3_result_int(pCtx, rc);
+  if zOpt <> nil then
+    sqlite3_result_int(pCtx, sqlite3_compileoption_used(zOpt));
 end;
 
 { func.c:1066 — wrapper around sqlite3_compileoption_get. }
@@ -67996,10 +67958,7 @@ var
   N: i32;
 begin
   N := sqlite3_value_int(Psqlite3_value(argv^));
-  if (N >= 0) and (N <= High(azCompileOpt2)) then
-    sqlite3_result_text(pCtx, azCompileOpt2[N], -1, SQLITE_STATIC)
-  else
-    sqlite3_result_null(pCtx);
+  sqlite3_result_text(pCtx, sqlite3_compileoption_get(N), -1, SQLITE_STATIC);
 end;
 
 { func.c:1026 — sqlite_log(iErrCode, zMsg) wrapper around sqlite3_log.  C uses

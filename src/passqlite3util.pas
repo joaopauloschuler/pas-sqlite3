@@ -946,7 +946,7 @@ begin
   sqlite3GlobalConfig.nLookaside  := 40;
   sqlite3GlobalConfig.nStmtSpill  := 64*1024;
   sqlite3GlobalConfig.szPage      := 0;
-  sqlite3GlobalConfig.nPage       := 0;
+  sqlite3GlobalConfig.nPage       := SQLITE_DEFAULT_PCACHE_INITSZ;
   sqlite3GlobalConfig.mxParserStack := 0;
   sqlite3GlobalConfig.sharedCacheEnabled := 0;
   sqlite3GlobalConfig.szPma       := 250;

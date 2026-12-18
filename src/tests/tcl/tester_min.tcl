@@ -355,6 +355,9 @@ proc finalize_testing {} {
 # the BODY and `ifcapable foo` runs ELSEBODY.
 array set ::sqlite_options {}
 set ::sqlite_options(allow_rowid_in_view) 0
+# test_config.c:110..114.  accessPayload in passqlite3btree always uses
+# the pager.  The direct-read branch in btree.c:5257 is still missing.
+set ::sqlite_options(direct_read) 0
 # test_config.c sets hiddencolumns from SQLITE_ENABLE_HIDDEN_COLUMNS, which the
 # oracle does NOT define (and neither does this FPC build), so the name-based
 # __hidden__ column mechanism is a no-op.  Pin it 0 to match the oracle.
@@ -512,12 +515,12 @@ set ::sqlite_options(rtree) 0
 # link (existing or future) is never clobbered.
 #
 # Values are this port's own compile-time constants, and MUST match the
-# engine's aHardLimit (src/passqlite3main.pas:675..689) because the tests
+# engine's aHardLimit (src/passqlite3main.pas) because the tests
 # read each limit back via `sqlite3_limit db SQLITE_LIMIT_<x> -1` and
 # compare it to the matching $SQLITE_MAX_<x> global:
-#   MAX_FUNCTION_ARG=127 -> passqlite3main.pas:665 (this port caps it at
-#     127, diverging from the sqliteLimit.h default of 1000)
-#   MAX_WORKER_THREADS=8 -> passqlite3main.pas SQLITE_MAX_WORKER_THREADS_LIMIT
+#   MAX_FUNCTION_ARG=127 -> passqlite3types.pas SQLITE_MAX_FUNCTION_ARG_LIMIT
+#     (the connection limit differs from sqliteLimit.h's default of 1000)
+#   MAX_WORKER_THREADS=8 -> passqlite3types.pas SQLITE_MAX_WORKER_THREADS
 #     (aHardLimit[11]); single-threaded build but the hard limit reports 8
 #   MAX_{LENGTH,SQL_LENGTH,EXPR_DEPTH,VDBE_OP,LIKE_PATTERN_LENGTH,
 #        TRIGGER_DEPTH,PAGE_SIZE,PAGE_COUNT,DEFAULT_PAGE_SIZE}
