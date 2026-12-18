@@ -94,11 +94,11 @@ for f in "$TEST_DIR"/*.test; do
         tag="tcl-internal"
     fi
 
-    # 9.4.divbug.94.date: the bridge now implements the only private
-    # hook used here (SQLITE_TESTCTRL_LOCALTIME_FAULT).
-    if [ "$base" = date.test ]; then
-        tag="tcl-feature"
-    fi
+    # Keep verified promotions when the bridge supports the test controls.
+    case "$base" in
+        alter.test) tag="tcl-feature" ;; # SQLITE_TESTCTRL_INTERNAL_FUNCTIONS
+        date.test)  tag="tcl-feature" ;; # SQLITE_TESTCTRL_LOCALTIME_FAULT
+    esac
 
     case "$tag" in
         tcl-internal) n_internal=$((n_internal + 1)) ;;

@@ -260,8 +260,8 @@ bin/TclTestDriver --filter select1 --gate strict
 
 #### Running the default feature sweep
 
-`TclTestDriver` selects the 960 `tcl-feature` entries in
-`src/tests/tcl/MANIFEST.txt` by default. The other 212 `tcl-internal` and
+`TclTestDriver` selects the 961 `tcl-feature` entries in
+`src/tests/tcl/MANIFEST.txt` by default. The other 211 `tcl-internal` and
 17 `tcl-perf` entries require explicit selection. The per-file watchdog
 defaults to 30 seconds with longer budgets for designated tests.
 `--timeout MS` overrides all budgets.
@@ -269,7 +269,8 @@ defaults to 30 seconds with longer budgets for designated tests.
 Regenerate the inventory with `sh src/tests/tcl/inventory.sh`. When the
 SQLite checkout includes its Fossil manifest, only listed upstream tests
 are imported. Otherwise the script scans `test/*.test`. It also keeps the
-local `preupdate.test` port and the promotion of `date.test` to `tcl-feature`.
+local `preupdate.test` port and preserves the `tcl-feature` promotions of
+`alter.test` and `date.test`.
 
 - **Run the shards sequentially — never in parallel.**
   Running shards (or multiple `Test*` binaries) concurrently exhausts

@@ -620,10 +620,11 @@ regressions without human triage.
   - [X] **9.4.8.c** Strict gate
   - [X] **9.4.8.d** Coverage check
   - [X] **9.4.8.e** Regression archive
-  - [ ] **9.4.8.f** Complete triage of the 229 deferred STATUS.txt rows (212 tcl-internal, 17 tcl-perf). [Select each group by citation](README.md#selecting-files) with `--category all`. Only spot checks have run through the new selector. Each row still needs pas-strict, pas-soft with a live divbug cite, or pas-skip with a named blocker before closing its group.
+  - [ ] **9.4.8.f** Complete triage of the 228 remaining deferred STATUS.txt rows (211 tcl-internal, 17 tcl-perf). Shard ranges refer to the original 229 rows. [Select each group by citation](README.md#selecting-files) with `--category all`. Only spot checks have run through the new selector. Each row still needs pas-strict, pas-soft with a live divbug cite, or pas-skip with a named blocker before closing its group.
     - [ ] **9.4.8.f.1** sweep shard 1/5 — alphabetical rows 1–46. `analyze9.test` and `atomic2.test` exit cleanly with zero reported subtests on this build. Recheck with stat4 and atomic batch write support respectively.
-      - [ ] **9.4.8.f.1.a** `alter.test` reports a wrong error at 9.3 and exits 139 during 19.1 (nested CTEs in a trigger during ALTER TABLE, `../sqlite3/test/alter.test:920`). C testfixture passes.
+      - [X] **9.4.8.f.1.a** `alter.test` passes 119/119 and joins tcl-feature / pas-strict. Fixed internal function visibility (9.3), nested WITH scope during trigger rename (19.1), ORDER BY plan lifetime (19.3) and STRICT default validation (20.2). TestExplainParity 1026/1026.
       - [ ] **9.4.8.f.1.b** `autoindex1.test` fails 7/39 checks (211, 212, 500.1, 501, 600a, 900, 901). Compare step and autoindex counters and query plans with C testfixture, which passes.
+      - [ ] **9.4.8.f.1.c** `altercol.test` now passes 14.3. Four of 255 checks still fail against C testfixture, covering view aliases (15.2), trigger updates (16.1.5–6) and a single-quoted index column (first 23.0).
     - [ ] **9.4.8.f.2** sweep shard 2/5 — rows 47–92
     - [ ] **9.4.8.f.3** sweep shard 3/5 — rows 93–138
     - [ ] **9.4.8.f.4** sweep shard 4/5 — rows 139–184

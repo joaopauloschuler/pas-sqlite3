@@ -39,7 +39,7 @@ pas-strict	../sqlite3/test/aggnested.test	-
 pas-strict	../sqlite3/test/aggorderby.test	-
 pas-strict	../sqlite3/test/alias.test	-
 pas-strict	../sqlite3/test/all.test	-
-pas-skip	../sqlite3/test/alter.test	9.4.8.f.1
+pas-strict	../sqlite3/test/alter.test	-
 pas-strict	../sqlite3/test/alter2.test	-
 pas-strict	../sqlite3/test/alter3.test	-
 pas-strict	../sqlite3/test/alter4.test	-
