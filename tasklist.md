@@ -297,6 +297,8 @@ Windows-only entry points (`sqlite3_win32_*`) and pure typedefs are excluded.
 - [X] **8.10** Public-API sample-program gate
 - [X] **8.x.colneed** sqlite3_collation_needed callback fires
 - [X] **8.x.memused** db^.pnBytesFreed dry-run accounting honoured
+- [X] **8.x.limits** `DiagPubApi` checks the 30-byte LENGTH floor and
+  `sqlite3_soft_heap_limit(0)` with and without a hard heap limit.
 
 ---
 
