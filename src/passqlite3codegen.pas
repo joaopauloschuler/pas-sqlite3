@@ -34675,13 +34675,71 @@ var
   msvShowAll:   i32;        { multiSelectValues — bShowAll (pLimit=0) }
   msvWalk:      PSelect;    { multiSelectValues — pPrior walker }
 
+  { selectInnerLoop (select.c:1307..1351). A recursive FIFO uses the
+    same rowid table as SRT_EphemTab. For UNION, skip rows already in
+    the adjacent distinct index before allocating a rowid. }
+  procedure EmitTableRow(nResultCol: i32);
+  var
+    r1, r2: i32;
+  begin
+    r1 := sqlite3GetTempReg(pParse);
+    r2 := sqlite3GetTempReg(pParse);
+    sqlite3VdbeAddOp3(v, OP_MakeRecord, pDest^.iSdst, nResultCol, r1);
+    if pDest^.eDest = SRT_DistFifo then
+    begin
+      sqlite3VdbeAddOp4Int(v, OP_Found, pDest^.iSDParm + 1,
+                           sqlite3VdbeCurrentAddr(v) + 4, r1, 0);
+      sqlite3VdbeAddOp4Int(v, OP_IdxInsert, pDest^.iSDParm + 1, r1,
+                           pDest^.iSdst, nResultCol);
+    end;
+    sqlite3VdbeAddOp2(v, OP_NewRowid, pDest^.iSDParm, r2);
+    sqlite3VdbeAddOp3(v, OP_Insert, pDest^.iSDParm, r1, r2);
+    sqlite3VdbeChangeP5(v, OPFLAG_APPEND);
+    sqlite3ReleaseTempReg(pParse, r2);
+    sqlite3ReleaseTempReg(pParse, r1);
+  end;
+
+  { selectInnerLoop (select.c:1463..1504). The setup and recursive
+    terms both enqueue the ORDER BY keys, a sequence number for ties
+    and the complete row. Only the row participates in UNION dedup. }
+  procedure EmitOrderedQueueRow(nResultCol: i32);
+  var
+    nKey, r1, r2, r3, addrTest, ii: i32;
+    pSOItems: PExprListItem;
+  begin
+    Assert(pDest^.pOrderBy <> nil);
+    nKey := pDest^.pOrderBy^.nExpr;
+    r1 := sqlite3GetTempReg(pParse);
+    r2 := sqlite3GetTempRange(pParse, nKey + 2);
+    r3 := r2 + nKey + 1;
+    addrTest := 0;
+    if pDest^.eDest = SRT_DistQueue then
+      addrTest := sqlite3VdbeAddOp4Int(v, OP_Found, pDest^.iSDParm + 1, 0,
+                                       pDest^.iSdst, nResultCol);
+    sqlite3VdbeAddOp3(v, OP_MakeRecord, pDest^.iSdst, nResultCol, r3);
+    if pDest^.eDest = SRT_DistQueue then
+    begin
+      sqlite3VdbeAddOp2(v, OP_IdxInsert, pDest^.iSDParm + 1, r3);
+      sqlite3VdbeChangeP5(v, OPFLAG_USESEEKRESULT);
+    end;
+    pSOItems := ExprListItems(pDest^.pOrderBy);
+    for ii := 0 to nKey - 1 do
+      sqlite3VdbeAddOp2(v, OP_SCopy,
+        pDest^.iSdst + i32(pSOItems[ii].u.x.iOrderByCol) - 1, r2 + ii);
+    sqlite3VdbeAddOp2(v, OP_Sequence, pDest^.iSDParm, r2 + nKey);
+    sqlite3VdbeAddOp3(v, OP_MakeRecord, r2, nKey + 2, r1);
+    sqlite3VdbeAddOp4Int(v, OP_IdxInsert, pDest^.iSDParm, r1, r2, nKey + 2);
+    if addrTest <> 0 then sqlite3VdbeJumpHere(v, addrTest);
+    sqlite3ReleaseTempReg(pParse, r1);
+    sqlite3ReleaseTempRange(pParse, r2, nKey + 2);
+  end;
+
   { select.c:1140..1524 — common inner loop for a VALUES row and
     a SELECT without a FROM clause. Both use the caller's destination. }
   procedure EmitNoFromRow(pRow: PSelect; isDistinct, addrEnd: i32);
   var
     pEList: PExprList;
-    nResultCol, r1, r2, r3, nKeyNF, addrTestNF, iiNF: i32;
-    pSOItemsNF: PExprListItem;
+    nResultCol, r1: i32;
   begin
     pEList := pRow^.pEList;
     nResultCol := pEList^.nExpr;
@@ -34747,63 +34805,10 @@ var
         ExprCode), but no per-row output is needed.  Mirrors selectInnerLoop's
         SRT_Discard arm (select.c:1377..1380). }
     end
-    else if (pDest^.eDest = SRT_Queue) or (pDest^.eDest = SRT_DistQueue) then
-    begin
-      { SRT_Queue / SRT_DistQueue — used by generateWithRecursiveQuery's
-        setup arm when ORDER BY is present (the recursive-CTE Queue is a
-        sorted ephemeral keyed on ORDER BY columns + sequence + payload).
-        Mirrors selectInnerLoop SRT_DistQueue/SRT_Queue arm
-        (select.c:1469..1510, codegen.pas:20146..20179). }
-      Assert(pDest^.pOrderBy <> nil);
-      nKeyNF := pDest^.pOrderBy^.nExpr;
-      r1 := sqlite3GetTempReg(pParse);
-      r2 := sqlite3GetTempRange(pParse, nKeyNF + 2);
-      r3 := r2 + nKeyNF + 1;
-      addrTestNF := 0;
-      if pDest^.eDest = SRT_DistQueue then
-        addrTestNF := sqlite3VdbeAddOp4Int(v, OP_Found, pDest^.iSDParm + 1, 0,
-                                           pDest^.iSdst, nResultCol);
-      sqlite3VdbeAddOp3(v, OP_MakeRecord, pDest^.iSdst, nResultCol, r3);
-      if pDest^.eDest = SRT_DistQueue then
-      begin
-        sqlite3VdbeAddOp2(v, OP_IdxInsert, pDest^.iSDParm + 1, r3);
-        sqlite3VdbeChangeP5(v, OPFLAG_USESEEKRESULT);
-      end;
-      pSOItemsNF := ExprListItems(pDest^.pOrderBy);
-      for iiNF := 0 to nKeyNF - 1 do
-        sqlite3VdbeAddOp2(v, OP_SCopy,
-          pDest^.iSdst + i32(pSOItemsNF[iiNF].u.x.iOrderByCol) - 1, r2 + iiNF);
-      sqlite3VdbeAddOp2(v, OP_Sequence, pDest^.iSDParm, r2 + nKeyNF);
-      sqlite3VdbeAddOp3(v, OP_MakeRecord, r2, nKeyNF + 2, r1);
-      sqlite3VdbeAddOp4Int(v, OP_IdxInsert, pDest^.iSDParm, r1, r2, nKeyNF + 2);
-      if addrTestNF <> 0 then sqlite3VdbeJumpHere(v, addrTestNF);
-      sqlite3ReleaseTempReg(pParse, r1);
-      sqlite3ReleaseTempRange(pParse, r2, nKeyNF + 2);
-    end
+    else if pDest^.eDest in [SRT_Queue, SRT_DistQueue] then
+      EmitOrderedQueueRow(nResultCol)
     else
-    begin
-      { SRT_EphemTab / SRT_Table / SRT_Fifo / SRT_DistFifo — append the row
-        to a rowid-keyed eph cursor (selectInnerLoop SRT_Table arm,
-        select.c:1349..1370).  SRT_DistFifo also pre-emits IdxInsert into
-        the dedup cursor at iSDParm+1 (selectInnerLoop:1338..1346). }
-      r1 := sqlite3GetTempReg(pParse);
-      r2 := sqlite3GetTempReg(pParse);
-      sqlite3VdbeAddOp3(v, OP_MakeRecord, pDest^.iSdst, nResultCol, r1);
-      if pDest^.eDest = SRT_DistFifo then
-      begin
-        { select.c:1334..1338 — Found short-circuits IdxInsert + NewRowid +
-          Insert when the row is already present in the dedup index. }
-        sqlite3VdbeAddOp4Int(v, OP_Found, pDest^.iSDParm + 1,
-                             sqlite3VdbeCurrentAddr(v) + 4, r1, 0);
-        sqlite3VdbeAddOp4Int(v, OP_IdxInsert, pDest^.iSDParm + 1, r1,
-          pDest^.iSdst, nResultCol);
-      end;
-      sqlite3VdbeAddOp2(v, OP_NewRowid, pDest^.iSDParm, r2);
-      sqlite3VdbeAddOp3(v, OP_Insert, pDest^.iSDParm, r1, r2);
-      sqlite3VdbeChangeP5(v, OPFLAG_APPEND);
-      sqlite3ReleaseTempReg(pParse, r2);
-      sqlite3ReleaseTempReg(pParse, r1);
-    end;
+      EmitTableRow(nResultCol);
   end;
 
   { fromClauseTermCanBeCoroutine restrictions (2a) and (2b),
@@ -35088,7 +35093,9 @@ begin
     result Expr is rewritten to the underlying table column (colname-9.211:
     `SELECT t1.a AS n, v3.a FROM t1 JOIN v3` — v3.a must report 'a', not 'c').
     Also keeps names published before compound + multiSelectByMerge dispatch
-    so sqlite3_column_count is non-zero for compound SELECTs. }
+    so sqlite3_column_count is non-zero for compound SELECTs. Internal
+    queries, including an aggregate moved into a subquery by the window
+    rewrite, must leave the statement's RETURNING columns alone. }
   if pDest^.eDest = SRT_Output then begin
     if sqlite3GetVdbe(pParse) <> nil then
       sqlite3GenerateColumnNames(pParse, p);
@@ -36343,7 +36350,6 @@ begin
 
     if canUseAgg and (pParse^.nErr = 0) then
     begin
-      sqlite3GenerateColumnNames(pParse, p);
       Result := CodeFromSubqueries(p^.pSrc);
       if Result <> SQLITE_OK then Exit;
       { 6.13.B.10 — iterate over all source items so multi-source
@@ -37129,13 +37135,8 @@ begin
     if p^.pLimit^.pLeft = nil then
     begin Result := SQLITE_OK; Exit; end;
   end;
-  { Phase 6.26 — window-function arm.  Mirrors select.c:7686 (Rewrite) and
-    select.c:8265..8331 (the no-isAgg / no-pGroupBy pWin branch).  Subset:
-    no DISTINCT, no ORDER BY, no LIMIT, SRT_Output only.  Drives the
-    coroutine pattern: WindowCodeStep emits the frame loop and jumps to
-    addrGosubW per emitted row; the inline body below codes the result
-    columns + ResultRow then OP_Returns to Step.  Step calls WhereEnd
-    internally, so we don't. }
+  { select.c:7686,8265..8331. WindowCodeStep calls the inner loop
+    at addrGosubW for each result row and calls WhereEnd internally. }
   if p^.pWin <> nil then
   begin
     rcWin := sqlite3WindowRewrite(pParse, p);
@@ -37150,26 +37151,15 @@ begin
       sqlite3DebugPrintf('after window rewrite:'#10, []);
     {$ENDIF}
 
-    { Subset gates — extend in later 6.26 sub-phases.
-      SRT_EphemTab admitted so the recursive sqlite3Select call from the
-      eph-materialise arm below (inner sub-SELECT carrying orphan windows
-      after multi-window rewrite) can run the window arm too — that's the
-      mechanism that makes `SELECT … w1() OVER A, w2() OVER B …` (mixed
-      partitions) emit nested co-routine layers, one per distinct OVER spec
-      (window.c:1332 sqlite3WindowLink chain + select.c:7686 recursion). }
-    if (pDest^.eDest <> SRT_Output) and (pDest^.eDest <> SRT_EphemTab)
-       and (pDest^.eDest <> SRT_Coroutine) and (pDest^.eDest <> SRT_Mem)
-       and (pDest^.eDest <> SRT_Set) and (pDest^.eDest <> SRT_Exists)
-       and (pDest^.eDest <> SRT_Upfrom) and (pDest^.eDest <> SRT_Table) then
+    if not (pDest^.eDest in [SRT_Output, SRT_EphemTab, SRT_Coroutine, SRT_Mem,
+                             SRT_Set, SRT_Exists, SRT_Upfrom, SRT_Table,
+                             SRT_Fifo, SRT_DistFifo, SRT_Queue, SRT_DistQueue]) then
     begin Result := SQLITE_OK; Exit; end;
-    { DISTINCT combined with ORDER BY needs OMITREF/sorter-key dedup that the
-      simple inline arm here does not implement. }
     bSortW := 0;
     if p^.pOrderBy <> nil then bSortW := 1;
 
     v := sqlite3GetVdbe(pParse);
     if v = nil then begin Result := SQLITE_NOMEM; Exit; end;
-    sqlite3GenerateColumnNames(pParse, p);
 
     pTabList   := p^.pSrc;
     pEList     := p^.pEList;
@@ -37279,7 +37269,7 @@ begin
     sqlite3VdbeAddOp2(v, OP_Goto, 0, iBreakW);
     sqlite3VdbeResolveLabel(v, addrGosubW);
 
-    { Inner-loop subroutine: emit each result column then OP_ResultRow.
+    { Inner-loop subroutine: evaluate the row for the caller's destination.
       For window-function exprs sqlite3ExprCodeTarget returns the
       pre-populated regResult (no opcode emitted), so guard with OP_Copy
       when the source register differs from the inner-loop slot. }
@@ -37329,21 +37319,12 @@ begin
       sqlite3VdbeAddOp4Int(v, OP_SorterInsert, iSorterCsrW, regSortRecW,
                            regSortBaseW, nResultCol);
     end
-    else if pDest^.eDest = SRT_EphemTab then
-    begin
-      { 6.26 multi-window — recursive sqlite3Select from outer eph-materialise
-        feeds an inner SELECT that itself runs the window arm.  Disposal here
-        mirrors selectInnerLoop SRT_EphemTab (codegen.pas:24609..24631):
-        MakeRecord + NewRowid + Insert (OPFLAG_APPEND) into pDest^.iSDParm. }
-      r1 := sqlite3GetTempReg(pParse);
-      r2 := sqlite3GetTempReg(pParse);
-      sqlite3VdbeAddOp3(v, OP_MakeRecord, pDest^.iSdst, nResultCol, r1);
-      sqlite3VdbeAddOp2(v, OP_NewRowid, pDest^.iSDParm, r2);
-      sqlite3VdbeAddOp3(v, OP_Insert,    pDest^.iSDParm, r1, r2);
-      sqlite3VdbeChangeP5(v, OPFLAG_APPEND);
-      sqlite3ReleaseTempReg(pParse, r2);
-      sqlite3ReleaseTempReg(pParse, r1);
-    end
+    { generateWithRecursiveQuery detaches ORDER BY and LIMIT before
+      compiling the setup term. The queue controls the dequeue order. }
+    else if pDest^.eDest in [SRT_EphemTab, SRT_Fifo, SRT_DistFifo] then
+      EmitTableRow(nResultCol)
+    else if pDest^.eDest in [SRT_Queue, SRT_DistQueue] then
+      EmitOrderedQueueRow(nResultCol)
     else if pDest^.eDest = SRT_Set then
     begin
       { Windowed SELECT as the RHS of an IN(...) operator (sqlite3CodeRhsOfIN
@@ -37999,7 +37980,6 @@ begin
         deferred until the GROUP BY path lands. }
       if canUseAgg and (pParse^.nErr = 0) then
       begin
-        sqlite3GenerateColumnNames(pParse, p);
         if pTab <> nil then
         begin
           iDb := sqlite3SchemaToIndex(pParse^.db, pTab^.pSchema);
@@ -40134,74 +40114,10 @@ begin
       if (p^.iLimit <> 0) and (not isExists) then
         sqlite3VdbeAddOp2(v, OP_DecrJumpZero, p^.iLimit, pWInfo^.iBreak);
     end
-    else if (pDest^.eDest = SRT_Table) or (pDest^.eDest = SRT_EphemTab)
-         or (pDest^.eDest = SRT_Fifo) or (pDest^.eDest = SRT_DistFifo) then
-    begin
-      { 6.13(b) piece 1 — selectInnerLoop:1349..1370 SRT_Table /
-        SRT_EphemTab disposal.  Caller has opened a rowid eph cursor at
-        iSDParm; append each result row via NewRowid+MakeRecord+Insert
-        with OPFLAG_APPEND.  The two temp regs (record / rowid) are
-        released to the pool immediately.
-
-        SRT_Table is the destination used by UPDATE...FROM when the target
-        is a virtual table or view (eDest = SRT_Table, iSDParm2 set): C
-        treats it identically to SRT_EphemTab here (select.c:1309 shared
-        case), differing only in the SQLITE_DEBUG OPFLAG_NOCHNG_MAGIC tag.
-
-        SRT_Fifo (recursive-CTE Queue) reuses the same shape; SRT_DistFifo
-        also pre-emits OP_IdxInsert into the iSDParm+1 dedup cursor
-        (selectInnerLoop:1338..1346). }
-      r1 := sqlite3GetTempReg(pParse);
-      r2 := sqlite3GetTempReg(pParse);
-      sqlite3VdbeAddOp3(v, OP_MakeRecord, pDest^.iSdst, nResultCol, r1);
-      if pDest^.eDest = SRT_DistFifo then
-      begin
-        { select.c:1334..1338 — Found short-circuits IdxInsert + NewRowid +
-          Insert when the row is already present in the dedup index. }
-        sqlite3VdbeAddOp4Int(v, OP_Found, pDest^.iSDParm + 1,
-                             sqlite3VdbeCurrentAddr(v) + 4, r1, 0);
-        sqlite3VdbeAddOp4Int(v, OP_IdxInsert, pDest^.iSDParm + 1, r1,
-          pDest^.iSdst, nResultCol);
-      end;
-      sqlite3VdbeAddOp2(v, OP_NewRowid, pDest^.iSDParm, r2);
-      sqlite3VdbeAddOp3(v, OP_Insert, pDest^.iSDParm, r1, r2);
-      sqlite3VdbeChangeP5(v, OPFLAG_APPEND);
-      sqlite3ReleaseTempReg(pParse, r2);
-      sqlite3ReleaseTempReg(pParse, r1);
-    end
-    else if (pDest^.eDest = SRT_Queue) or (pDest^.eDest = SRT_DistQueue) then
-    begin
-      { selectInnerLoop SRT_Queue / SRT_DistQueue arm (select.c:1469..1510).
-        Used by generateWithRecursiveQuery's recursive arm when ORDER BY is
-        present.  Layout in the Queue ephemeral: [ORDER BY keys ; sequence ;
-        payload-record].  See codegen.pas:20146..20179 for the parallel
-        no-FROM path. }
-      Assert(pDest^.pOrderBy <> nil);
-      nKeyNF := pDest^.pOrderBy^.nExpr;
-      r1 := sqlite3GetTempReg(pParse);
-      r2 := sqlite3GetTempRange(pParse, nKeyNF + 2);
-      r3 := r2 + nKeyNF + 1;
-      addrTestNF := 0;
-      if pDest^.eDest = SRT_DistQueue then
-        addrTestNF := sqlite3VdbeAddOp4Int(v, OP_Found, pDest^.iSDParm + 1, 0,
-                                           pDest^.iSdst, nResultCol);
-      sqlite3VdbeAddOp3(v, OP_MakeRecord, pDest^.iSdst, nResultCol, r3);
-      if pDest^.eDest = SRT_DistQueue then
-      begin
-        sqlite3VdbeAddOp2(v, OP_IdxInsert, pDest^.iSDParm + 1, r3);
-        sqlite3VdbeChangeP5(v, OPFLAG_USESEEKRESULT);
-      end;
-      pSOItemsNF := ExprListItems(pDest^.pOrderBy);
-      for iiNF := 0 to nKeyNF - 1 do
-        sqlite3VdbeAddOp2(v, OP_SCopy,
-          pDest^.iSdst + i32(pSOItemsNF[iiNF].u.x.iOrderByCol) - 1, r2 + iiNF);
-      sqlite3VdbeAddOp2(v, OP_Sequence, pDest^.iSDParm, r2 + nKeyNF);
-      sqlite3VdbeAddOp3(v, OP_MakeRecord, r2, nKeyNF + 2, r1);
-      sqlite3VdbeAddOp4Int(v, OP_IdxInsert, pDest^.iSDParm, r1, r2, nKeyNF + 2);
-      if addrTestNF <> 0 then sqlite3VdbeJumpHere(v, addrTestNF);
-      sqlite3ReleaseTempReg(pParse, r1);
-      sqlite3ReleaseTempRange(pParse, r2, nKeyNF + 2);
-    end
+    else if pDest^.eDest in [SRT_Table, SRT_EphemTab, SRT_Fifo, SRT_DistFifo] then
+      EmitTableRow(nResultCol)
+    else if pDest^.eDest in [SRT_Queue, SRT_DistQueue] then
+      EmitOrderedQueueRow(nResultCol)
     else if pDest^.eDest = SRT_Upfrom then
     begin
       { selectInnerLoop:1355..1377 — UPDATE FROM disposal.  iSDParm2 < 0

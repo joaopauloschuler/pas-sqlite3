@@ -73,6 +73,26 @@ begin
   if pStmt <> nil then sqlite3_finalize(pStmt);
 end;
 
+{ The shell reads the column count before the first sqlite3_step.
+  OP_ResultRow can hide incorrect metadata by resetting that count. }
+procedure ExpectColumnCount(const label_, sql: AnsiString; want: i32);
+var
+  pStmt: PVdbe;
+  rcs, got: i32;
+begin
+  pStmt := nil;
+  rcs := sqlite3_prepare_v2(db, PAnsiChar(sql), -1, @pStmt, nil);
+  got := sqlite3_column_count(pStmt);
+  if (rcs = SQLITE_OK) and (got = want) then
+    WriteLn('PASS  ', label_, ' -> ', got)
+  else begin
+    WriteLn('FAIL  ', label_, ' (prepare rc=', rcs, ', want=', want, ', got=', got, ')');
+    WriteLn('      sql:  ', sql);
+    Inc(failures);
+  end;
+  if pStmt <> nil then sqlite3_finalize(pStmt);
+end;
+
 begin
   if sqlite3_open(':memory:', @db) <> SQLITE_OK then begin
     WriteLn('open failed');
@@ -681,6 +701,59 @@ begin
            'CASE WHEN ga.vb IS NOT NULL THEN 1 ELSE 0 END=gb.iv ' +
            'WHERE pd BETWEEN 0 AND 10) GROUP BY dc ORDER BY dc',
            '10|2;20|0;30|0;300|1', failures);
+
+  { 9.4.8.f.3.o — A window in the nonrecursive term feeds the same
+    queue as the recursive SELECT. Check both queue orders with
+    UNION ALL and UNION, including the rows seen by the trigger. }
+  RjRunDdl(db, 'DELETE FROM saved');
+  RjRunDdl(db, 'DELETE FROM audit');
+  RjExpect(db, 'T153 a window seeds the recursive FIFO without emitting rows',
+           'INSERT INTO saved WITH RECURSIVE a(v) AS (' +
+           'SELECT row_number() OVER () UNION ALL SELECT v+1 FROM a WHERE v<3) ' +
+           'SELECT v FROM a ORDER BY v', '', failures);
+  RjExpect(db, 'T154 the window seed and its descendants reach the table',
+           'SELECT v FROM saved ORDER BY rowid', '1;2;3', failures);
+  RjExpect(db, 'T155 UNION ALL preserves both matching VALUES seeds',
+           'INSERT INTO saved WITH RECURSIVE a(v) AS (' +
+           'VALUES(1),(row_number() OVER ()) UNION ALL SELECT v+1 FROM a WHERE v<2) ' +
+           'SELECT v FROM a ORDER BY v RETURNING v,rowid',
+           '1|4;1|5;2|6;2|7', failures);
+  RjExpect(db, 'T156 UNION checks the window seed against the recursive rows',
+           'INSERT INTO saved WITH RECURSIVE a(v) AS (' +
+           'SELECT 2 UNION ALL SELECT row_number() OVER () ' +
+           'UNION SELECT v+1 FROM a WHERE v<3) SELECT v FROM a ORDER BY v RETURNING v',
+           '1;2;3', failures);
+  RjExpect(db, 'T157 ordered recursion prioritizes the highest window result',
+           'INSERT INTO pair_insert WITH RECURSIVE q(k,v) AS (' +
+           'SELECT column1,row_number() OVER (ORDER BY column1) FROM (VALUES(''B''),(''A'')) ' +
+           'UNION ALL SELECT k,v+1 FROM q WHERE v<3 ORDER BY 2 DESC) ' +
+           'SELECT k,v FROM q RETURNING a,b', 'B|2;B|3;A|1;A|2;A|3', failures);
+  RjExpect(db, 'T158 ordered UNION discards duplicate rows with the same rank',
+           'INSERT INTO pair_insert WITH RECURSIVE q(k,v) AS (' +
+           'SELECT column1,rank() OVER (ORDER BY 1) FROM (VALUES(''B''),(''A''),(''B'')) ' +
+           'UNION SELECT k,v+1 FROM q WHERE v<3 ORDER BY 2,1) ' +
+           'SELECT k,v FROM q RETURNING a,b', 'A|1;B|1;A|2;B|2;A|3;B|3', failures);
+  ExpectError('T159 the recursive term still rejects windows',
+              'INSERT INTO saved WITH RECURSIVE a(v) AS (' +
+              'SELECT 1 UNION SELECT row_number() OVER () FROM a) SELECT v FROM a',
+              'cannot use window functions in recursive queries');
+  RjExpect(db, 'T160 the trigger sees each accepted recursive row once',
+           'SELECT v FROM audit ORDER BY rowid', '1;2;3;1;1;2;2;1;2;3', failures);
+
+  { Neither the window nor the aggregate subquery introduced by the
+    rewrite should set the INSERT's output column count. }
+  ExpectColumnCount('T161 a window seed adds no result columns to INSERT',
+           'INSERT INTO dst WITH RECURSIVE a(v) AS (' +
+           'SELECT row_number() OVER () UNION ALL SELECT v+1 FROM a WHERE v<3) ' +
+           'SELECT v FROM a', 0);
+  ExpectColumnCount('T162 aggregate window input preserves both RETURNING columns',
+           'INSERT INTO dst WITH RECURSIVE a(v) AS (' +
+           'SELECT row_number() OVER () + min(val) FROM g ' +
+           'UNION ALL SELECT v+1 FROM a WHERE v<3) SELECT v FROM a RETURNING v,rowid', 2);
+  ExpectColumnCount('T163 grouped window input preserves both RETURNING columns',
+           'INSERT INTO dst WITH RECURSIVE a(v) AS (' +
+           'SELECT row_number() OVER () FROM g GROUP BY grp ' +
+           'UNION SELECT v+1 FROM a WHERE v<4) SELECT v FROM a RETURNING v,rowid', 2);
 
   sqlite3_close(db);
 
