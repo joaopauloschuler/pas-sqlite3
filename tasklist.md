@@ -560,6 +560,7 @@ regressions without human triage.
   - [X] **9.4.6.a** `sqlite3_compileoption_used` / `sqlite3_compileoption_get`
   - [X] **9.4.6.b** `register_dbstat_vtab`
   - [X] **9.4.6.c** `sqlite3_db_status` / `sqlite3_stmt_status`
+    - [X] **9.4.6.c.1** `SQLITE_DBSTATUS_SCHEMA_USED` counts tables without decrementing references or unlinking indexes and skips parser-owned RETURNING triggers (status.c:291–329, build.c:822,861, trigger.c:640). Repeated reads and shell `.stats` preserve queries and integrity checks. DiagPubApi passes 291/291 and TestExplainParity 1026/1026.
   - [X] **9.4.6.d** `sqlite3_table_column_metadata`
   - [X] **9.4.6.e** `sqlite3_set_authorizer`
   - [X] **9.4.6.f** `sqlite3_create_collation` / `sqlite3_create_collation_v2`

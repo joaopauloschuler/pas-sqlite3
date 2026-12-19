@@ -24,12 +24,14 @@ uses
   passqlite3parser,
   passqlite3vtab,
   passqlite3main,
+  TestRowJoinCommon,
   csqlite3;
 
 var
   pass: i32 = 0;
   fail: i32 = 0;
   progressCalls: i32 = 0;
+  schemaAuthCalls: i32 = 0;
   pA, pB, got: Pointer;
   destrFires: i32 = 0;
 
@@ -60,6 +62,75 @@ begin
   end else begin
     Inc(fail); Writeln('  FAIL ', name);
   end;
+end;
+
+{ During INSERT ... RETURNING the temp trigger hash also contains the
+  parser's embedded Returning.retTrig (trigger.c:640). }
+function SchemaAuthCb(p: Pointer; code: i32; a1,a2,a3,a4: PAnsiChar): i32; cdecl;
+var
+  cur, hi: i32;
+begin
+  Inc(schemaAuthCalls);
+  cur := -1; hi := -1;
+  if (sqlite3_db_status(PTsqlite3(p), SQLITE_DBSTATUS_SCHEMA_USED, @cur, @hi, 0) = SQLITE_OK)
+     and (cur > 0) and (hi = 0) then
+    Result := SQLITE_OK
+  else
+    Result := SQLITE_DENY;
+end;
+
+{ Extend the schema cases in ../sqlite3/test/dbstatus.test with repeated
+  reads and fresh prepares. The allocator's byte totals differ between
+  builds, but measuring the same schema twice must give the same total. }
+procedure SchemaStatusTest;
+var
+  conn: PTsqlite3;
+  cur, hi, i: i32;
+  cur64, hi64: i64;
+begin
+  Check('schema status open', sqlite3_open(':memory:', @conn) = SQLITE_OK);
+  if conn = nil then Exit;
+  Check('schema status setup', sqlite3_exec(conn,
+    'PRAGMA foreign_keys=ON;' +
+    'CREATE TABLE q(g PRIMARY KEY,x INTEGER DEFAULT 10 CHECK(x>0));' +
+    'CREATE INDEX by_x ON q(x);' +
+    'CREATE TABLE child(g REFERENCES q ON DELETE CASCADE);' +
+    'CREATE TRIGGER ai AFTER INSERT ON q BEGIN INSERT INTO child SELECT new.g; END;' +
+    'CREATE VIEW v AS SELECT g,x FROM q;' +
+    'INSERT INTO q VALUES(1,2),(2,5),(3,3); DELETE FROM q WHERE g=2;',
+    nil, nil, nil) = SQLITE_OK);
+  for i := 1 to 3 do begin
+    cur := -1; hi := -1;
+    Check('SCHEMA_USED counts live schema',
+          (sqlite3_db_status(conn, SQLITE_DBSTATUS_SCHEMA_USED, @cur, @hi, 0) = SQLITE_OK)
+          and (cur > 0) and (hi = 0));
+    cur64 := -1; hi64 := -1;
+    Check('SCHEMA_USED stable across reset and status64',
+          (sqlite3_db_status64(conn, SQLITE_DBSTATUS_SCHEMA_USED, @cur64, @hi64, 1) = SQLITE_OK)
+          and (cur64 = cur) and (hi64 = 0));
+    Check('view after SCHEMA_USED ' + IntToStr(i),
+          RjCollectRows(conn, 'SELECT g,x FROM v ORDER BY g') = '1|2;3|3');
+  end;
+  Check('REINDEX still finds by_x',
+        sqlite3_exec(conn, 'REINDEX by_x', nil, nil, nil) = SQLITE_OK);
+  Check('install schema status authorizer',
+        sqlite3_set_authorizer(conn, @SchemaAuthCb, conn) = SQLITE_OK);
+  Check('RETURNING and default after SCHEMA_USED',
+        RjCollectRows(conn, 'INSERT INTO q(g) VALUES(5) RETURNING g,x') = '5|10');
+  sqlite3_set_authorizer(conn, nil, nil);
+  Check('authorizer read schema status', schemaAuthCalls > 0);
+  Check('delete after SCHEMA_USED',
+        sqlite3_exec(conn, 'DELETE FROM q WHERE g=1', nil, nil, nil) = SQLITE_OK);
+  Check('trigger and cached cascade after SCHEMA_USED',
+        RjCollectRows(conn, 'SELECT g FROM child ORDER BY g') = '3;5');
+  Check('measure and drop by_x',
+        (sqlite3_db_status(conn, SQLITE_DBSTATUS_SCHEMA_USED, @cur, @hi, 0) = SQLITE_OK)
+        and (sqlite3_exec(conn, 'DROP INDEX by_x', nil, nil, nil) = SQLITE_OK));
+  Check('SCHEMA_USED decreases after DROP INDEX',
+        (sqlite3_db_status64(conn, SQLITE_DBSTATUS_SCHEMA_USED, @cur64, @hi64, 0) = SQLITE_OK)
+        and (cur64 > 0) and (cur64 < cur));
+  Check('integrity after SCHEMA_USED', RjCollectRows(conn, 'PRAGMA integrity_check') = 'ok');
+  Check('schema status close', sqlite3_close(conn) = SQLITE_OK);
 end;
 
 procedure HeapLimitsTest;
@@ -847,6 +918,8 @@ begin
   rc := sqlite3_close(db);
   Check('close', rc = SQLITE_OK);
   Check('clientdata destrs fired on close', destrFires = 3);
+
+  SchemaStatusTest;
 
   { sqlite3_open16 — UTF-16NATIVE filename. }
   Open16Test;

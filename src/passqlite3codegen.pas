@@ -40094,7 +40094,7 @@ end;
 
 { sqlite3DeleteColumnNames — port of build.c:760.  Free Table.aCol[] plus
   any per-column zCnName allocations.  For ordinary tables, also free the
-  pDfltList (DEFAULT-expression list); when not in a tear-down sweep
+  pDfltList (DEFAULT-expression list); outside a schema memory measurement
   (db^.pnBytesFreed=nil), zero out aCol/nCol/pDfltList so the Table object
   remains in a consistent state. }
 procedure sqlite3DeleteColumnNames(db: PTsqlite3; pTable: PTable2);
@@ -40135,15 +40135,20 @@ var
   pIdxSchema: passqlite3util.PSchema;
 begin
   if pTab = nil then Exit;
-  Dec(pTab^.nTabRef);
-  if pTab^.nTabRef > 0 then Exit;
+  { build.c:861 — SCHEMA_USED counts even shared tables without
+    releasing a reference or removing their indexes from the schema. }
+  if db^.pnBytesFreed = nil then begin
+    Dec(pTab^.nTabRef);
+    if pTab^.nTabRef > 0 then Exit;
+  end;
 
   { Walk the index list and free each, unlinking from idxHash for
     non-virtual tables (mirrors build.c:817..830). }
   pIndex := pTab^.pIndex;
   while pIndex <> nil do begin
     pNext := pIndex^.pNext;
-    if (pTab^.eTabType <> TABTYP_VTAB) and (pIndex^.zName <> nil) then begin
+    if (db^.pnBytesFreed = nil) and (pTab^.eTabType <> TABTYP_VTAB)
+       and (pIndex^.zName <> nil) then begin
       pIdxSchema := passqlite3util.PSchema(pIndex^.pSchema);
       { Only unlink when the live idxHash entry actually points to *this*
         pIndex.  Mirrors the spirit of build.c:828
@@ -40892,10 +40897,11 @@ begin
   end;
 end;
 
-{ sqlite3DeleteTrigger — free a single Trigger object }
+{ trigger.c:640 — the transient RETURNING trigger is embedded in a
+  Returning object and owned by sqlite3DeleteReturning. }
 procedure sqlite3DeleteTrigger(db: PTsqlite3; pTrg: PTrigger);
 begin
-  if pTrg = nil then Exit;
+  if (pTrg = nil) or (pTrg^.bReturning <> 0) then Exit;
   sqlite3DeleteTriggerStep(db, pTrg^.step_list);
   sqlite3DbFree(db, pTrg^.zName);
   sqlite3DbFree(db, pTrg^.table);
@@ -66620,8 +66626,7 @@ end;
   removes each entry from pSchema^.fkeyHash.  Operates via documented byte
   offsets into the opaque PFKey blob (PFKey = Pointer in this port; layout
   follows the C struct verbatim).  Skips the hash unlink when
-  db^.pnBytesFreed is non-nil (sqlite3LeaveMutexAndCloseZombie tear-down
-  path — the schema hash is being torn down too).  Faithful 1:1 of the C. }
+  db^.pnBytesFreed is non-nil (SQLITE_DBSTATUS_SCHEMA_USED). }
 procedure sqlite3FkDelete(db: PTsqlite3; pTab: PTable2);
 const
   FKEY_PNEXTFROM_OFFSET = 8;
