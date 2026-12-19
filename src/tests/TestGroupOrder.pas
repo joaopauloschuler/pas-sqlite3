@@ -352,6 +352,21 @@ begin
            'HAVING (SELECT sum((SELECT g.val FROM dst)))>10 ORDER BY grp',
            'b|2;c|1', failures);
 
+  { select.c:1202,8736 — EXISTS needs a surviving group, but never
+    reads its result expressions, even when they refer to an outer row. }
+  RjExpect(db, 'T70 grouped EXISTS skips a failing result expression',
+           'SELECT EXISTS(SELECT abs(-9223372036854775808) FROM dst GROUP BY v)',
+           '1', failures);
+  RjExpect(db, 'T71 grouped EXISTS in ORDER BY still checks HAVING',
+           'SELECT val FROM g ORDER BY EXISTS(SELECT sum((SELECT g.val FROM dst)) ' +
+           'FROM dst GROUP BY v HAVING max(v)=g.val+1),val',
+           '1;10;20;100;2', failures);
+  RjRunDdl(db, 'DELETE FROM saved');
+  RjRunDdl(db, 'INSERT INTO saved SELECT val FROM g WHERE EXISTS(' +
+               'SELECT sum((SELECT g.val FROM dst)) FROM dst WHERE v=g.val+1 GROUP BY v)');
+  RjExpect(db, 'T72 grouped EXISTS inserts only the matching row',
+           'SELECT v FROM saved', '2', failures);
+
   sqlite3_close(db);
 
   if failures = 0 then begin

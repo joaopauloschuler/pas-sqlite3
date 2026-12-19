@@ -37523,12 +37523,17 @@ begin
         pDest^.iSdst := pParse^.nMem + 1;
         pParse^.nMem := pParse^.nMem + nResultCol;
       end;
-      items := ExprListItems(p^.pEList);
-      for i := 0 to nResultCol - 1 do
+      { select.c:1202,8736 — EXISTS tests whether a group survives
+        HAVING. Its result expressions need no evaluation. }
+      if not isExists then
       begin
-        r1 := sqlite3ExprCodeTarget(pParse, items[i].pExpr, pDest^.iSdst + i);
-        if r1 <> pDest^.iSdst + i then
-          sqlite3VdbeAddOp2(v, OP_Copy, r1, pDest^.iSdst + i);
+        items := ExprListItems(p^.pEList);
+        for i := 0 to nResultCol - 1 do
+        begin
+          r1 := sqlite3ExprCodeTarget(pParse, items[i].pExpr, pDest^.iSdst + i);
+          if r1 <> pDest^.iSdst + i then
+            sqlite3VdbeAddOp2(v, OP_Copy, r1, pDest^.iSdst + i);
+        end;
       end;
       { DISTINCT dedup over the per-group output row — codeDistinct
         UNORDERED arm (select.c:933..985, 1297..1301).  When DISTINCT
