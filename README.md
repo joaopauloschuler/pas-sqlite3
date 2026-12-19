@@ -398,6 +398,37 @@ done
 src/tests/tcl/check_status_regression.sh bin/shard-*.log
 ```
 
+#### Comparing with SQLite's C testfixture
+
+Use Python 3.7+ on POSIX and a built `../sqlite3/testfixture`. Run each
+command separately, waiting for the previous sweep to finish. Reuse an
+existing Pascal stdout log if it covers the same manifest.
+
+```bash
+bin/TclTestDriver --timeout 600000 --fail-log-dir bin/tcl-pas-logs > bin/tcl-pas.log
+python3 src/tests/tcl/c_baseline.py run --timeout 600000 --log-dir bin/tcl-c-logs > bin/tcl-c.log
+python3 src/tests/tcl/c_baseline.py compare bin/tcl-c.log bin/tcl-pas.log
+```
+
+For a subset, pass the same `--manifest PATH` to all three commands.
+The [C runner](src/tests/tcl/c_baseline.py) uses the original scripts and
+`tester.tcl` in a fresh working directory per file. Use `run --sqlite-dir PATH`
+to point it at a scratch copy of the built SQLite tree. The log directory
+holds per-file output and `build.txt` with C versions, compile options and
+capabilities. Check those flags when one side skips a file.
+
+C rows give the outcome, manifest path, subtest count, milliseconds and
+optional reason. Counts exclude the extra increment in `finalize_testing`.
+A clean exit with zero checks or no summary is a `SKIP`. The nine suite
+launchers and local `preupdate.test` are `INCOMPARABLE`. Both drivers pass
+`-timeout 1` to `soak.test`.
+
+The C run exits 1 on failure, including timeouts. Compare even if either
+sweep exits 1. Comparison lists outcome differences and same-outcome count
+differences separately, returning 1 for either difference or any failure.
+Missing, duplicate or unexpected result paths return 2. Run the tooling
+tests with `python3 -B src/tests/tcl/test_c_baseline.py`.
+
 #### Selecting files
 
 `--category` accepts a manifest tag or `all` for all three categories.
