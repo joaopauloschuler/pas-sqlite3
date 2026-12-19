@@ -28,7 +28,7 @@ program TestVdbeStr;
     T3  OP_Concat: 'Hello' || ' World' = 'Hello World'
     T4  OP_Concat: NULL || 'x' = NULL
     T5  OP_Concat: integer 42 || ' items' (stringify then concat)
-    T6  OP_Blob: store static blob, check length and content
+    T6  OP_Blob: borrow a static literal and allocate a zero-filled blob
 
   Gate: T1–T6 all PASS.
 }
@@ -222,30 +222,45 @@ var
   rc:   i32;
 const
   BlobData: array[0..3] of Byte = ($DE, $AD, $BE, $EF);
+  ZeroData: array[0..3] of Byte = (0, 0, 0, 0);
 begin
-  WriteLn('T6: OP_Blob 4-byte blob → r[1]');
+  WriteLn('T6: OP_Blob static literal → r[1], zero-filled blob → r[2]');
   VdbeInitMinDb(md, nil);
   v := VdbeCreateMinRun(@md.db, 3);
   if v = nil then begin VdbeCheck('T6 vdbe', False); Exit; end;
 
   sqlite3VdbeAddOp2(v, OP_Init, 0, 1);
   sqlite3VdbeAddOp4(v, OP_Blob, 4, 1, 0, PAnsiChar(@BlobData[0]), P4_STATIC);
-  sqlite3VdbeAddOp2(v, OP_ResultRow, 1, 1);
+  sqlite3VdbeAddOp2(v, OP_Blob, 4, 2);  { nil P4, vdbe.c:1559 }
+  sqlite3VdbeAddOp2(v, OP_ResultRow, 1, 2);
   sqlite3VdbeAddOp2(v, OP_Halt, 0, 0);
   v^.eVdbeState := VDBE_RUN_STATE;
 
   rc := sqlite3VdbeExec(v);
   VdbeCheck('T6 rc=ROW', rc = SQLITE_ROW);
   if rc = SQLITE_ROW then begin
-    VdbeCheck('T6 MEM_Blob', (v^.aMem[1].flags and MEM_Blob) <> 0);
+    VdbeCheck('T6 literal borrowed',
+      (v^.aMem[1].flags = (MEM_Blob or MEM_Static)) and
+      (v^.aMem[1].z = PAnsiChar(@BlobData[0])) and (v^.aMem[1].szMalloc = 0));
     VdbeCheck('T6 n=4', v^.aMem[1].n = 4);
     VdbeCheck('T6 byte0=$DE', PByte(v^.aMem[1].z)[0] = $DE);
     VdbeCheck('T6 byte3=$EF', PByte(v^.aMem[1].z)[3] = $EF);
+    VdbeCheck('T6 zero blob owned',
+      (v^.aMem[2].flags = MEM_Blob) and (v^.aMem[2].szMalloc >= 4) and
+      (v^.aMem[2].z = v^.aMem[2].zMalloc));
+    VdbeCheck('T6 zero blob content',
+      (v^.aMem[2].n = 4) and (v^.aMem[2].z <> nil) and
+      CompareMem(v^.aMem[2].z, @ZeroData[0], SizeOf(ZeroData)));
     rc := sqlite3VdbeExec(v);
   end;
   VdbeCheck('T6 rc', rc = SQLITE_DONE);
-  VdbeCheck('T6 output released',
-    (v^.aMem[1].flags = MEM_Undefined) and (v^.aMem[1].szMalloc = 0));
+  { In release builds releaseMemArray leaves borrowed cells unchanged
+    (vdbeaux.c:2179). Only the zero blob owns a buffer here. }
+  VdbeCheck('T6 literal unchanged',
+    (v^.aMem[1].flags = (MEM_Blob or MEM_Static)) and (v^.aMem[1].n = 4) and
+    (v^.aMem[1].z = PAnsiChar(@BlobData[0])) and (v^.aMem[1].szMalloc = 0));
+  VdbeCheck('T6 zero blob released',
+    (v^.aMem[2].flags = MEM_Undefined) and (v^.aMem[2].szMalloc = 0));
   sqlite3VdbeDelete(v);
 end;
 
