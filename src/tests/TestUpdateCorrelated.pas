@@ -115,6 +115,45 @@ begin
   CheckRows('Search every outer source with the same alias',
     'SELECT (SELECT z.v FROM w z) FROM w z,u z ORDER BY v', '54;87');
 
+  { resolve.c:845..852,1368..1391,1929..1938 — the only reference to
+    u.v is inside a FROM subquery below two expression subqueries. }
+  OracleRun(db, 'CREATE TABLE copied(v); INSERT INTO copied ' +
+    'SELECT (SELECT (SELECT * FROM (SELECT v))) FROM u z ORDER BY z.v');
+  CheckRows('INSERT reads each outer value through both scalar subqueries',
+    'SELECT v FROM copied ORDER BY rowid', '54;87');
+  OracleRun(db, 'DELETE FROM copied; INSERT INTO copied VALUES(54),(87);' +
+    'UPDATE copied SET v=(SELECT (SELECT * FROM (SELECT v+1)))');
+  CheckRows('UPDATE reads each target through both scalar subqueries',
+    'SELECT v FROM copied ORDER BY rowid', '55;88');
+  CheckRows('An outer reference can cross a compound, a CTE or another scalar',
+    'SELECT (SELECT (SELECT * FROM (SELECT v UNION ALL SELECT 99))),' +
+    '(SELECT (WITH c(n) AS (SELECT v) SELECT n FROM c)),' +
+    '(SELECT (SELECT (SELECT * FROM (SELECT v+1 LIMIT 1)))) FROM u ORDER BY v',
+    '54|54|55;87|87|88');
+  CheckRows('Repeated uses of a correlated CTE get the current outer value',
+    'SELECT (SELECT (WITH c(n) AS (SELECT v) SELECT a.n+b.n FROM c a,c b)),' +
+    '(SELECT (WITH c(n) AS (SELECT v) SELECT n+(SELECT n FROM c) FROM c))' +
+    ' FROM u ORDER BY v', '108|108;174|174');
+  CheckRows('A table-valued function argument resolves after expansion',
+    'SELECT (SELECT (SELECT * FROM (SELECT value FROM json_each(json_array(v)))))' +
+    ' FROM u ORDER BY v', '54;87');
+  CheckRows('IN and EXISTS see each outer value through a derived table',
+    'SELECT (SELECT 87 IN (SELECT * FROM (SELECT v))),' +
+    '(SELECT EXISTS(SELECT * FROM (SELECT v) WHERE v=87)) FROM u ORDER BY v',
+    '0|0;1|1');
+  CheckRows('The nearest matching column still hides the outer column',
+    'SELECT (SELECT (SELECT * FROM (SELECT v FROM d))),' +
+    '(SELECT (SELECT * FROM (SELECT v)) FROM (SELECT 42 AS v)),' +
+    '(SELECT (SELECT * FROM (SELECT z.v))) FROM u z ORDER BY v',
+    '100|42|54;100|42|87');
+  { Only the left operand depends on u. Re-running the independent
+    right-hand SELECT after inserting row 88 would change 87 to 88. }
+  OracleRun(db, 'DELETE FROM copied; INSERT INTO copied(rowid,v) VALUES(87,0);' +
+    'INSERT INTO copied SELECT (SELECT v IN (SELECT * FROM ' +
+    '(SELECT last_insert_rowid()))) FROM u ORDER BY rowid');
+  CheckRows('An independent IN subquery reads last_insert_rowid once',
+    'SELECT rowid,v FROM copied WHERE rowid>87 ORDER BY rowid', '88|0;89|1');
+
   CheckRows('Qualified USING columns share one match',
     'SELECT (SELECT z.v FROM w z) FROM u z JOIN u z USING(v) ORDER BY 1', '54;87');
   CheckRows('FULL JOIN coalesces qualified USING matches',

@@ -11239,8 +11239,8 @@ var
     end;
   end;
 
-  { resolve.c:619..700 — unqualified names can refer to an enclosing
-    rowid or result alias after lookup in the current SELECT. }
+  { resolve.c:393..700 — continue bare name lookup in the enclosing
+    contexts after exhausting the current SELECT. }
   function ResolveOuterName(pE: PExpr): Boolean;
   var
     pNC: PNameContext;
@@ -11253,9 +11253,13 @@ var
     nSub := 1;
     while (pNC <> nil) and (pNC^.pWinSelect <> nil) do
     begin
-      { An alias never supersedes a column of its own SELECT (shell5-5.1).
-        The outer-column passes handle declared columns separately. }
-      if ColumnInSrcList(pNC^.pSrcList, pE^.u.zToken, pMatch, iCol) then Exit;
+      { The pre-pass may have deferred binding until a FROM source
+        such as json_each was expanded. Check columns before aliases. }
+      if ColumnInSrcList(pNC^.pSrcList, pE^.u.zToken, pMatch, iCol) then
+      begin
+        resolveExprAgainstSrcList(pNC, pE);
+        Break;
+      end;
       if sqlite3IsRowid(pE^.u.zToken) <> 0 then
       begin
         pMatch := FirstVisibleRowidItem(pNC^.pSrcList);
@@ -11480,17 +11484,7 @@ var
       PreBindNestedExprSubqOuterRefsList(pX^.x.pList, pOuterSrc);
   end;
 
-  { subquery2-1.1/1.2/1.21/1.22 — detect correlation that lives in a FROM
-    subquery nested inside pInner.  After WalkDeepFromSubqueries rewrites a
-    deeply-nested outer reference (e.g. `a` inside
-    `(SELECT DISTINCT f/(a*a) AS x FROM t3)`) to a TK_COLUMN bound to the
-    OUTER cursor, the only durable signal of correlation is a TK_COLUMN whose
-    iTable matches a cursor in pOuterSrc.  C derives the same fact from the
-    pNC->nRef increment in resolve.c:1384..1388; here we scan the deep
-    FROM-subquery interiors (all clauses + JOIN ON exprs) for such a column.
-    Without this the enclosing IN/scalar subquery is never flagged
-    EP_VarSelect/SF_Correlated and is materialised once instead of being
-    recomputed per outer row. }
+  { Cursor numbers identify the source even when aliases are repeated. }
   function CursorInSrcList(pSrc: PSrcList; iCur: i32): Boolean;
   var base_: PSrcItem; pIt: PSrcItem; j_: i32;
   begin
@@ -11527,16 +11521,6 @@ var
     end
     else
     begin
-      { subquery-3.3.4 — descend into a nested expression-subquery
-        (TK_SELECT/TK_EXISTS/TK_IN-subselect) so an outer-cursor reference
-        buried one (or more) scalar-subquery levels deeper still marks the
-        enclosing subquery correlated.  C achieves this via the nRef bubble
-        up that increments EVERY NameContext from the matching column up to
-        the binding scope (resolve.c:845..852), so each intervening scalar
-        subquery gets EP_VarSelect.  Without this recursion the middle
-        `(SELECT (SELECT d FROM t2 WHERE a=c))` of a doubly-nested
-        correlated scalar subquery was Once-gated and reused a stale value
-        across outer groups. }
       pSubW := pW^.x.pSelect;
       while pSubW <> nil do
       begin
@@ -11559,104 +11543,6 @@ var
     for k_ := 0 to pList^.nExpr - 1 do
       if ExprRefsOuterCursor(ExprListItems(pList)[k_].pExpr, pOuterSrc) then
       begin Result := True; Exit; end;
-  end;
-
-  function SelectDeepRefsOuterCursor(pSel: PSelect;
-                                     pOuterSrc: PSrcList): Boolean;
-  var
-    base_d: PSrcItem;
-    pIt_d:  PSrcItem;
-    j_d:    i32;
-    pDeep_: PSelect;
-    base_o: PSrcItem;
-    pIt_o:  PSrcItem;
-    k_o:    i32;
-  begin
-    Result := False;
-    if (pSel = nil) or (pSel^.pSrc = nil) or (pOuterSrc = nil) then Exit;
-    base_d := SrcListItems(pSel^.pSrc);
-    for j_d := 0 to pSel^.pSrc^.nSrc - 1 do
-    begin
-      pIt_d := PSrcItem(PByte(base_d) + j_d * SizeOf(TSrcItem));
-      if (pIt_d^.fg.fgBits and SRCITEM_FG_IS_SUBQUERY) = 0 then Continue;
-      if pIt_d^.u4.pSubq = nil then Continue;
-      pDeep_ := pIt_d^.u4.pSubq^.pSelect;
-      while pDeep_ <> nil do
-      begin
-        if ExprListRefsOuterCursor(pDeep_^.pEList,   pOuterSrc) then Exit(True);
-        if ExprRefsOuterCursor   (pDeep_^.pWhere,    pOuterSrc) then Exit(True);
-        if ExprRefsOuterCursor   (pDeep_^.pHaving,   pOuterSrc) then Exit(True);
-        if ExprListRefsOuterCursor(pDeep_^.pGroupBy, pOuterSrc) then Exit(True);
-        if ExprListRefsOuterCursor(pDeep_^.pOrderBy, pOuterSrc) then Exit(True);
-        if pDeep_^.pSrc <> nil then
-        begin
-          base_o := SrcListItems(pDeep_^.pSrc);
-          for k_o := 0 to pDeep_^.pSrc^.nSrc - 1 do
-          begin
-            pIt_o := PSrcItem(PByte(base_o) + k_o * SizeOf(TSrcItem));
-            if (pIt_o^.fg.fgBits2 and u8($08)) = 0 then  { not isUsing }
-              if ExprRefsOuterCursor(pIt_o^.u3.pOn, pOuterSrc) then Exit(True);
-          end;
-        end;
-        if SelectDeepRefsOuterCursor(pDeep_, pOuterSrc) then Exit(True);
-        pDeep_ := pDeep_^.pPrior;
-      end;
-    end;
-  end;
-
-  { subquery-3.3.4 — propagate the correlated-subquery flag to EVERY nested
-    expression-subquery whose body references an outer cursor.  C's name
-    resolver bumps nRef on every NameContext from the matching column up to
-    its binding scope (resolve.c:845..852), so each intervening scalar / IN /
-    EXISTS subquery picks up EP_VarSelect at resolve.c:1385..1388.  The Pas
-    per-Select walker only marks the immediately-enclosing subquery node; a
-    deeper nested subquery (e.g. the inner-inner `(SELECT d FROM t2 WHERE a=c)`
-    of `(SELECT (SELECT d ...))`) whose outer ref was already rebound by the
-    pre-bind pass would otherwise stay Once-gated and reuse a stale value
-    across outer rows.  Walk the expression tree; at each nested subquery node
-    that references a cursor in pOuterSrc, set EP_VarSelect + SF_Correlated and
-    recurse so the marking reaches every level. }
-  procedure MarkNestedExprSubqCorrelated(pX: PExpr; pOuterSrc: PSrcList); forward;
-
-  procedure MarkNestedExprSubqCorrelatedList(pList: PExprList;
-    pOuterSrc: PSrcList);
-  var k_: i32;
-  begin
-    if pList = nil then Exit;
-    for k_ := 0 to pList^.nExpr - 1 do
-      MarkNestedExprSubqCorrelated(ExprListItems(pList)[k_].pExpr, pOuterSrc);
-  end;
-
-  procedure MarkNestedExprSubqCorrelated(pX: PExpr; pOuterSrc: PSrcList);
-  var pSubM: PSelect;
-  begin
-    if pX = nil then Exit;
-    if ExprHasProperty(pX, EP_TokenOnly or EP_Leaf) then Exit;
-    if (pX^.flags and EP_xIsSelect) <> 0 then
-    begin
-      pSubM := pX^.x.pSelect;
-      { Only flag (and descend) when this subquery actually references an
-        outer cursor — matches C's nRef!=nRef gate. }
-      if ExprRefsOuterCursor(pX, pOuterSrc) then
-      begin
-        ExprSetProperty(pX, EP_VarSelect);
-        while pSubM <> nil do
-        begin
-          pSubM^.selFlags := pSubM^.selFlags or SF_Correlated;
-          MarkNestedExprSubqCorrelatedList(pSubM^.pEList,   pOuterSrc);
-          MarkNestedExprSubqCorrelated    (pSubM^.pWhere,   pOuterSrc);
-          MarkNestedExprSubqCorrelated    (pSubM^.pHaving,  pOuterSrc);
-          MarkNestedExprSubqCorrelatedList(pSubM^.pGroupBy, pOuterSrc);
-          MarkNestedExprSubqCorrelatedList(pSubM^.pOrderBy, pOuterSrc);
-          pSubM := pSubM^.pPrior;
-        end;
-      end;
-      Exit;
-    end;
-    MarkNestedExprSubqCorrelated(pX^.pLeft,  pOuterSrc);
-    MarkNestedExprSubqCorrelated(pX^.pRight, pOuterSrc);
-    if pX^.x.pList <> nil then
-      MarkNestedExprSubqCorrelatedList(pX^.x.pList, pOuterSrc);
   end;
 
   { 9.4.divbug.17 — nested-aggregate outward binding.  Mirrors the
@@ -12798,7 +12684,7 @@ var
     iCol:   i32;
     nArg_:  i32;
     pInner: PSelect;
-    bCorr:  Boolean;
+    bOuterID: Boolean;
     nRefBefore: i32;
     bNestedAgg: Boolean;
     pMatch: PSrcItem;
@@ -12982,6 +12868,24 @@ var
 
   begin
     if pE = nil then Exit;
+    { ResolveOuterIDs can bind a bare name before the intervening SELECTs
+      have name contexts. Count that reference now, when each subquery
+      can observe its nRef change (resolve.c:845..852,1382..1388,1929..1938).
+      A local column, including one from a self-join, has its own cursor. }
+    if pE^.op = TK_COLUMN then
+    begin
+      pLookup := pOuterNC;
+      while pLookup <> nil do
+      begin
+        if CursorInSrcList(pLookup^.pSrcList, pE^.iTable) then
+        begin
+          RecordReference(pLookup);
+          Break;
+        end;
+        pLookup := pLookup^.pNext;
+      end;
+      Exit;
+    end;
     { TK_ROW — resolve.c:976..993.  UPDATE…FROM emits TK_ROW pseudo-tokens
       via exprRowColumn / a bare TK_ROW for the rowid; rewrite to
       TK_COLUMN against pSrc->a[0] (iColumn--, AFF_INTEGER). }
@@ -13562,7 +13466,7 @@ var
           the pre-pass below also indicate correlation. }
         pInner := pE^.x.pSelect;
         nRefBefore := sSelectNC.nRef;
-        bCorr  := False;
+        bOuterID := False;
         { 9.4.divbug.87.019 — pre-resolve outer refs inside deeply nested
           FROM-subqueries BEFORE expanding pInner.  sqlite3SelectExpand
           recursively calls sqlite3SelectPrep on every FROM-subquery's
@@ -13607,33 +13511,7 @@ var
           pCompArm := pInner;
           while pCompArm <> nil do
           begin
-            if SelectRefsOuterID(pCompArm, p^.pSrc) then bCorr := True;
-            { subquery2-1.1/1.2/1.21/1.22 — correlation may live one (or more)
-              FROM-subquery levels deeper than pCompArm's own clauses, e.g.
-                `b IN (SELECT x+1 FROM (SELECT DISTINCT f/(a*a) AS x FROM t3))`
-              where `a` is an outer column inside the DISTINCT FROM-subquery.
-              WalkDeepFromSubqueries (run above) has already rewritten that ref
-              to a TK_COLUMN bound to the outer cursor, so detect it as a
-              durable correlation signal mirroring C's pNC->nRef increment
-              (resolve.c:1384..1388).  Without this the enclosing IN/scalar
-              subquery is materialised once instead of recomputed per row. }
-            if SelectDeepRefsOuterCursor(pCompArm, p^.pSrc) then bCorr := True;
-            { subquery-3.3.4 — correlation may also live inside a nested
-              EXPRESSION-subquery (scalar/IN/EXISTS) of this arm's clauses,
-              e.g. the middle `(SELECT (SELECT d FROM t2 WHERE a=c))` whose
-              EList holds the inner-inner subquery referencing outer `a`.
-              The pre-bind pass already rewrote that `a` to an outer
-              TK_COLUMN; scanning every clause through ExprRefsOuterCursor
-              (which now recurses into expression-subqueries) detects it so
-              this enclosing scalar subquery is flagged EP_VarSelect and
-              recomputed per outer group instead of Once-cached.  Mirrors
-              C's nRef bubble-up across every intervening NameContext
-              (resolve.c:845..852). }
-            if ExprListRefsOuterCursor(pCompArm^.pEList,   p^.pSrc) then bCorr := True;
-            if ExprRefsOuterCursor    (pCompArm^.pWhere,   p^.pSrc) then bCorr := True;
-            if ExprRefsOuterCursor    (pCompArm^.pHaving,  p^.pSrc) then bCorr := True;
-            if ExprListRefsOuterCursor(pCompArm^.pGroupBy, p^.pSrc) then bCorr := True;
-            if ExprListRefsOuterCursor(pCompArm^.pOrderBy, p^.pSrc) then bCorr := True;
+            if SelectRefsOuterID(pCompArm, p^.pSrc) then bOuterID := True;
             { whereF-6.x — outer ref inside a TVF arg of pCompArm^.pSrc
               (`json_each(t.json)` etc.) is a correlation too. }
             if pCompArm^.pSrc <> nil then
@@ -13647,7 +13525,7 @@ var
                 begin
                   if ExprListRefsOuterID(pItem^.u1.pFuncArg,
                                           p^.pSrc, pCompArm^.pSrc) then
-                    bCorr := True;
+                    bOuterID := True;
                 end;
               end;
             end;
@@ -13655,7 +13533,7 @@ var
           end;
         end;
         { Pre-bind bare outer references before resolving the inner arm. }
-        if (p^.pSrc <> nil) and bCorr then
+        if (p^.pSrc <> nil) and bOuterID then
         begin
           pCompArm := pInner;
           while pCompArm <> nil do
@@ -13694,34 +13572,16 @@ var
             pCompArm := pCompArm^.pPrior;
           end;
         end;
-        { A qualified reference or an outer alias can introduce a
-          correlation during resolution (subquery-3.4.2). }
         if (pInner^.selFlags and SF_HasTypeInfo) = 0 then
           sqlite3ResolveSelectNames(pParse, pInner, @sSelectNC);
-        if sSelectNC.nRef <> nRefBefore then bCorr := True;
-        { Mark as prepared so sqlite3SelectPrep does not re-run. }
         sqlite3SelectAddTypeInfo(pParse, pInner);
-        if bCorr then
+        { resolve.c:1368..1391 — count only references made while resolving
+          the SELECT. An IN left operand may depend on the outer row even
+          when the right-hand subquery can be cached. }
+        if sSelectNC.nRef <> nRefBefore then
         begin
           ExprSetProperty(pE, EP_VarSelect);
           pInner^.selFlags := pInner^.selFlags or SF_Correlated;
-          { subquery-3.3.4 — also flag any deeper nested expression-subquery
-            whose body references the outer cursor, so a doubly-nested
-            correlated scalar subquery's inner-inner level is recomputed per
-            outer row rather than Once-cached (mirrors C's nRef bubble-up). }
-          if p^.pSrc <> nil then
-          begin
-            pCompArm := pInner;
-            while pCompArm <> nil do
-            begin
-              MarkNestedExprSubqCorrelatedList(pCompArm^.pEList,   p^.pSrc);
-              MarkNestedExprSubqCorrelated    (pCompArm^.pWhere,   p^.pSrc);
-              MarkNestedExprSubqCorrelated    (pCompArm^.pHaving,  p^.pSrc);
-              MarkNestedExprSubqCorrelatedList(pCompArm^.pGroupBy, p^.pSrc);
-              MarkNestedExprSubqCorrelatedList(pCompArm^.pOrderBy, p^.pSrc);
-              pCompArm := pCompArm^.pPrior;
-            end;
-          end;
         end;
         { 9.4.divbug.17 — resolve.c:1337..1352 pNC2 outward-binding.
           An aggregate function textually inside this subquery whose
@@ -36045,10 +35905,8 @@ var
   pKeyInfoCnt:  PKeyInfo2;
   bCoverCnt:    Boolean;
   zAuthDb:      PAnsiChar;   { tag-select-0410 — zDb for unreferenced-table READ auth }
-  { with3-5.1 — CTE materialise-once locals (select.c:8063..8128 tag-select-
-    0484 / tag-select-0488).  A CTE referenced more than once (nUse>=2,
-    eM10d<>M10d_No) is materialised into a once-run subroutine on the first
-    reference; later references reuse the result via OP_Gosub + OP_OpenDup. }
+  { with3-5.1 — repeated uses of an independent CTE share a materialisation
+    via OP_Gosub and OP_OpenDup (select.c:8063..8074). }
   pCteUseLoc:   PCteUse;
   bDidSingleFlatten: Boolean;  { with1-19.1b — single-source flatten fired }
   ctTopAddr:    i32;
@@ -36059,6 +35917,18 @@ var
   msvShowAll:   i32;        { multiSelectValues — bShowAll (pLimit=0) }
   msvWalk:      PSelect;    { multiSelectValues — pPrior walker }
   vMsv:         PVdbe;      { multiSelectValues — vdbe handle }
+
+  { select.c:8122..8128 — a correlated CTE needs its own materialisation
+    at each use, including a use inside another scalar subquery (with3-4.1). }
+  procedure SaveCteMaterialization(pUse: PCteUse; pSource: PSrcItem);
+  begin
+    if (pSource^.fg.fgBits and SRCITEM_FG_IS_CORRELATED) <> 0 then Exit;
+    pUse^.addrM9e := pSource^.u4.pSubq^.addrFillSub;
+    pUse^.regRtn  := pSource^.u4.pSubq^.regReturn;
+    pUse^.iCur    := pSource^.iCursor;
+    pUse^.nRowEst := pSource^.u4.pSubq^.pSelect^.nSelectRow;
+  end;
+
 begin
   if (pParse = nil) or (p = nil) then begin Result := SQLITE_MISUSE; Exit; end;
   fCoroFallThru := False;
@@ -40600,10 +40470,7 @@ begin
           sqlite3VdbeAddOp2(v, OP_Return, pItem^.u4.pSubq^.regReturn,
                             ctTopAddr + 1);
           sqlite3VdbeJumpHere(v, ctTopAddr);
-          pCteUseLoc^.addrM9e := pItem^.u4.pSubq^.addrFillSub;
-          pCteUseLoc^.regRtn  := pItem^.u4.pSubq^.regReturn;
-          pCteUseLoc^.iCur    := pItem^.iCursor;
-          pCteUseLoc^.nRowEst := pItem^.u4.pSubq^.pSelect^.nSelectRow;
+          SaveCteMaterialization(pCteUseLoc, pItem);
           ctOnceAddr := 0;
           if (pItem^.fg.fgBits and u8($10)) = 0 then  { not isCorrelated }
             ctOnceAddr := sqlite3VdbeAddOp0(v, OP_Once);
@@ -41084,12 +40951,7 @@ begin
             sqlite3VdbeAddOp2(v, OP_Return, pItem^.u4.pSubq^.regReturn,
                               ctTopAddr + 1);
             sqlite3VdbeJumpHere(v, ctTopAddr);
-            { Stash the shared materialisation handles for reuse by the
-              remaining references (select.c:8122..8128). }
-            pCteUseLoc^.addrM9e := pItem^.u4.pSubq^.addrFillSub;
-            pCteUseLoc^.regRtn  := pItem^.u4.pSubq^.regReturn;
-            pCteUseLoc^.iCur    := pItem^.iCursor;
-            pCteUseLoc^.nRowEst := pItem^.u4.pSubq^.pSelect^.nSelectRow;
+            SaveCteMaterialization(pCteUseLoc, pItem);
 
             { Invoke the just-coded materialisation subroutine for THIS (the
               first) reference.  In C this OP_Gosub is emitted by
