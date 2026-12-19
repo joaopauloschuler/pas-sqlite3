@@ -10636,7 +10636,25 @@ begin
   Result := WRC_Continue;
 end;
 
-function checkExprListSources(pParse: PParse; pList: PExprList): i32;
+{ select.c:5996..6087,6369..6382 — a failed function call can leave a
+  whole argument unvisited. Expand its sources in the enclosing SELECT
+  so that referenced CTEs and views get their normal expansion checks.
+  Keep the WITH in scope for expression subqueries visited by the walker. }
+function expandFunctionSubquery(pWalker: PWalker; pSel: PSelect): i32; cdecl;
+var
+  pPrs: PParse;
+begin
+  if (pSel^.selFlags and SF_HasTypeInfo) <> 0 then Exit(WRC_Prune);
+  pPrs := pWalker^.pParse;
+  if (pSel^.selFlags and SF_Expanded) = 0 then
+    sqlite3SelectExpand(pPrs, pSel, pWalker^.u.pNC);
+  if pPrs^.nErr <> 0 then Exit(WRC_Abort);
+  if pSel^.pWith <> nil then sqlite3WithPush(pPrs, pSel^.pWith, 0);
+  Result := WRC_Continue;
+end;
+
+function checkExprListSources(pParse: PParse; pList: PExprList;
+  pOuterNC: PNameContext = nil): i32;
 var
   w: TWalker;
   savedWith: PWith;
@@ -10647,7 +10665,13 @@ begin
   FillChar(w, SizeOf(w), 0);
   w.pParse := pParse;
   w.xExprCallback := @sqlite3ExprWalkNoop;
-  w.xSelectCallback := @checkExprSources;
+  if pOuterNC = nil then
+    w.xSelectCallback := @checkExprSources
+  else
+  begin
+    w.u.pNC := pOuterNC;
+    w.xSelectCallback := @expandFunctionSubquery;
+  end;
   w.xSelectCallback2 := @sqlite3SelectPopWith;
   savedWith := pParse^.pWith;
   { sqlite3WithPush skips a WITH clause on a pending error. Expansion
@@ -12775,7 +12799,7 @@ var
           A missing FROM table takes precedence during expansion. }
         if (pParse^.nErr <> 0) and ExprHasProperty(pE, EP_Subquery)
            and ((sSelectNC.ncFlags and NC_NoSelect) = 0)
-           and (checkExprListSources(pParse, pE^.x.pList) = WRC_Abort) then
+           and (checkExprListSources(pParse, pE^.x.pList, @sSelectNC) = WRC_Abort) then
           Exit(WRC_Abort);
         savedAllow := sSelectNC.ncFlags and (NC_AllowAgg or NC_AllowWin);
         if isAggCall <> 0 then
@@ -12844,12 +12868,15 @@ var
             pCompArm := pCompArm^.pPrior;
           end;
         end;
-        { Like checkExprListSources, expand with the WITH stack active
-          even if the enclosing function already reported an error. }
+        { A failed enclosing call may already have expanded this SELECT.
+          Do not attach its CTEs or views a second time. }
         nErrBefore := pParse^.nErr;
-        pParse^.nErr := 0;
-        sqlite3SelectExpand(pParse, pInner, @sSelectNC);
-        Inc(pParse^.nErr, nErrBefore);
+        if (nErrBefore = 0) or ((pInner^.selFlags and SF_Expanded) = 0) then
+        begin
+          pParse^.nErr := 0;
+          sqlite3SelectExpand(pParse, pInner, @sSelectNC);
+          Inc(pParse^.nErr, nErrBefore);
+        end;
         { misc5-6.2 — preserve a new expansion error. resolve.c:1917..1937
           also stops on a pending error after resolving a FROM subquery,
           before walking the result expressions. }

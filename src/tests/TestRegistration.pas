@@ -179,6 +179,20 @@ begin
   CheckError('SELECT likelihood(1, (SELECT x FROM missing))', 'no such table: missing', -1);
   CheckError('SELECT likelihood(1, (WITH q(x) AS (SELECT 1) SELECT x FROM q))', badProbability, 7);
   CheckError('SELECT likelihood((WITH q(x) AS (SELECT 1) SELECT x FROM q), invalid)', badProbability, 7);
+  { select.c:5793..5840,6040..6073 — only referenced CTEs and views
+    expand before a function error can stop the argument walk. }
+  CheckError('SELECT likelihood(1,(WITH v AS (SELECT * FROM absent) SELECT * FROM v))',
+    'no such table: absent', -1);
+  CheckError('SELECT likelihood(1,(WITH v AS (SELECT * FROM absent) SELECT 1))', badProbability, 7);
+  CheckError('WITH v AS (SELECT * FROM absent) SELECT likely(1,(SELECT * FROM v))',
+    'no such table: absent', -1);
+  CheckError('SELECT likelihood(1,(WITH v AS (SELECT 1 FROM v) SELECT * FROM v))',
+    'circular reference: v', -1);
+  CheckError('SELECT likelihood(1,(WITH v(x,y) AS (SELECT 1) SELECT * FROM v))',
+    'table v has 1 values for 2 columns', -1);
+  ExpectEq(sqlite3_exec(db, 'CREATE VIEW bad AS SELECT * FROM absent',
+    nil, nil, nil), SQLITE_OK, 'deferred view fixture');
+  CheckError('SELECT likelihood(1,(SELECT * FROM bad))', 'no such table: main.absent', -1);
   CheckError('SELECT likely(1, missing)', 'wrong number of arguments to function likely()', 7);
   CheckError('SELECT likelihood(1, missing, 0)',
     'wrong number of arguments to function likelihood()', 7);
