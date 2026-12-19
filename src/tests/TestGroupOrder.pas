@@ -326,6 +326,32 @@ begin
            'SELECT (SELECT sum((SELECT g.val FROM dst)) IN (SELECT 133)) FROM g',
            '1', failures);
 
+  { resolve.c:1953..1966 — a correlated aggregate in a result expression
+    makes g aggregate. The same expression in WHERE or ORDER BY cannot
+    change the number of rows. EXISTS skips its result expression. }
+  RjRunDdl(db, 'DELETE FROM saved');
+  RjRunDdl(db, 'INSERT INTO saved SELECT val FROM g WHERE ' +
+               'EXISTS(SELECT sum((SELECT g.val FROM dst)))');
+  RjExpect(db, 'T64 WHERE EXISTS preserves each inserted row',
+           'SELECT v FROM saved ORDER BY rowid', '1;2;10;20;100', failures);
+  RjExpect(db, 'T65 nested EXISTS in ORDER BY preserves each row',
+           'SELECT val FROM g ORDER BY ' +
+           '(SELECT EXISTS(SELECT sum((SELECT g.val FROM dst)))),val',
+           '1;2;10;20;100', failures);
+  RjExpect(db, 'T66 EXISTS in the result list establishes aggregate scope',
+           'SELECT EXISTS(SELECT sum((SELECT g.val FROM dst))) FROM g',
+           '1', failures);
+  ExpectError('T67 evaluated scalar in WHERE lacks an accumulator',
+              'SELECT val FROM g WHERE (SELECT sum((SELECT g.val FROM dst)))',
+              'misuse of aggregate: sum()');
+  ExpectError('T68 evaluated scalar in ORDER BY lacks an accumulator',
+              'SELECT val FROM g ORDER BY (SELECT sum((SELECT g.val FROM dst))),val',
+              'misuse of aggregate: sum()');
+  RjExpect(db, 'T69 GROUP BY supplies the accumulator for HAVING',
+           'SELECT grp,count(*) FROM g GROUP BY grp ' +
+           'HAVING (SELECT sum((SELECT g.val FROM dst)))>10 ORDER BY grp',
+           'b|2;c|1', failures);
+
   sqlite3_close(db);
 
   if failures = 0 then begin

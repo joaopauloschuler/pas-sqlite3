@@ -13098,13 +13098,9 @@ var
           ExprSetProperty(pE, EP_VarSelect);
           pInner^.selFlags := pInner^.selFlags or SF_Correlated;
         end;
-        { 9.4.divbug.17 — resolve.c:1337..1352 pNC2 outward-binding.
-          An aggregate function textually inside this subquery whose
-          arguments only reference an outer cursor belongs to the
-          outer SELECT's aggregate context.  Rewrite it to
-          TK_AGG_FUNCTION/op2=1 and flag the outer SELECT aggregate so
-          analyzeAggregate (driven from the outer select) binds it to
-          the outer AggInfo at walkerDepth = op2. }
+        { resolve.c:1337..1352 — record ownership in the name context.
+          Set op2 even in WHERE and ORDER BY so evaluating an aggregate
+          without an accumulator still reports misuse. }
         if (p^.pSrc <> nil) and (p^.pSrc^.nSrc > 0) then
         begin
           bNestedAgg := False;
@@ -13132,7 +13128,7 @@ var
             7.x).  An empty initial stack means only refs to p^.pSrc promote. }
           FindNestedAggDeep(pInner, p^.pSrc, 1, [], 0, bNestedAgg);
           if bNestedAgg then
-            p^.selFlags := p^.selFlags or SF_Aggregate;
+            sSelectNC.ncFlags := sSelectNC.ncFlags or NC_HasAgg;
         end;
       end;
     end;
@@ -14134,8 +14130,13 @@ begin
   sSelectNC.pWinSelect := p;
   sSelectNC.pNext := pOuterNC;
   ResolveExprList(p^.pEList);
+  { resolve.c:1953..1966 — only promote the SELECT for an outer-bound
+    aggregate found while resolving its result list. Later clauses can
+    also set NC_HasAgg without changing the number of result rows. }
+  if (sSelectNC.ncFlags and NC_HasAgg) <> 0 then
+    p^.selFlags := p^.selFlags or SF_Aggregate;
   sSelectNC.uNC.pEList := p^.pEList;
-  sSelectNC.ncFlags := NC_UEList;
+  sSelectNC.ncFlags := sSelectNC.ncFlags or NC_UEList;
   { 9.4.divbug.70.c — port of resolve.c:1261..1265 nested-aggregate detection.
     `SELECT SUM(min(f1))…` clears NC_AllowAgg when descending into SUM's args;
     if min is then detected as aggregate, resolve.c emits
@@ -15969,8 +15970,8 @@ end;
 { existsToJoinSelectIsAggregate — top-level analog of the nested
   SelectIsAggregate helper, usable from the top-level existsToJoin.
   C sets SF_Aggregate on a SELECT at resolve time (resolve.c:1964 when
-  pGroupBy or NC_HasAgg); this port does NOT track NC_HasAgg and instead
-  re-derives aggregate-ness on demand.  So at existsToJoin time the inner
+  pGroupBy or NC_HasAgg). This port defers marking direct aggregate
+  calls until code generation. So at existsToJoin time the inner
   `SELECT count(*)` subquery has selFlags & SF_Aggregate == 0 and the C
   guard `(pSub->selFlags & SF_Aggregate)==0` (select.c:7341) would wrongly
   pass.  This mirrors the SF_Aggregate intent by checking for a GROUP BY
@@ -15985,7 +15986,9 @@ var
 begin
   Result := False;
   if pX = nil then Exit;
-  if pX^.op = TK_AGG_FUNCTION then begin Result := True; Exit; end;
+  { select.c:7336..7341 — only an aggregate owned by the EXISTS query
+    itself prevents this rewrite. An outer reference has nonzero op2. }
+  if pX^.op = TK_AGG_FUNCTION then Exit(pX^.op2 = 0);
   if (pX^.op = TK_FUNCTION) and (pX^.u.zToken <> nil) then
   begin
     if ExprUseXList(pX) and (pX^.x.pList <> nil) then
