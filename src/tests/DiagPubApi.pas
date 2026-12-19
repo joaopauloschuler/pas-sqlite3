@@ -112,6 +112,14 @@ begin
     Check('view after SCHEMA_USED ' + IntToStr(i),
           RjCollectRows(conn, 'SELECT g,x FROM v ORDER BY g') = '1|2;3|3');
   end;
+  { Adapt default-2.1 and view-1.11 from ../sqlite3/test. The literal
+    reduces to a token-only Expr and x is the last column of the view. }
+  Check('default span after SCHEMA_USED',
+        RjCollectRows(conn, 'PRAGMA table_info(q)') =
+        '0|g||0|NULL|1;1|x|INTEGER|0|10|0');
+  Check('view inherits type but no default',
+        RjCollectRows(conn, 'PRAGMA table_info(v)') =
+        '0|g|BLOB|0|NULL|0;1|x|INTEGER|0|NULL|0');
   Check('REINDEX still finds by_x',
         sqlite3_exec(conn, 'REINDEX by_x', nil, nil, nil) = SQLITE_OK);
   Check('install schema status authorizer',

@@ -29872,8 +29872,10 @@ begin
       zNew := PAnsiChar(sqlite3DbReallocOrFree(db, pCol^.zCnName,
                                                u64(n + k + 2)));
       pCol^.zCnName := zNew;
+      { Keep the mask 16-bit. FPC can otherwise load four bytes from
+        colFlags, the last two bytes of the final TColumn. }
       pCol^.colFlags := pCol^.colFlags and
-                        not (COLFLAG_HASTYPE or COLFLAG_HASCOLL);
+                        u16(not (COLFLAG_HASTYPE or COLFLAG_HASCOLL));
       if pCol^.zCnName <> nil then
       begin
         Move(zType^, (pCol^.zCnName + n + 1)^, k + 1);
@@ -49727,41 +49729,6 @@ begin
   end;
 end;
 
-{ wrapTokenSpanExpr — internal helper for sqlite3AddDefaultValue.
-  Returns a freshly-allocated TK_SPAN Expr whose u.zToken is the trimmed
-  source text from zStart..zEnd (inlined into the same allocation, matching
-  sqlite3ExprAlloc tail layout) and whose pLeft is a fresh ExprDup of pExpr.
-  pExpr is NOT consumed; the caller still owns it.  Returns nil on OOM. }
-function wrapTokenSpanExpr(db: PTsqlite3; pExpr: PExpr;
-  zStart: PAnsiChar; zEnd: PAnsiChar): PExpr;
-var
-  pNew:     PExpr;
-  zSpan:    PAnsiChar;
-  pLeftDup: PExpr;
-  tk:       TToken;
-begin
-  zSpan := sqlite3DbSpanDup(db, zStart, zEnd);
-  tk.z  := zSpan;
-  if zSpan <> nil then
-    tk.n := u32(strlen(zSpan))
-  else
-    tk.n := 0;
-  pLeftDup := sqlite3ExprDup(db, pExpr, EXPRDUP_REDUCE);
-  pNew := sqlite3ExprAlloc(db, TK_SPAN, @tk, 0);
-  sqlite3DbFree(db, zSpan);
-  if pNew = nil then
-  begin
-    sqlite3ExprDelete(db, pLeftDup);
-    Result := nil;
-    Exit;
-  end;
-  pNew^.flags := pNew^.flags or EP_Skip;
-  pNew^.pLeft := pLeftDup;
-  if pLeftDup <> nil then
-    pNew^.nHeight := pLeftDup^.nHeight + 1;
-  Result := pNew;
-end;
-
 { sqlite3AddDefaultValue — port of build.c:1729.  Validate and bind a DEFAULT
   expression to the most recently added column on pNewTable.  pExpr's tokens
   point at volatile parser memory, so we wrap pExpr in a heap-allocated TK_SPAN
@@ -49775,6 +49742,7 @@ var
   pCol:      PColumn;
   db:        PTsqlite3;
   isInit:    u8;
+  x:         TExpr;
   pDfltExpr: PExpr;
 begin
   db := pParse^.db;
@@ -49799,13 +49767,15 @@ begin
     end
     else
     begin
-      { Wrap pExpr in a TK_SPAN node that carries the source text so
-        downstream consumers (sqlite3AlterFinishAddColumn, EXPLAIN) can
-        recover the original DEFAULT expression.  Matches build.c:1751.
-        We allocate the wrapper with the span string in its tail buffer
-        (same layout as sqlite3ExprAlloc) so a single sqlite3DbFree on
-        the wrapper releases u.zToken too. }
-      pDfltExpr := wrapTokenSpanExpr(db, pExpr, zStart, zEnd);
+      { build.c:1755–1762 — duplicate the span and its child together.
+        A token-only child has no nHeight after reduction. }
+      FillChar(x, SizeOf(x), 0);
+      x.op := TK_SPAN;
+      x.u.zToken := sqlite3DbSpanDup(db, zStart, zEnd);
+      x.pLeft := pExpr;
+      x.flags := EP_Skip;
+      pDfltExpr := sqlite3ExprDup(db, @x, EXPRDUP_REDUCE);
+      sqlite3DbFree(db, x.u.zToken);
       sqlite3ColumnSetExpr(pParse, p, pCol, pDfltExpr);
     end;
   end;
