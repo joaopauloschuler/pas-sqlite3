@@ -13034,31 +13034,32 @@ var
     end;
   end;
 
+  { resolve.c:2191..2229 — keep the aggregate and window flags of each
+    expression separate, including aggregates bound here from within a
+    scalar subquery. }
+  procedure ResolveListExpr(pExpr: PExpr);
+  var
+    savedHasAgg: i32;
+  begin
+    if pExpr = nil then Exit;
+    savedHasAgg := sSelectNC.ncFlags and (NC_HasAgg or NC_HasWin);
+    sSelectNC.ncFlags := sSelectNC.ncFlags and not (NC_HasAgg or NC_HasWin);
+    ResolveExpr(pExpr);
+    ExprSetProperty(pExpr, u32(sSelectNC.ncFlags and (NC_HasAgg or NC_HasWin)));
+    sSelectNC.ncFlags := sSelectNC.ncFlags or savedHasAgg;
+  end;
+
   procedure ResolveExprList(pList: PExprList);
   var
     items: PExprListItem;
-    i, savedHasAgg: i32;
+    i: i32;
   begin
     if pList = nil then Exit;
     items := ExprListItems(pList);
     for i := 0 to pList^.nExpr - 1 do
     begin
-      { Skip ORDER BY terms whose iOrderByCol was pre-tagged by the
-        alias / integer / structural-compare passes — sqlite3ResolveOrderGroupBy
-        will rewrite the term into a copy of the matching result-set
-        expression, so name-resolving the original (which may be a bare
-        alias not present in pSrcList) is unnecessary and would error
-        out.  Mirrors resolve.c:1798..1818 short-circuit. }
       if items[i].u.x.iOrderByCol <> 0 then Continue;
-      { resolve.c:2191..2229 — aggregate and window permissions are
-        checked against the individual result expression, including
-        aggregates bound here from within a scalar subquery. }
-      if items[i].pExpr = nil then Continue;
-      savedHasAgg := sSelectNC.ncFlags and (NC_HasAgg or NC_HasWin);
-      sSelectNC.ncFlags := sSelectNC.ncFlags and not (NC_HasAgg or NC_HasWin);
-      ResolveExpr(items[i].pExpr);
-      ExprSetProperty(items[i].pExpr, u32(sSelectNC.ncFlags and (NC_HasAgg or NC_HasWin)));
-      sSelectNC.ncFlags := sSelectNC.ncFlags or savedHasAgg;
+      ResolveListExpr(items[i].pExpr);
       { Mirror resolve.c:1457 — `return pParse->nErr ? WRC_Abort : ...`.
         Stop on first error so that subsequent siblings cannot overwrite
         db^.errByteOffset and shift the CLI caret marker off the failing
@@ -13114,9 +13115,10 @@ var
     end;
   end;
 
-  { resolve.c:1797..1818 — an ORDER BY alias takes priority over an
-    input column. GROUP BY uses ordinary name lookup. }
-  procedure ResolveAliasOrderByCol(pList: PExprList; forGroupBy: Boolean);
+  { resolve.c:1797..1824 — only ORDER BY gives an alias priority over
+    input columns. Check positions before resolving names. A GROUP BY
+    alias can expand to an integer constant that is still a group key. }
+  procedure ResolveOrderGroupTerms(pList: PExprList; zType: PAnsiChar);
   var
     i, iCol: i32;
     items: PExprListItem;
@@ -13126,16 +13128,31 @@ var
     items := ExprListItems(pList);
     for i := 0 to pList^.nExpr - 1 do
     begin
-      { resolve.c:1818 — a result position belongs to the current SELECT.
-        Clear it before the alias, integer and expression passes. A window
-        rewrite moves GROUP BY to a subquery with a different result list. }
+      { A window rewrite can move GROUP BY to a different result list. }
       items[i].u.x.iOrderByCol := 0;
-      if forGroupBy then Continue;
       pE2 := sqlite3ExprSkipCollateAndLikely(items[i].pExpr);
       if pE2 = nil then Continue;
-      iCol := ResolveAsName(p^.pEList, pE2);
-      if iCol > 0 then
+      if zType[0] <> 'G' then
+      begin
+        iCol := ResolveAsName(p^.pEList, pE2);
+        if iCol > 0 then
+        begin
+          items[i].u.x.iOrderByCol := u16(iCol);
+          Continue;
+        end;
+      end;
+      if sqlite3ExprIsInteger(pE2, @iCol, nil) <> 0 then
+      begin
+        if (iCol < 1) or (iCol > $FFFF) then
+        begin
+          resolveOutOfRangeError(pParse, zType, i + 1, p^.pEList^.nExpr, pE2);
+          Exit;
+        end;
         items[i].u.x.iOrderByCol := u16(iCol);
+        Continue;
+      end;
+      ResolveListExpr(items[i].pExpr);
+      if pParse^.nErr <> 0 then Exit;
     end;
   end;
 
@@ -13165,43 +13182,6 @@ var
       begin
         if sqlite3ExprCompare(nil, pE, pEItems[j].pExpr, -1) = 0 then
           pItems[i].u.x.iOrderByCol := u16(j + 1);
-      end;
-    end;
-  end;
-
-  { resolve.c:1778 integer-arm — for any ORDER BY / GROUP BY term that is
-    an integer literal in [1, 0xffff], mark iOrderByCol so the subsequent
-    sqlite3ResolveOrderGroupBy call rewrites it into a copy of the iCol-th
-    result-set expression.  Without this, "ORDER BY 1" codes a literal
-    Integer 1 and the sort becomes a no-op. }
-  procedure ResolveIntegerOrderByCol(pList: PExprList; zType: PAnsiChar);
-  var
-    i, iCol: i32;
-    items: PExprListItem;
-    pE2: PExpr;
-    nResult: i32;
-  begin
-    if (pList = nil) or (p^.pEList = nil) then Exit;
-    items := ExprListItems(pList);
-    nResult := p^.pEList^.nExpr;
-    for i := 0 to pList^.nExpr - 1 do
-    begin
-      if items[i].u.x.iOrderByCol <> 0 then Continue;
-      pE2 := sqlite3ExprSkipCollateAndLikely(items[i].pExpr);
-      if pE2 = nil then Continue;
-      if sqlite3ExprIsInteger(pE2, @iCol, nil) <> 0 then
-      begin
-        { resolve.c:1812..1818 — integer ORDER BY/GROUP BY term out of the
-          1..0xffff window is an error.  Without this gate negative-integer
-          terms like `ORDER BY -1` silently produce empty iOrderByCol and
-          the term is left as a constant expression (select1-4.10.2 wants
-          the diagnostic). }
-        if (iCol < 1) or (iCol > $FFFF) then
-        begin
-          resolveOutOfRangeError(pParse, zType, i + 1, nResult, pE2);
-          Exit;
-        end;
-        items[i].u.x.iOrderByCol := u16(iCol);
       end;
     end;
   end;
@@ -13542,16 +13522,13 @@ begin
     through resolution and SIGSEGVs in whereRangeVectorLen. }
   if (pParse^.nErr = 0) and (p^.pWhere <> nil) then
     checkRowValueMisuse(pParse, p^.pWhere);
-  { A bare GROUP BY alias is considered only after input columns. }
-  if p^.pGroupBy <> nil then
-    ResolveAliasOrderByCol(p^.pGroupBy, True);
   { resolve.c:1954/2049/1248..1257 — GROUP BY is resolved with NC_AllowWin
     cleared; a window-function term is "misuse of window function NAME()".
     window1-3.2. }
   if (pParse^.nErr = 0) and (p^.pGroupBy <> nil) then
     reportWindowMisuseList(pParse, p^.pGroupBy);
   if pParse^.nErr = 0 then
-    ResolveExprList(p^.pGroupBy);
+    ResolveOrderGroupTerms(p^.pGroupBy, 'GROUP');
   { resolve.c:1954/1248..1257 — HAVING is resolved with NC_AllowWin cleared;
     a window-function call is "misuse of window function NAME()".
     window1-3.3. }
@@ -13570,10 +13547,7 @@ begin
     ORDER BY f2 overwrote it).  Gate the whole ORDER BY resolution on
     nErr=0 so the FIRST-resolved error (the result set) is preserved. }
   if (p^.pOrderBy <> nil) and (not deferOB) and (pParse^.nErr = 0) then
-    ResolveAliasOrderByCol(p^.pOrderBy, False);
-
-  if (not deferOB) and (pParse^.nErr = 0) then
-    ResolveExprList(p^.pOrderBy);
+    ResolveOrderGroupTerms(p^.pOrderBy, 'ORDER');
 
   { 9.4.divbug.1 — for a non-aggregate query, tag aggregate-function
     calls in ORDER BY as TK_AGG_FUNCTION (resolve.c:1330).  Their
@@ -13585,13 +13559,10 @@ begin
      and (not isAgg) then
     markAggregateInExprList(pParse, p^.pOrderBy);
 
-  { Integer-arm tagging + structural-compare match + alias rewrite for
-    ORDER BY / GROUP BY (resolve.c:1793..1834).  The structural-compare
-    pass runs after the integer arm so an explicit positional reference
-    is not overridden by a coincidental structural match. }
+  { resolve.c:1820..1834 — compare resolved expressions only for terms
+    without an explicit position or ORDER BY alias. }
   if (p^.pOrderBy <> nil) and (not deferOB) and (pParse^.nErr = 0) then
   begin
-    ResolveIntegerOrderByCol(p^.pOrderBy, 'ORDER');
     ResolveStructuralOrderByCol(p^.pOrderBy);
     sqlite3ResolveOrderGroupBy(pParse, p, p^.pOrderBy, 'ORDER');
   end;
@@ -13603,9 +13574,8 @@ begin
     u.x.iOrderByCol set, which is what multiSelectOrderBy consumes. }
   if isCompound and (p^.pPrior = nil) and (pTopSel^.pOrderBy <> nil) then
     ResolveCompoundOrderBy(pTopSel);
-  if p^.pGroupBy <> nil then
+  if (p^.pGroupBy <> nil) and (pParse^.nErr = 0) then
   begin
-    ResolveIntegerOrderByCol(p^.pGroupBy, 'GROUP');
     ResolveStructuralOrderByCol(p^.pGroupBy);
     sqlite3ResolveOrderGroupBy(pParse, p, p^.pGroupBy, 'GROUP');
     { resolve.c:2051..2066 — a GROUP BY term may now be a copy of

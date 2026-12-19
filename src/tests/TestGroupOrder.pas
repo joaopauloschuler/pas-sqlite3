@@ -471,6 +471,25 @@ begin
               'GROUP BY grp ORDER BY sum(val ORDER BY s)',
               'misuse of aliased aggregate s');
 
+  { resolve.c:1797..1824 — test for a result position before expanding
+    names. A constant alias groups every input row together. }
+  RjRunDdl(db, 'INSERT INTO saved SELECT val FROM ' +
+               '(SELECT 2 AS k,val FROM g GROUP BY k)');
+  RjExpect(db, 'T100 a constant alias produces one insert and one trigger call',
+           'SELECT (SELECT count(*) FROM saved), (SELECT count(*) FROM audit)',
+           '1|1', failures);
+  RjExpect(db, 'T101 an alias can exceed the number of result columns',
+           'SELECT 99 AS k,count(*) FROM g GROUP BY k', '99|5', failures);
+  RjExpect(db, 'T102 positions still identify the second result column',
+           'SELECT 2 AS k,grp,count(*) FROM g GROUP BY 2 ORDER BY 2 DESC',
+           '2|c|1;2|b|2;2|a|2', failures);
+  RjExpect(db, 'T103 a constant in an ORDER BY expression leaves the next key decisive',
+           'SELECT 2 AS k,grp,count(*) FROM g GROUP BY grp ORDER BY +k DESC,grp',
+           '2|a|2;2|b|2;2|c|1', failures);
+  ExpectError('T104 a literal GROUP BY position is range checked',
+              'SELECT 99 AS k FROM g GROUP BY 99',
+              '1st GROUP BY term out of range - should be between 1 and 1');
+
   sqlite3_close(db);
 
   if failures = 0 then begin
