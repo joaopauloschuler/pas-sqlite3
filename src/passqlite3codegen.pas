@@ -44411,11 +44411,10 @@ begin
     DropIndex / DropTable / CreateIndex idiom and free-and-exit early. }
   if db^.eOpenState <> $76 then goto insert_cleanup;
 
-  { insert.c:949..958. Only a single VALUES tuple supplies expressions
-    directly. Even a SELECT with no FROM must evaluate its results once
-    in SELECT order before the BEFORE trigger and the insertion use them. }
+  { insert.c:949..958. A single VALUES tuple supplies expressions
+    directly, discarding any WITH attached to the tuple. Even a SELECT
+    with no FROM must evaluate its results once in SELECT order. }
   if (pSelect <> nil)
-     and (pSelect^.pWith = nil)
      and ((pSelect^.selFlags and SF_Values) <> 0)
      and (pSelect^.pPrior = nil) then
   begin

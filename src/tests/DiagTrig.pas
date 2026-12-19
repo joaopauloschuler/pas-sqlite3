@@ -70,6 +70,15 @@ begin
     'INSERT INTO t SELECT total_changes(),1;' +
     'INSERT INTO t SELECT total_changes(),2 UNION ALL SELECT total_changes()+1,3;',
     ReadAudit);
+  { insert.c:953..958. A WITH attached to a single VALUES tuple goes
+    away with the wrapper. A WITH on INSERT or SELECT stays visible. }
+  ProbeRows('WITH scope for rowid subqueries', WithKey +
+    'CREATE TABLE c(n); INSERT INTO c VALUES(7);' +
+    'INSERT INTO t WITH c AS (SELECT 2) VALUES((SELECT * FROM c),1);' +
+    'WITH c AS (SELECT 3) INSERT INTO t VALUES((SELECT * FROM c),2);' +
+    'INSERT INTO t WITH c AS (SELECT 4) SELECT (SELECT * FROM c),3;' +
+    'INSERT INTO t WITH c AS (SELECT 5) VALUES(total_changes(),4);',
+    ReadAudit);
 
   ProbeRows('RAISE(IGNORE) skips only the matching row', Plain +
     'CREATE TRIGGER skip BEFORE INSERT ON t WHEN new.rowid=7 BEGIN ' +
