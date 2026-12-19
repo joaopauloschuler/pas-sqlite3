@@ -3448,64 +3448,11 @@ begin
     Result := rc;
     Exit;
   end;
-  { Phase 6.9-bis 11g.2.f sub-progress 8: drop the WHERE/ORDER BY from
-    the schema-cache SELECT until the Pascal sqlite3Select codegen path
-    can handle them productively (today it stub-bails to a 3-op
-    Init/Halt/Goto, returning zero rows, which leaves tblHash empty
-    after every CREATE TABLE).  Iterating every schema row instead is
-    safe because sqlite3InitCallback gates each row on
-    "table already in tblHash" before re-preparing the CREATE
-    statement, so already-published tables are no-ops on subsequent
-    OP_ParseSchema fires.  The %s zWhere argument is kept in the
-    function signature for caller compatibility but ignored. }
-  if zWhere = nil then ;  { unreferenced — see banner. }
-  { SCHEMA_TABLE(iDb) — temp DB (iDb=1) lives in sqlite_temp_master,
-    every other attached DB in sqlite_master.  Bootstrap installs
-    sqlite_master only in main and sqlite_temp_master only in temp,
-    so the bare name resolves unambiguously to the right btree.
-    (A qualified "<dbname>.<table>" form still trips the codegen's
-    silent-bail on qualified lookups; revisit when that gate is
-    closed.) }
-  { vdbe.c:7152..7154 — qualify the schema name with the per-db zDbSName
-    so OP_ParseSchema reads from the correct attached database's
-    sqlite_master.  Without the qualifier, every iDb>0 fell through to
-    main's sqlite_master and CREATE TABLE in attached dbs never appeared
-    in the cache. }
-  { prepare.c:366 appends "ORDER BY rowid" so the schema rows are visited
-    in creation order: a CREATE TABLE row is always processed before the
-    auto-index row it owns (sqlite3InitCallback branch (d) needs the parent
-    Index struct to already exist).  Without this, PRAGMA
-    reverse_unordered_selects=ON reverses the unordered schema scan and the
-    sqlite_autoindex_<tab>_1 row is read first → "orphan index"
-    (rowid-15.0). }
-  { vdbe.c:7152..7154 — honour the caller-supplied WHERE predicate so the
-    OP_ParseSchema re-fire after a CREATE re-prepares ONLY the just-written
-    row(s) (name=%Q AND sql=%Q), exactly as the reference does.  The
-    Select-with-WHERE codegen path is productive now (the old "drop WHERE"
-    banner above is stale), so we can stop iterating the entire schema and
-    drop reliance on the sqlite3InitCallback dedup guard for this path.
-    When zWhere matches a row whose name collides with an already-loaded
-    object (vtab2-5.3: two CREATE VIRTUAL TABLE statements whose lone-byte
-    names both fold to U+FFFD under UTF16), re-preparing the matched row hits
-    sqlite3StartTable's "table ... already exists" check, which prepare.c:50
-    wraps into "malformed database schema (...)" — the faithful C result. }
-  if zWhere <> nil then begin
-    if iDb = 1 then
-      zSql := sqlite3MPrintf(db,
-                'SELECT type,name,tbl_name,rootpage,sql FROM %s WHERE %s ORDER BY rowid',
-                [LEGACY_TEMP_SCHEMA_TABLE, zWhere])
-    else
-      zSql := sqlite3MPrintf(db,
-                'SELECT type,name,tbl_name,rootpage,sql FROM "%w".%s WHERE %s ORDER BY rowid',
-                [db^.aDb[iDb].zDbSName, LEGACY_SCHEMA_TABLE, zWhere]);
-  end else if iDb = 1 then
-    zSql := sqlite3MPrintf(db,
-              'SELECT type,name,tbl_name,rootpage,sql FROM %s ORDER BY rowid',
-              [LEGACY_TEMP_SCHEMA_TABLE])
-  else
-    zSql := sqlite3MPrintf(db,
-              'SELECT type,name,tbl_name,rootpage,sql FROM "%w".%s ORDER BY rowid',
-              [db^.aDb[iDb].zDbSName, LEGACY_SCHEMA_TABLE]);
+  { vdbe.c:7152..7154. Use the same SQL as the reference. Its byte
+    length determines whether sqlite3MPrintf can grow the buffer. }
+  zSql := sqlite3MPrintf(db,
+            'SELECT*FROM"%w".%s WHERE %s ORDER BY rowid',
+            [db^.aDb[iDb].zDbSName, LEGACY_SCHEMA_TABLE, zWhere]);
   if zSql = nil then begin
     Result := SQLITE_NOMEM;
     Exit;
@@ -3519,10 +3466,7 @@ begin
     must not be suppressed by the port-local "already published" dedup
     (which only exists to compensate for the dropped filter).  Set
     INITFLAG_FreshLoad to turn that guard off for the filtered path. }
-  if zWhere <> nil then
-    initData.mInitFlags := INITFLAG_FreshLoad
-  else
-    initData.mInitFlags := 0;
+  initData.mInitFlags := INITFLAG_FreshLoad;
   initData.nInitRow   := 0;
   initData.mxPage     := sqlite3BtreeLastPage(PBtree(db^.aDb[iDb].pBt));
 

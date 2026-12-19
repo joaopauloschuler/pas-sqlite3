@@ -302,16 +302,16 @@ Windows-only entry points (`sqlite3_win32_*`) and pure typedefs are excluded.
   - [X] `strftime` appends literal runs as in date.c:1430–1436,1569.
     `DiagPubApi` checks the length boundary and `sqllimits1.test` passes
     3116/3116, including 5.20–21.
-  - [ ] Propagate SQLITE_TOOBIG to the parser for long result column
-    names (vdbeaux.c:2891–2911, vdbemem.c:1400–1409). After `.limit length 30`,
-    C rejects `SELECT typeof(x'00000000000000000000');` at prepare time.
-    Pascal returns `blob`. Adding `AS b` makes both return `blob`.
-  - [ ] Align default allocator size reporting. The linked C library and
-    shell use `ROUND8` and store the allocation size (mem1.c:129–150,178–186,232).
-    Pascal uses `malloc_usable_size`. At a LENGTH limit of 96, aggregating
-    preloaded 95-byte and 1-byte strings with `group_concat(x,'')` returns
-    96 bytes in Pascal and SQLITE_TOOBIG in C. At limit 100 with 99+1
-    bytes both report 104 bytes of capacity and both succeed.
+  - [X] Oversized result names reach the parser (9.4.8.f.3.ad–ae).
+  - [ ] Align default allocator size reporting globally (mem1.c:129–150,178–186,232).
+    Pascal still uses `malloc_usable_size`. StrAccum now accounts for the
+    reference allocator's ROUND8 locally. All 20 `group_concat` probes
+    match, including rejection at 96 bytes and success at 100.
+  - [ ] Account for lookaside capacity in StrAccum. Create k with one
+    28-byte UNIQUE column name and then lower SQLITE_LIMIT_LENGTH to 30.
+    `INSERT INTO k VALUES(1)` succeeds with the linked C library's default
+    lookaside. With lookaside disabled, C reports SQLITE_TOOBIG, as do
+    the C testfixture and Pascal (build.c:5480, printf.c:1084–1129).
 
 ---
 
@@ -715,8 +715,8 @@ regressions without human triage.
         - Of 117 additional Tcl EXPLAIN comparisons, 63 now match. The 54 remaining differences also occurred before block sorting. They include separate Copy instructions after DISTINCT becomes GROUP BY and register allocation for row-value IN subqueries.
       - [X] **9.4.8.f.3.ad** Both VDBE string setters forward SQLITE_TOOBIG to the current parser (vdbemem.c:1323,1409, util.c:273, vdbeaux.c:2891, select.c:2173–2200). At a 1000-byte limit, `SELECT typeof(x'…')` with 501 BLOB bytes fails at prepare unless given a short alias. All 1,572 focused comparisons match C, including the target and trigger rows after failed RETURNING. DiagPubApi passes 422/422, TestExplainParity 1030/1030 and sqllimits1.test 3116/3116.
         - Oversized text and blob bindings set the connection error to SQLITE_TOOBIG and clear the parameter (vdbeapi.c:1696–1744). The shared bindText also handles zero-terminated UTF-8. All 321 bind and recovery checks, 96 nested callback and reprepare checks, and 1,120 RETURNING checks match C. DiagPubApi passes 435/435 and all 37 focused Tcl files pass.
-      - [ ] **9.4.8.f.3.ae** Internal formatted SQL can exceed SQLITE_LIMIT_LENGTH (printf.c:129–133,1347–1362, build.c:304, alter.c:417). Run `CREATE TABLE q(x); INSERT INTO q VALUES(2)`, set the limit to 128, then run `ALTER TABLE q ADD COLUMN y DEFAULT 'x'`. C reports SQLITE_TOOBIG. Pascal adds y and returns (2,'x'). In 11 of 68 ADD COLUMN probes only Pascal changes the schema.
-        - At a limit of 128, with full_column_names ON, selecting a 126-byte column name directly from t produces a 128-byte name including `t.`. C reports SQLITE_TOOBIG and Pascal succeeds (select.c:2191). Separately, create t(s) with a 128-byte text literal default before lowering the limit to 128. C reports SQLITE_NOMEM preparing `SELECT s FROM t` and Pascal succeeds (vdbemem.c:1865–1870).
+      - [X] **9.4.8.f.3.ae** Internal printf uses StrAccum and reports failed growth to the parser (printf.c:129–133,1084–1129,1347–1362). CREATE uses the nested schema UPDATE and INSERT (build.c:2903,4460, insert.c:1430, vdbe.c:7152). At limit 128 the rejected ADD COLUMN leaves q and its trigger intact. All 2,044 original comparisons and 1,692 additional DDL cases match C. The database is byte-identical after recovery and reopen.
+        - Generated names, duplicate suffixes, text defaults and UNIQUE messages use the reference buffers (select.c:2191,2306, vdbemem.c:1867, build.c:5480). The Tcl oracle agrees on all 312 constraint and 45 duplicate-name probes. DiagPubApi passes 469/469, TestExplainParity 1030/1030 and sqllimits1.test 3116/3116.
     - [ ] **9.4.8.f.4** sweep shard 4/5 — rows 139–184
       - [ ] **9.4.8.f.4.a** `subquery.test` passes 80/81, including all 13 affinity checks in 11.*. Case 10.2 still differs in EXPLAIN QUERY PLAN. Pascal scans v2 then searches t1 using x12. C searches t1 using x11 then v2 using an automatic covering index.
       - [X] **9.4.8.f.4.b** Compound SELECTs preserve compatible column affinities. `sqlite3ExprDataType` now accounts for column and subquery affinities, CASE results, concatenation and numeric operators (expr.c:97–165, select.c:2377–2398). For example, the integer 1 still equals '01' after a UNION with a REAL column. All 372 focused UNION affinity probes match C. TestGroupOrder passes 49/49 and TestExplainParity 1026/1026.

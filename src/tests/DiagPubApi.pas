@@ -14,6 +14,7 @@ uses
   SysUtils,
   passqlite3types,
   passqlite3util,
+  passqlite3printf,
   passqlite3os,
   passqlite3pcache,
   passqlite3pager,
@@ -206,7 +207,8 @@ var
   name, expr, blob, ddl: AnsiString;
   err: PAnsiChar;
 
-  procedure Probe(const title, sql: AnsiString; prepLimit: i32 = limit);
+  procedure Probe(const title, sql: AnsiString; prepLimit: i32 = limit;
+                  expect: i32 = -1);
   var
     stmt: PVdbe;
     oracle: Pcsq_stmt;
@@ -217,7 +219,8 @@ var
     csq_limit(ref, SQLITE_LIMIT_LENGTH, prepLimit);
     rc := sqlite3_prepare_v2(conn, PAnsiChar(sql), -1, @stmt, nil);
     refRc := csq_prepare_v2(ref, PAnsiChar(sql), -1, oracle, tail);
-    Check('prepare ' + title, (rc = refRc) and ((stmt = nil) = (oracle = nil))
+    Check('prepare ' + title, ((expect < 0) or (refRc = expect))
+          and (rc = refRc) and ((stmt = nil) = (oracle = nil))
           and (sqlite3_errcode(conn) = csq_errcode(ref))
           and (AnsiString(sqlite3_errmsg(conn)) = csq_errmsg(ref)));
     if (stmt <> nil) and (oracle <> nil) then begin
@@ -291,7 +294,90 @@ var
     Check('oversized text released exactly once per engine', destrFires = before + 2);
   end;
 
+  { printf.c:1332–1361, build.c:304,3436 and alter.c:417. A short
+    statement can need a much longer internal schema update. }
+  procedure FormatLength;
+  const
+    addColumn = 'ALTER TABLE q ADD COLUMN y DEFAULT ''x''';
+  var
+    col69, col70, uniqueTable: AnsiString;
+    acc: PSqlite3Str;
+    cAcc: Pcsq_str;
+
+    procedure Run(const title, sql: AnsiString; cap: i32 = limit;
+                  expect: i32 = SQLITE_OK);
+    var
+      rc, refRc: i32;
+      msg: PAnsiChar;
+    begin
+      sqlite3_limit(conn, SQLITE_LIMIT_LENGTH, cap);
+      csq_limit(ref, SQLITE_LIMIT_LENGTH, cap);
+      rc := sqlite3_exec(conn, PAnsiChar(sql), nil, nil, nil);
+      refRc := csq_exec(ref, PAnsiChar(sql), nil, nil, msg);
+      Check(title, (refRc = expect) and (rc = refRc)
+            and (sqlite3_errcode(conn) = csq_errcode(ref))
+            and (AnsiString(sqlite3_errmsg(conn)) = csq_errmsg(ref)));
+      csq_free(msg);
+    end;
+
+  begin
+    col69 := StringOfChar('a', 67);
+    col70 := StringOfChar('b', 68);
+    Run('create tables for formatted SQL',
+        'CREATE TABLE q(x); INSERT INTO q VALUES(2); CREATE TABLE audit(x);' +
+        'CREATE TRIGGER q_ai AFTER INSERT ON q BEGIN INSERT INTO audit VALUES(new.x); END;' +
+        'CREATE TABLE f(' + col69 + ',' + col70 + ',s DEFAULT ''' +
+        StringOfChar('c', 128) + '''); INSERT INTO f DEFAULT VALUES');
+    Run('DROP exceeds the nested SQL limit', 'DROP TABLE q', 30, SQLITE_TOOBIG);
+    Run('ADD COLUMN exceeds the nested SQL limit', addColumn, 128, SQLITE_TOOBIG);
+    Run('CREATE with automatic index', 'CREATE TABLE u(y TEXT PRIMARY KEY)', 128, SQLITE_TOOBIG);
+    Run('CREATE VIEW needs another growth', 'CREATE VIEW v AS SELECT x FROM q', 128, SQLITE_TOOBIG);
+    Run('CREATE INDEX exceeds the nested SQL limit', 'CREATE INDEX tt ON q(x)', 64, SQLITE_TOOBIG);
+    Probe('no extra schema rows',
+          'SELECT count(*) FROM sqlite_schema WHERE name IN (''u'',''v'',''tt'')');
+    Run('CREATE INDEX with room for schema reload', 'CREATE INDEX tt ON q(x)', 96);
+    Probe('unchanged schema', 'SELECT sql FROM sqlite_schema WHERE name=''q''');
+    Probe('unchanged row', 'SELECT x FROM q');
+    Run('retry ADD COLUMN and fire original trigger', addColumn + '; INSERT INTO q(x) VALUES(3)');
+    Probe('added default', 'SELECT y FROM q WHERE x=2');
+    Probe('trigger after rejected schema changes', 'SELECT x FROM audit');
+    Run('duplicate column needs suffix',
+        'INSERT INTO q(x) SELECT 1 FROM (SELECT 2 AS ' + col70 + ',3 AS ' + col70 + ')', 70, SQLITE_TOOBIG);
+    Probe('no trigger after oversized column suffix', 'SELECT count(*) FROM audit');
+    { build.c:5480. Exceed the cap on the first append, independent
+      of the C library's lookaside slot size. }
+    uniqueTable := StringOfChar('k', 30);
+    Run('long UNIQUE table name', 'CREATE TABLE ' + uniqueTable + '(n UNIQUE)');
+    Run('UNIQUE constraint message without stack buffer',
+        'INSERT INTO ' + uniqueTable + ' VALUES(1)', 30, SQLITE_TOOBIG);
+    Probe('row count after oversized constraint', 'SELECT count(*) FROM ' + uniqueTable);
+    Run('enable full names', 'PRAGMA full_column_names=ON');
+    Probe('full name fits stack buffer', 'SELECT ' + col69 + ' FROM f', 69, SQLITE_OK);
+    Probe('full name needs space for NUL', 'SELECT ' + col70 + ' FROM f', 70, SQLITE_TOOBIG);
+    Probe('full name with space for NUL', 'SELECT ' + col70 + ' FROM f', 71, SQLITE_OK);
+    Probe('text default at length limit', 'SELECT s FROM f', 128, SQLITE_NOMEM);
+    Run('disable full names', 'PRAGMA full_column_names=OFF', 128);
+    acc := sqlite3_str_new(conn);
+    cAcc := csq_str_new(ref);
+    sqlite3_limit(conn, SQLITE_LIMIT_LENGTH, limit);
+    csq_limit(ref, SQLITE_LIMIT_LENGTH, limit);
+    sqlite3_str_appendchar(acc, 128, 'x');
+    csq_str_appendchar(cAcc, 128, 'x');
+    Check('sqlite3_str_new keeps the original limit',
+          (sqlite3_str_errcode(acc) = csq_str_errcode(cAcc))
+          and (sqlite3_str_length(acc) = csq_str_length(cAcc)));
+    sqlite3_free(sqlite3_str_finish(acc));
+    csq_free(csq_str_finish(cAcc));
+  end;
+
 begin
+  oldLimit := sqlite3_limit(conn, SQLITE_LIMIT_LENGTH, -1);
+  oldRefLimit := csq_limit(ref, SQLITE_LIMIT_LENGTH, -1);
+  { ALTER reloads the whole schema. Run before creating len with its
+    deliberately oversized default. }
+  FormatLength;
+  sqlite3_limit(conn, SQLITE_LIMIT_LENGTH, oldLimit);
+  csq_limit(ref, SQLITE_LIMIT_LENGTH, oldRefLimit);
   name := StringOfChar('n', limit);
   expr := 'typeof(x''' + StringOfChar('F', limit + 2) + ''')';
   blob := 'x''' + StringOfChar('F', 2 * (limit + 1)) + '''';
@@ -300,8 +386,6 @@ begin
   Check('prepare length setup', (sqlite3_exec(conn, PAnsiChar(ddl), nil, nil, nil) = SQLITE_OK)
         and (csq_exec(ref, PAnsiChar(ddl), nil, nil, err) = SQLITE_OK));
   csq_free(err);
-  oldLimit := sqlite3_limit(conn, SQLITE_LIMIT_LENGTH, -1);
-  oldRefLimit := csq_limit(ref, SQLITE_LIMIT_LENGTH, -1);
   Probe('generated name too long', 'SELECT ' + expr);
   Probe('short alias', 'SELECT ' + expr + ' AS n');
   Probe('alias at limit', 'SELECT 1 AS ' + name);

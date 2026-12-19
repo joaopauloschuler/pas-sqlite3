@@ -1692,7 +1692,6 @@ type
   TSetP4KeyInfoFn    = procedure(pParse: PParse; pIdx: PIndex);
   TResetOneSchemaFn  = procedure(db: PTsqlite3; iDb: i32);
   TResetAllSchemasFn = procedure(db: PTsqlite3);
-  TErrorToParserFn   = function(db: PTsqlite3; errCode: i32): i32;
   TDisplayP4Fn       = function(db: Psqlite3; pOp: PVdbeOp): PAnsiChar;
   TAnalysisLoadFn    = function(db: PTsqlite3; iDb: i32): i32;
   TBlobOpenFn        = function(db: PTsqlite3; zDb, zTable, zColumn: PAnsiChar;
@@ -1728,7 +1727,6 @@ var
   gSetP4KeyInfo:           TSetP4KeyInfoFn;
   gResetOneSchema:         TResetOneSchemaFn;
   gResetAllSchemas:        TResetAllSchemasFn;
-  gErrorToParser:          TErrorToParserFn;  { TParse lives in codegen. }
   gDisplayP4:              TDisplayP4Fn;
   gAnalysisLoad:           TAnalysisLoadFn;
   gBlobOpenImpl:           TBlobOpenFn;
@@ -3740,7 +3738,7 @@ begin
   zSynopsis := vdbeOpcodeSynopsis(pOp^.opcode);
   if (zSynopsis = nil) or (zSynopsis[0] = #0) then Exit;
 
-  pStr := sqlite3_str_new(Psqlite3db(db));
+  pStr := sqlite3_str_new(nil);  { vdbeaux.c:1752 — SQLITE_MAX_LENGTH }
   if pStr = nil then Exit;
 
   if (zSynopsis[0] = 'I') and (zSynopsis[1] = 'F') and (zSynopsis[2] = ' ') then begin

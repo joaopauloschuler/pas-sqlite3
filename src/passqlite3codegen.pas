@@ -29578,8 +29578,7 @@ begin
           zCol := pTab^.aCol[iCol].zCnName;
         if fullName then
         begin
-          zName := sqlite3DbStrDup(db, PAnsiChar(
-                     AnsiString(pTab^.zName) + '.' + AnsiString(zCol)));
+          zName := sqlite3MPrintf(db, '%s.%s', [pTab^.zName, zCol]);
           sqlite3VdbeSetColName(v, i, COLNAME_NAME, zName, SQLITE_DYNAMIC);
         end else
           sqlite3VdbeSetColName(v, i, COLNAME_NAME, zCol, SQLITE_TRANSIENT);
@@ -29589,7 +29588,7 @@ begin
     begin
       zName := items[i].zEName;
       if zName = nil then
-        zName := sqlite3DbStrDup(db, PAnsiChar(AnsiString(Format('column%d', [i + 1]))))
+        zName := sqlite3MPrintf(db, 'column%d', [i + 1])
       else
         zName := sqlite3DbStrDup(db, zName);
       sqlite3VdbeSetColName(v, i, COLNAME_NAME, zName, SQLITE_DYNAMIC);
@@ -29674,7 +29673,7 @@ begin
     if (zName <> nil) and (sqlite3IsTrueOrFalse(zName) = 0) then
       zName := sqlite3DbStrDup(db, zName)
     else
-      zName := sqlite3DbStrDup(db, PAnsiChar(AnsiString(Format('column%d', [i + 1]))));
+      zName := sqlite3MPrintf(db, 'column%d', [i + 1]);
 
     { make column name unique }
     cnt := 0;
@@ -29688,12 +29687,15 @@ begin
       if (pCollide^.fg.eBits and $80) <> 0 then
         pCol^.colFlags := pCol^.colFlags or COLFLAG_NOEXPAND;
       nName := sqlite3Strlen30(zName);
-      j := nName - 1;
-      while (j > 0) and (sqlite3Isdigit(u8(zName[j])) <> 0) do Dec(j);
-      if zName[j] = ':' then nName := j;
+      if nName > 0 then begin
+        j := nName - 1;
+        while (j > 0) and (sqlite3Isdigit(u8(zName[j])) <> 0) do Dec(j);
+        if zName[j] = ':' then nName := j;
+      end;
       Inc(cnt);
-      zName := sqlite3DbStrDup(db, PAnsiChar(
-                 Copy(AnsiString(zName), 1, nName) + ':' + AnsiString(IntToStr(cnt))));
+      { select.c:2306 — %z consumes the previous name, including on error. }
+      zName := sqlite3MPrintf(db, '%.*z:%u', [nName, zName, cnt]);
+      sqlite3ProgressCheck(pParse);
       if cnt > 3 then
         sqlite3_randomness(SizeOf(cnt), @cnt);
     end;
@@ -44394,6 +44396,8 @@ var
   regTempRowid:   i32;
   addrL:          i32;
   iRegStore:      i32;
+  pX:             PExpr;
+  y:              i32;
   nHidden:        i32;
   colFlg:         u32;
   tmaskBefore:    Boolean;
@@ -44900,8 +44904,19 @@ begin
         if regData <> regFromSelect then
           sqlite3VdbeAddOp2(v, OP_SCopy, regFromSelect + k, iRegStore);
       end
-      else
-        sqlite3ExprCode(pParse, pListItems[k].pExpr, iRegStore);
+      else begin
+        { insert.c:1430..1435. Only subqueries require a deep copy.
+          For example, a nested schema INSERT reads its root page
+          directly from a TK_REGISTER. }
+        pX := pListItems[k].pExpr;
+        y := sqlite3ExprCodeTarget(pParse, pX, iRegStore);
+        if y <> iRegStore then begin
+          if ExprHasProperty(pX, EP_Subquery) then
+            sqlite3VdbeAddOp2(v, OP_Copy, y, iRegStore)
+          else
+            sqlite3VdbeAddOp2(v, OP_SCopy, y, iRegStore);
+        end;
+      end;
       Inc(iRegStore);
     end;
 
@@ -48771,230 +48786,9 @@ begin
     i32(1 + u32(db^.aDb[iDb].pSchema^.schema_cookie)));
 end;
 
-{ emitSchemaRowInsert — direct-emit helper used by CREATE INDEX.
-  Emits OpenSchemaTable + 5 column registers + NewRowid + MakeRecord +
-  Insert(P5=APPEND|USESEEKRESULT).  Kept for the CREATE INDEX path
-  (build.c:4460), where this op shape coincidentally matches the C
-  reference's emission and passes TestExplainParity.  CREATE TABLE
-  uses emitSchemaRowUpdate instead (Phase 6.10 step 2). }
-procedure emitSchemaRowInsert(pParse: PParse; v: PVdbe; iDb: i32;
-  zType: PAnsiChar; zName: PAnsiChar; zTblName: PAnsiChar;
-  regRoot: i32; zStmt: PAnsiChar);
-var
-  db:           PTsqlite3;
-  regBase:      i32;
-  regRowid:     i32;
-  regOut:       i32;
-  zNameDup:     PAnsiChar;
-  zTblDup:      PAnsiChar;
-  iCursor:      i32;
-begin
-  db := pParse^.db;
-
-  { Allocate a fresh cursor for this INSERT.  The C reference reaches the
-    same shape via sqlite3NestedParse('INSERT INTO sqlite_master ...')
-    which goes through Insert codegen and pulls a cursor from
-    pParse^.nTab.  Mirror that here so the second sqlite_master writer
-    in a CREATE TABLE composite-PK emission uses cursor 1, not cursor 0
-    (which is already burned by the StartTable placeholder Open/Close). }
-  iCursor := pParse^.nTab;
-  Inc(pParse^.nTab);
-  if v <> nil then
-    sqlite3VdbeAddOp4Int(v, OP_OpenWrite, iCursor, SCHEMA_ROOT, iDb, 5);
-
-  Inc(pParse^.nMem); regRowid := pParse^.nMem;
-  regBase := pParse^.nMem + 1;
-  pParse^.nMem := pParse^.nMem + 5;
-  regOut   := pParse^.nMem + 1;
-  Inc(pParse^.nMem);
-
-  sqlite3VdbeAddOp4(v, OP_String8, 0, regBase + 0, 0, zType, P4_STATIC);
-
-  zNameDup := sqlite3DbStrDup(db, zName);
-  sqlite3VdbeAddOp4(v, OP_String8, 0, regBase + 1, 0, zNameDup, P4_DYNAMIC);
-
-  if zTblName = nil then zTblName := zName;
-  zTblDup := sqlite3DbStrDup(db, zTblName);
-  sqlite3VdbeAddOp4(v, OP_String8, 0, regBase + 2, 0, zTblDup, P4_DYNAMIC);
-
-  sqlite3VdbeAddOp2(v, OP_SCopy, regRoot, regBase + 3);
-
-  if zStmt = nil then
-    sqlite3VdbeAddOp2(v, OP_Null, 0, regBase + 4)
-  else
-    sqlite3VdbeAddOp4(v, OP_String8, 0, regBase + 4, 0, zStmt, P4_DYNAMIC);
-
-  sqlite3VdbeAddOp2(v, OP_NewRowid, iCursor, regRowid);
-  { 7.4b.3 — sqlite_master row affinity.  C's sqlite3NestedParse
-    INSERT routes through sqlite3Insert + sqlite3TableAffinity, which
-    sets MakeRecord p4 to the schema-table affinity string ("BBBDB"
-    for type/name/tbl_name/rootpage/sql).  Hand-emit the same p4 here. }
-  sqlite3VdbeAddOp4(v, OP_MakeRecord, regBase, 5, regOut,
-                    PAnsiChar('BBBDB'), 5);
-  sqlite3VdbeAddOp3(v, OP_Insert, iCursor, regOut, regRowid);
-  sqlite3VdbeChangeP5(v, OPFLAG_APPEND or OPFLAG_USESEEKRESULT);
-end;
-
-{ emitSchemaRowUpdate — Phase 6.10 step 2 / step 3.
-  Emit the schema-row UPDATE-equivalent bytecode that replaces the
-  placeholder row inserted by sqlite3StartTable.  Mirrors the bytecode
-  that sqlite3NestedParse(UPDATE %Q.sqlite_master ... WHERE rowid=#%d)
-  produces when run through sqlite3Update (which is still skeleton in
-  this port — so we hand-emit the same op sequence).
-
-  Sequence (matches the C oracle build at -DSQLITE_DEBUG
-  -DSQLITE_ENABLE_EXPLAIN_COMMENTS, no -DSQLITE_ENABLE_PREUPDATE_HOOK):
-    OP_Null      0  r4 r5         ; clear regNewRec, regCurRowid
-    OP_Noop      2  0  4          ; placeholder marker
-    OP_OpenWrite cur=N, root=1, p3=iDb, p4=5
-    OP_Explain   addr 0 33 P4='SEARCH .. INTEGER PRIMARY KEY (rowid=?)'
-    OP_ReleaseReg regKey 1 0      ; debug-only release of WHERE key reg
-    OP_SeekRowid cur=N, addrIsNull, regRowid
-    OP_Rowid     cur=N, regCurRowid
-    OP_IsNull    regCurRowid, addrAfterInsert
-    OP_String8   r6=zType / r7=zName / r8=zTblName
-    OP_Copy      regRoot -> r9
-    OP_String8   r10=zStmt (or Null)
-    OP_MakeRecord regBase, 5, regNewRec, P4='BBBDB'
-    OP_Insert    cur=N, regNewRec, regCurRowid
-    addrAfterInsert resolved here
-
-  No OP_Delete: the C-side update.c only emits the OPFLAG_ISNOOP
-  pre-Insert delete when SQLITE_ENABLE_PREUPDATE_HOOK or fkeys are in
-  play, neither of which applies here. }
-procedure emitSchemaRowUpdate(pParse: PParse; v: PVdbe; iDb: i32;
-  zType: PAnsiChar; zName: PAnsiChar; zTblName: PAnsiChar;
-  regRoot: i32; zStmt: PAnsiChar; regRowid: i32);
-const
-  AFFINITY_BBBDB: array[0..5] of AnsiChar = ('B','B','B','D','B',#0);
-var
-  db:        PTsqlite3;
-  cur:       i32;
-  regNewRec: i32;
-  regCurRow: i32;
-  regBase:   i32;
-  regKey:    i32;
-  addrSeek:  i32;
-  addrIsN:   i32;
-  addrEx:    i32;
-  zNameDup:  PAnsiChar;
-  zTblDup:   PAnsiChar;
-  zExplain:  PAnsiChar;
-  zDbName:   PAnsiChar;
-  zAuthTbl:  PAnsiChar;
-  iAuthCol:  i32;
-const
-  { sqlite_master columns, in the SET order of the nested UPDATE the C
-    oracle runs (build.c:2903 "SET type,name,tbl_name,rootpage,sql"). }
-  aSchemaCol: array[0..4] of PAnsiChar =
-    ('type', 'name', 'tbl_name', 'rootpage', 'sql');
-begin
-  db := pParse^.db;
-
-  { The C reference reaches this schema-row write via
-    sqlite3NestedParse("UPDATE %Q.sqlite_master SET type=...,name=...,
-    tbl_name=...,rootpage=...,sql=... WHERE rowid=#%d"), which runs through
-    sqlite3Update.  That path fires one SQLITE_UPDATE authorizer callback per
-    SET column (update.c:505..517) and, when resolving the WHERE rowid=?
-    expression, a SQLITE_READ on the ROWID column (auth.c:178..182 via
-    sqlite3AuthRead).  We hand-emit the bytecode below, so emit the same
-    authorizer sequence here.  Both sqlite3AuthCheck and sqlite3AuthReadCol
-    early-out when xAuth=nil or db.init.busy<>0, so these are no-ops outside
-    an active authorizer / outside the top-level (non-nested-init) parse. }
-  { Only fire when an authorizer is registered and we are not parsing the
-    schema (db.init.busy).  sqlite3AuthReadCol does NOT guard xAuth=nil on its
-    own — in C it is only ever reached via sqlite3AuthRead, which checks
-    xAuth first (auth.c:168) — so gate the whole block here. }
-  if (db^.xAuth <> nil) and (db^.init.busy = 0) then begin
-    if iDb = 1 then
-      zAuthTbl := PAnsiChar(LEGACY_TEMP_SCHEMA_TABLE)
-    else
-      zAuthTbl := PAnsiChar(LEGACY_SCHEMA_TABLE);
-    for iAuthCol := 0 to 4 do
-      sqlite3AuthCheck(pParse, SQLITE_UPDATE_AUTH, zAuthTbl,
-                       aSchemaCol[iAuthCol], db^.aDb[iDb].zDbSName);
-    sqlite3AuthReadCol(pParse, zAuthTbl, PAnsiChar('ROWID'), iDb);
-  end;
-
-  cur := pParse^.nTab; Inc(pParse^.nTab);
-
-  { Pre-allocate the regs the C-side UPDATE codegen consumes.  Order
-    matches the dump from the oracle: regNew=4, regOldRowid=5,
-    regBase..+4=6..10, then regKey=11 (the temp reg the WHERE rowid=?
-    expression released via OP_ReleaseReg). }
-  Inc(pParse^.nMem); regNewRec := pParse^.nMem;
-  Inc(pParse^.nMem); regCurRow := pParse^.nMem;
-  regBase := pParse^.nMem + 1;
-  pParse^.nMem := pParse^.nMem + 5;
-  Inc(pParse^.nMem); regKey := pParse^.nMem;
-
-  sqlite3VdbeAddOp3(v, OP_Null, 0, regNewRec, regCurRow);
-  { Placeholder marker the C oracle emits before OpenWrite of sqlite_schema:
-    p1 = (cursor about to open)+1, p3 = regNewRec. }
-  sqlite3VdbeAddOp3(v, OP_Noop, cur + 1, 0, regNewRec);
-  sqlite3VdbeAddOp4Int(v, OP_OpenWrite, cur, SCHEMA_ROOT, iDb, 5);
-
-  { OP_Explain — comment-style scan-description op the oracle emits via
-    sqlite3WhereExplainOneScan.  p1 = its own addr; p3 = wsFlags
-    (WHERE_COLUMN_EQ | WHERE_IPK | WHERE_ONEROW = 0x21 = 33). }
-  addrEx := sqlite3VdbeCurrentAddr(v);
-  zDbName := db^.aDb[iDb].zDbSName;
-  if zDbName = nil then zDbName := PAnsiChar('main');
-  zExplain := sqlite3MPrintf(db,
-    'SEARCH %s.sqlite_master USING INTEGER PRIMARY KEY (rowid=?)',
-    [zDbName]);
-  sqlite3VdbeAddOp4(v, OP_Explain, addrEx, 0, 33, zExplain, P4_DYNAMIC);
-
-  { OP_ReleaseReg — debug-only release of the WHERE-clause key reg. }
-  sqlite3VdbeAddOp3(v, OP_ReleaseReg, regKey, 1, 0);
-
-  addrSeek := sqlite3VdbeAddOp3(v, OP_SeekRowid, cur, 0, regRowid);
-  sqlite3VdbeAddOp2(v, OP_Rowid, cur, regCurRow);
-  sqlite3VdbeJumpHere(v, addrSeek);  { SeekRowid jumps to the IsNull below }
-  addrIsN := sqlite3VdbeAddOp1(v, OP_IsNull, regCurRow);
-
-  sqlite3VdbeAddOp4(v, OP_String8, 0, regBase + 0, 0, zType, P4_STATIC);
-
-  zNameDup := sqlite3DbStrDup(db, zName);
-  sqlite3VdbeAddOp4(v, OP_String8, 0, regBase + 1, 0, zNameDup, P4_DYNAMIC);
-
-  if zTblName = nil then zTblName := zName;
-  zTblDup := sqlite3DbStrDup(db, zTblName);
-  sqlite3VdbeAddOp4(v, OP_String8, 0, regBase + 2, 0, zTblDup, P4_DYNAMIC);
-
-  sqlite3VdbeAddOp2(v, OP_Copy, regRoot, regBase + 3);
-
-  if zStmt = nil then
-    sqlite3VdbeAddOp2(v, OP_Null, 0, regBase + 4)
-  else
-    sqlite3VdbeAddOp4(v, OP_String8, 0, regBase + 4, 0, zStmt, P4_DYNAMIC);
-
-  sqlite3VdbeAddOp4(v, OP_MakeRecord, regBase, 5, regNewRec,
-                    PAnsiChar(@AFFINITY_BBBDB[0]), P4_STATIC);
-
-  sqlite3VdbeAddOp3(v, OP_Insert, cur, regNewRec, regCurRow);
-
-  sqlite3VdbeJumpHere(v, addrIsN);
-end;
-
-{ sqlite3EndTable — port of build.c:2637.
-  Caps the prologue emitted by sqlite3StartTable: emits OP_Close, the
-  schema-row UPDATE NestedParse (no-op while NestedParse is a stub),
-  ChangeCookie, AddParseSchemaOp; on init.busy=1, publishes the in-memory
-  Table into pSchema^.tblHash.
-
-  Skipped in this cut (gated on Phase 6.x deps that are still stubs):
-    * STRICT-mode column iteration — requires AddColumn, which is a stub,
-      so TF_Strict is never set in practice today.
-    * GENERATED-column resolve loop — same: TF_HasGenerated never set.
-    * CHECK-constraint resolve loop — pCheck is never populated by the
-      AddCheckConstraint stub.
-    * `pSelect` (CREATE TABLE AS SELECT) full body — Select codegen lives
-      in 7.x; we still call sqlite3SelectDelete on the input list.
-    * convertToWithoutRowidTable — needs a real column array; falls
-      through to the "PRIMARY KEY missing" error today since AddColumn
-      and AddPrimaryKey are stubs.
-    * AlterTable addColOffset — kept (cheap), gated on pCons<>nil. }
+{ sqlite3EndTable — port of build.c:2637. During CREATE, update the
+  placeholder schema row via sqlite3NestedParse. On schema load, publish
+  the in-memory table in pSchema^.tblHash. }
 procedure sqlite3EndTable(pParse: PParse; const pCons: PToken;
   const pEnd: PToken; tabOpts: u32; pSelect: PSelect);
 var
@@ -49490,10 +49284,14 @@ begin
                               [zType2, n, pParse^.sNameToken.z]);
     end;
 
-    emitSchemaRowUpdate(pParse, v, iDb, zType, pTab^.zName,
-                        pTab^.zName, pParse^.u1.cr.regRoot, zStmt,
-                        pParse^.u1.cr.regRowid);
-    { zStmt ownership transferred to the OP_String8 P4_DYNAMIC slot. }
+    { build.c:2903..2915 — replace the placeholder via nested UPDATE. }
+    sqlite3NestedParse(pParse,
+      'UPDATE %Q.' + LEGACY_SCHEMA_TABLE +
+      ' SET type=''%s'', name=%Q, tbl_name=%Q, rootpage=#%d, sql=%Q' +
+      ' WHERE rowid=#%d',
+      [db^.aDb[iDb].zDbSName, zType, pTab^.zName, pTab^.zName,
+       pParse^.u1.cr.regRoot, zStmt, pParse^.u1.cr.regRowid]);
+    sqlite3DbFree(db, zStmt);
 
     sqlite3ChangeCookie(pParse, iDb);
 
@@ -51031,16 +50829,12 @@ begin
       end else
         zStmt := nil;
 
-      { Schema-row INSERT — build.c:4460.  Use the direct-emit helper
-        instead of sqlite3NestedParse('INSERT INTO sqlite_master ...,
-        #%d, ...') because (a) the parser's TK_REGISTER #%d path is not
-        exercised end-to-end on the prepare-from-codegen flow today, and
-        (b) the existing emitSchemaRowInsert helper already lands the
-        identical (type,name,tbl_name,rootpage,sql) record shape that
-        sqlite_master expects.  zStmt ownership transfers to the
-        OP_String8 P4_DYNAMIC slot. }
-      emitSchemaRowInsert(pParse, v, iDb, PAnsiChar('index'),
-                          pIndex^.zName, pTab^.zName, iMem, zStmt);
+      { build.c:4460..4468 — insert the schema row via nested SQL. }
+      sqlite3NestedParse(pParse,
+        'INSERT INTO %Q.' + LEGACY_SCHEMA_TABLE +
+        ' VALUES(''index'',%Q,%Q,#%d,%Q);',
+        [db^.aDb[iDb].zDbSName, pIndex^.zName, pTab^.zName, iMem, zStmt]);
+      sqlite3DbFree(db, zStmt);
 
       if pTblName <> nil then begin
         sqlite3RefillIndex(pParse, pIndex, iMem);
@@ -51904,49 +51698,36 @@ begin
   sqlite3VdbeChangeP5(v, p5);
 end;
 
+{ build.c:5470..5500. Unlike sqlite3MPrintf this accumulator has no
+  stack buffer. The first append must already fit the length limit. }
 procedure sqlite3UniqueConstraint(pParse: PParse; onError: i32; pIdx: PIndex2);
 var
-  v: PVdbe;
+  errMsg: TSqlite3Str;
   errCode: i32;
-  isPK: i32;
   pTab: PTable2;
-  zErr, zPart: PAnsiChar;
   j, iCol: i32;
 begin
-  { Faithful port of build.c:5470 sqlite3UniqueConstraint.  Emits OP_Halt
-    with SQLITE_CONSTRAINT_UNIQUE/PRIMARYKEY, p2=onError,
-    p5=P5_ConstraintUnique, and a P4_DYNAMIC error string of the form
-    "tab.col1, tab.col2" — or "index 'name'" when the index is an
-    expression index. }
-  v := sqlite3GetVdbe(pParse);
-  if v = nil then Exit;
-  if onError = OE_Abort then sqlite3MayAbort(pParse);
-  isPK := i32((pIdx^.idxFlags) and 3);  { idxType:2 == 2 → PrimaryKey }
-  if isPK = 2 then
+  pTab := pIdx^.pTable;
+  sqlite3StrAccumInit(@errMsg, pParse^.db, nil, 0,
+                      pParse^.db^.aLimit[SQLITE_LIMIT_LENGTH]);
+  if pIdx^.aColExpr <> nil then
+    sqlite3_str_appendf(@errMsg, 'index ''%q''', [pIdx^.zName])
+  else begin
+    for j := 0 to i32(pIdx^.nKeyCol) - 1 do begin
+      iCol := pIdx^.aiColumn[j];
+      Assert(iCol >= 0);
+      if j <> 0 then sqlite3_str_append(@errMsg, ', ', 2);
+      sqlite3_str_appendall(@errMsg, pTab^.zName);
+      sqlite3_str_append(@errMsg, '.', 1);
+      sqlite3_str_appendall(@errMsg, pTab^.aCol[iCol].zCnName);
+    end;
+  end;
+  if (pIdx^.idxFlags and 3) = SQLITE_IDXTYPE_PRIMARYKEY then
     errCode := SQLITE_CONSTRAINT_PRIMARYKEY
   else
     errCode := SQLITE_CONSTRAINT_UNIQUE;
-  pTab := pIdx^.pTable;
-  zErr := nil;
-  if pIdx^.aColExpr <> nil then
-    zErr := sqlite3MPrintf(pParse^.db, 'index ''%q''', [pIdx^.zName])
-  else if pTab <> nil then
-  begin
-    for j := 0 to i32(pIdx^.nKeyCol) - 1 do
-    begin
-      iCol := i32((pIdx^.aiColumn + j)^);
-      if iCol < 0 then Continue;  { defensive — C asserts iCol>=0 }
-      if zErr = nil then
-        zPart := sqlite3MPrintf(pParse^.db, '%s.%s',
-                  [pTab^.zName, PColumn(pTab^.aCol)[iCol].zCnName])
-      else
-        zPart := sqlite3MPrintf(pParse^.db, '%z, %s.%s',
-                  [zErr, pTab^.zName, PColumn(pTab^.aCol)[iCol].zCnName]);
-      zErr := zPart;
-    end;
-  end;
-  sqlite3VdbeAddOp4(v, OP_Halt, errCode, onError, 0, zErr, P4_DYNAMIC);
-  sqlite3VdbeChangeP5(v, P5_ConstraintUnique);
+  sqlite3HaltConstraint(pParse, errCode, onError,
+                        sqlite3StrAccumFinish(@errMsg), P4_DYNAMIC, P5_ConstraintUnique);
 end;
 
 { sqlite3RowidConstraint — port of build.c:5506.
@@ -60627,17 +60408,11 @@ begin
   if rc = SQLITE_DENY then begin
     { auth.c:117..119 — build "zTab.zCol", and prefix the schema name
       ("zDb.zTab.zCol") when more than the main+temp dbs are attached or
-      the column lives outside the main database.  This printf port's %z is
-      a plain string read (it does NOT free the arg), so free intermediates
-      via sqlite3DbFree explicitly. }
-    z := sqlite3MPrintf(db, '%s.%s', [zTab, zCol]);
-    if (db^.nDb > 2) or (iDb <> 0) then begin
-      z2 := sqlite3MPrintf(db, '%s.%s', [zDb, z]);
-      sqlite3DbFree(db, z);
-      z := z2;
-    end;
-    z2 := sqlite3MPrintf(db, 'access to %s is prohibited', [z]);
-    sqlite3DbFree(db, z);
+      the column lives outside the main database. }
+    z := sqlite3MPrintf(nil, '%s.%s', [zTab, zCol]);
+    if (db^.nDb > 2) or (iDb <> 0) then
+      z := sqlite3MPrintf(nil, '%s.%z', [zDb, z]);
+    z2 := sqlite3MPrintf(db, 'access to %z is prohibited', [z]);
     sqlite3ErrorMsg(pParse, z2);
     sqlite3DbFree(db, z2);
     pParse^.rc := SQLITE_AUTH;
@@ -66750,14 +66525,10 @@ begin
   end;
   end;
   { date.c:1422..1424 — accumulate into a length-capped StrAccum so a huge
-    format string raises SQLITE_TOOBIG instead of smashing a fixed buffer.
-    sqlite3_str_new(db) defaults mxAlloc to SQLITE_MAX_LENGTH_DEF (1e9); C
-    uses db->aLimit[SQLITE_LIMIT_LENGTH], so reset it to the connection
-    limit. }
+    format string raises SQLITE_TOOBIG. }
   db := sqlite3_context_db_handle(pCtx);
   pStr := sqlite3_str_new(db);
   if pStr = nil then begin sqlite3_result_error_nomem(pCtx); Exit; end;
-  pStr^.mxAlloc := u32(db^.aLimit[SQLITE_LIMIT_LENGTH]);
   { date.c:1430-1436,1569. Append each literal run in one call. Splitting
     a run can change which growth request reaches SQLITE_LIMIT_LENGTH. }
   p := zFmt;
@@ -70646,6 +70417,8 @@ var
   i:     i32;
   pLoop: PWhereLoop;
   str:   PSqlite3Str;
+  acc:   TSqlite3Str;
+  zBuf:  array[0..99] of AnsiChar;
   pTab:  PTable2;
   z:     PAnsiChar;
 begin
@@ -70658,8 +70431,10 @@ begin
   db := pParse^.db;
   pItem := @SrcListItems(pWInfo^.pTabList)[pLevel^.iFrom];
   pLoop := pLevel^.pWLoop;
-  str := sqlite3_str_new(db);
-  if str = nil then Exit;
+  { wherecode.c:149,295 — EXPLAIN uses SQLITE_MAX_LENGTH. }
+  str := @acc;
+  sqlite3StrAccumInit(str, db, @zBuf[0], SizeOf(zBuf), SQLITE_MAX_LENGTH);
+  str^.printfFlags := SQLITE_PRINTF_INTERNAL;
   sqlite3_str_appendf(str, 'BLOOM FILTER ON %S (', [pItem]);
   if (pLoop^.wsFlags and WHERE_IPK) <> 0 then
   begin
@@ -70681,7 +70456,7 @@ begin
     end;
   end;
   sqlite3_str_append(str, ')', 1);
-  zMsg := sqlite3_str_finish(str);
+  zMsg := sqlite3StrAccumFinish(str);
   pTop := sqlite3ParseToplevel(pParse);
   Result := sqlite3VdbeAddOp4(v, OP_Explain, sqlite3VdbeCurrentAddr(v),
                               pTop^.addrExplain, 0, zMsg, P4_DYNAMIC);
@@ -70765,6 +70540,8 @@ var
   pLoop:   PWhereLoop;
   flags:   u32;
   str:     PSqlite3Str;
+  acc:     TSqlite3Str;
+  zBuf:    array[0..99] of AnsiChar;
   zMsg:    PAnsiChar;
   zRowid:  PAnsiChar;
   cRangeOp: AnsiChar;
@@ -70786,8 +70563,10 @@ begin
   else
     isSearch := 0;
 
-  str := sqlite3_str_new(db);
-  if str = nil then Exit;
+  { wherecode.c:149,295 — EXPLAIN uses SQLITE_MAX_LENGTH. }
+  str := @acc;
+  sqlite3StrAccumInit(str, db, @zBuf[0], SizeOf(zBuf), SQLITE_MAX_LENGTH);
+  str^.printfFlags := SQLITE_PRINTF_INTERNAL;
   if isSearch <> 0 then
     sqlite3_str_appendall(str, 'SEARCH ')
   else
@@ -70859,7 +70638,7 @@ begin
   Assert((pOp^.p4type = P4_DYNAMIC) or (pOp^.p4.z = nil));
   if pOp^.p4.z <> nil then sqlite3DbFree(db, pOp^.p4.z);
   pOp^.p4type := P4_DYNAMIC;
-  zMsg := sqlite3_str_finish(str);
+  zMsg := sqlite3StrAccumFinish(str);
   pOp^.p4.z := zMsg;
 end;
 
@@ -73563,7 +73342,7 @@ initialization
   passqlite3vdbe.gSetP4KeyInfo           := passqlite3vdbe.TSetP4KeyInfoFn(@setP4KeyInfoTrampoline);
   passqlite3vdbe.gResetOneSchema         := @sqlite3ResetOneSchema;
   passqlite3vdbe.gResetAllSchemas        := @sqlite3ResetAllSchemasOfConnection;
-  passqlite3vdbe.gErrorToParser          := @sqlite3ErrorToParser;
+  passqlite3util.gErrorToParser          := @sqlite3ErrorToParser;
   passqlite3vdbe.gDisplayP4              := passqlite3vdbe.TDisplayP4Fn(@displayP4Trampoline);
   passqlite3vdbe.gAnalysisLoad           := @analysisLoadTrampoline;
   passqlite3vdbe.gBlobOpenImpl           := @vdbeBlobOpenImpl;

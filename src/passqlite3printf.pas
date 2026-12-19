@@ -37,7 +37,7 @@ unit passqlite3printf;
   Conversions implemented:
 
     %s   string                          (FLAG_STRING, infinite precision)
-    %z   string + free after consumption (treated as %s; caller-side free)
+    %z   consume an allocated pointer (borrowed in Pascal string helpers)
     %d   signed decimal (i32)
     %lld signed decimal (i64) — also  %ld
     %u   unsigned decimal (u32)
@@ -125,9 +125,7 @@ function sqlite3MAppendf(db: Psqlite3db; zOld: PAnsiChar; fmt: PAnsiChar;
 procedure sqlite3DebugPrintf(zFormat: PAnsiChar;
   const args: array of const);
 
-{ Core renderer: format `fmt` against `args`, return result as AnsiString.
-  Used by every public entry above plus internal callers that prefer to
-  stay in Pascal-string land. }
+{ AnsiString wrapper around the shared StrAccum renderer. }
 function sqlite3FormatStr(fmt: PAnsiChar;
   const args: array of const;
   useExtended: Boolean = True): AnsiString;
@@ -143,24 +141,26 @@ function sqlite3RenderNumF(r: Double; iRound: i32;
 
 { ============================================================
   Phase 8.5.1 — Dynamic string builder API (printf.c:1141..1341).
-  Mirrors the C `sqlite3_str` (StrAccum) public surface.  Backed by
-  raw libc malloc/realloc/free (printf.c uses sqlite3DbMalloc when a
-  db is supplied; here we always malloc, matching the
-  sqlite3_str_new(NULL) shape — db is retained only for the
-  aLimit[LIMIT_LENGTH] cap.)
+  Internal accumulators retain the connection for error reporting.
+  sqlite3_str_new copies only its limit (printf.c:1332).
   ============================================================ }
+const
+  SQLITE_PRINTF_INTERNAL = $01;
 type
   PSqlite3Str = ^TSqlite3Str;
   TSqlite3Str = record
-    db:          Psqlite3db;     { connection (for length cap; may be nil) }
-    zText:       PAnsiChar;      { current buffer (libc-allocated) }
+    db:          Psqlite3db;     { connection or nil }
+    zText:       PAnsiChar;      { stack or heap buffer }
     nAlloc:      u32;            { allocated capacity in bytes }
     mxAlloc:     u32;            { max allowed capacity (0 = no growth) }
     nChar:       u32;            { current text length }
     accError:    u8;             { 0 / SQLITE_NOMEM / SQLITE_TOOBIG }
-    printfFlags: u8;             { SQLITE_PRINTF_* — unused here }
+    printfFlags: u8;             { SQLITE_PRINTF_* }
   end;
 
+procedure sqlite3StrAccumInit(p: PSqlite3Str; db: Psqlite3db;
+  zBase: PAnsiChar; n, mx: i32);
+function  sqlite3StrAccumFinish(p: PSqlite3Str): PAnsiChar;
 function  sqlite3_str_new(db: Psqlite3db): PSqlite3Str;
 function  sqlite3_str_finish(p: PSqlite3Str): PAnsiChar;
 procedure sqlite3_str_free(p: PSqlite3Str);
@@ -180,90 +180,74 @@ implementation
 uses
   SysUtils;
 
-{ ============================================================
-  Internal accumulator — grow-on-demand AnsiString builder.  Avoids the
-  inherent quadratic cost of repeated concat by sizing in chunks.
-  ============================================================ }
-type
-  TAccum = record
-    buf:    AnsiString; { Pascal-managed; may be empty }
-    used:   PtrInt;     { count of bytes actually written (1..Length(buf)) }
-    tooBig: Boolean;    { set once a grow would exceed mxAlloc (SQLITE_TOOBIG) }
+const
+  SQLITE_PRINT_BUF_SIZE = 70;
+  SQLITE_PRINTF_MALLOCED = $04;
+
+function isMallocedStr(p: PSqlite3Str): Boolean; inline;
+begin
+  Result := (p^.printfFlags and SQLITE_PRINTF_MALLOCED) <> 0;
+end;
+
+{ printf.c:129..133. A failed grow discards the entire dynamic string.
+  Only internal accumulators notify the active parser. }
+procedure setStrError(p: PSqlite3Str; err: u8);
+begin
+  Assert((err = SQLITE_NOMEM) or (err = SQLITE_TOOBIG));
+  p^.accError := err;
+  if p^.mxAlloc <> 0 then sqlite3_str_reset(p);
+  if (err = SQLITE_TOOBIG) and Assigned(gErrorToParser) then
+    gErrorToParser(p^.db, err);
+end;
+
+function strAccumEnlarge(p: PSqlite3Str; N: i64): i32; forward;
+
+{ printf.c:1321..1329 }
+procedure sqlite3StrAccumInit(p: PSqlite3Str; db: Psqlite3db;
+  zBase: PAnsiChar; n, mx: i32);
+begin
+  p^.zText := zBase;
+  p^.db := db;
+  p^.nAlloc := n;
+  p^.mxAlloc := mx;
+  p^.nChar := 0;
+  p^.accError := 0;
+  p^.printfFlags := 0;
+end;
+
+{ printf.c:1196..1217. Heap results are transferred to the caller.
+  A short result must be copied out of the initial stack buffer. }
+function sqlite3StrAccumFinish(p: PSqlite3Str): PAnsiChar;
+var zText: PAnsiChar;
+begin
+  if p^.zText <> nil then begin
+    p^.zText[p^.nChar] := #0;
+    if (p^.mxAlloc > 0) and not isMallocedStr(p) then begin
+      zText := sqlite3DbMallocRaw(p^.db, 1 + u64(p^.nChar));
+      if zText <> nil then begin
+        Move(p^.zText^, zText^, p^.nChar + 1);
+        p^.printfFlags := p^.printfFlags or SQLITE_PRINTF_MALLOCED;
+      end else
+        setStrError(p, SQLITE_NOMEM);
+      p^.zText := zText;
+    end;
   end;
-
-{ Mirror SQLITE_MAX_LENGTH (printf.c StrAccum.mxAlloc for sqlite3_mprintf).
-  A request that would push the buffer beyond this is rejected as TOOBIG, so
-  e.g. a width of 2147483647 does not attempt a 2 GB pad+loop (printf-1.17). }
-const ACCUM_MAX = 1000000000;
-
-procedure accumInit(out a: TAccum);
-begin
-  SetLength(a.buf, 64);
-  a.used := 0;
-  a.tooBig := False;
+  Result := p^.zText;
 end;
 
-{ Returns False (and sets tooBig) if used+need would exceed ACCUM_MAX. }
-function accumGrow(var a: TAccum; need: PtrInt): Boolean;
-var newCap: PtrInt;
+function strLengthLimit(db: Psqlite3db): i32; inline;
 begin
-  if a.tooBig then begin Result := False; Exit; end;
-  if a.used + need > ACCUM_MAX then begin
-    a.tooBig := True; Result := False; Exit;
-  end;
-  newCap := Length(a.buf);
-  if newCap < 64 then newCap := 64;
-  while newCap - a.used < need do newCap := newCap * 2;
-  if newCap <> Length(a.buf) then SetLength(a.buf, newCap);
-  Result := True;
+  { A zeroed test connection has no initialized limits. A live
+    connection always has at least SQLITE_MIN_LENGTH (main.c:3035). }
+  if (db = nil) or (PTsqlite3(db)^.aLimit[0] = 0) then
+    Result := SQLITE_MAX_LENGTH
+  else
+    Result := PTsqlite3(db)^.aLimit[0];  { SQLITE_LIMIT_LENGTH }
 end;
 
-procedure accumPutChar(var a: TAccum; c: AnsiChar); inline;
+procedure accumPut(a: PSqlite3Str; const s: AnsiString); inline;
 begin
-  if a.used >= Length(a.buf) then
-    if not accumGrow(a, 1) then Exit;
-  a.buf[a.used + 1] := c;
-  Inc(a.used);
-end;
-
-{ Append N copies of c.  Mirrors sqlite3_str_appendchar: one enlarge for the
-  whole run, and on TOOBIG nothing is appended (no per-char spin). }
-procedure accumPutCharN(var a: TAccum; n: PtrInt; c: AnsiChar);
-begin
-  if n <= 0 then Exit;
-  if a.used + n > Length(a.buf) then
-    if not accumGrow(a, n) then Exit;
-  FillChar(a.buf[a.used + 1], n, Byte(c));
-  Inc(a.used, n);
-end;
-
-procedure accumPut(var a: TAccum; const s: AnsiString); inline;
-var n: PtrInt;
-begin
-  n := Length(s);
-  if n = 0 then Exit;
-  if a.used + n > Length(a.buf) then
-    if not accumGrow(a, n) then Exit;
-  Move(PAnsiChar(s)^, a.buf[a.used + 1], n);
-  Inc(a.used, n);
-end;
-
-procedure accumPutPC(var a: TAccum; z: PAnsiChar; n: PtrInt); inline;
-begin
-  if (z = nil) or (n <= 0) then Exit;
-  if a.used + n > Length(a.buf) then
-    if not accumGrow(a, n) then Exit;
-  Move(z^, a.buf[a.used + 1], n);
-  Inc(a.used, n);
-end;
-
-function accumFinish(var a: TAccum): AnsiString; inline;
-begin
-  { On TOOBIG C's sqlite3StrAccumFinish discards everything and returns NULL;
-    the Pascal callers map an empty result to NULL / "". }
-  if a.tooBig then begin Result := ''; Exit; end;
-  SetLength(a.buf, a.used);
-  Result := a.buf;
+  sqlite3_str_append(a, PAnsiChar(s), Length(s));
 end;
 
 { ============================================================
@@ -308,7 +292,7 @@ begin
   end;
 end;
 
-procedure emitField(var a: TAccum; const body: AnsiString;
+procedure emitField(a: PSqlite3Str; const body: AnsiString;
   const prefix: AnsiString;
   width, prec: i32; leftAlign, zeroPad: Boolean;
   isString: Boolean);
@@ -331,13 +315,13 @@ begin
   if leftAlign then begin
     accumPut(a, pre);
     accumPut(a, use);
-    accumPutCharN(a, padN, ' ');
+    sqlite3_str_appendchar(a, padN, ' ');
   end else if zeroPad and (not isString) then begin
     accumPut(a, pre);
-    accumPutCharN(a, padN, '0');
+    sqlite3_str_appendchar(a, padN, '0');
     accumPut(a, use);
   end else begin
-    accumPutCharN(a, padN, ' ');
+    sqlite3_str_appendchar(a, padN, ' ');
     accumPut(a, pre);
     accumPut(a, use);
   end;
@@ -1111,15 +1095,15 @@ begin
 end;
 
 { ============================================================
-  Core engine — sqlite3FormatStr.
+  Core engine — printf.c:194 sqlite3_str_vappendf.
+  The Pascal string wrappers borrow their arguments, even for %z.
   ============================================================ }
 
-function sqlite3FormatStr(fmt: PAnsiChar;
-  const args: array of const;
-  useExtended: Boolean = True): AnsiString;
+procedure sqlite3_str_vappendf(a: PSqlite3Str; fmt: PAnsiChar;
+  const args: array of const; ownZ: i32 = 1);
 var
-  a:           TAccum;
-  p:           PAnsiChar;
+  p, literal:  PAnsiChar;
+  zExtra:      PAnsiChar;
   ch:          AnsiChar;
   argIdx:      i32;
   width, prec: i32;
@@ -1190,8 +1174,7 @@ var
   end;
 
 begin
-  accumInit(a);
-  if fmt = nil then begin Result := ''; Exit; end;
+  if fmt = nil then Exit;
   p := fmt;
   argIdx := 0;
   argMissing := False;
@@ -1199,8 +1182,11 @@ begin
   while p^ <> #0 do begin
     ch := p^;
     if ch <> '%' then begin
-      accumPutChar(a, ch);
-      Inc(p);
+      { printf.c:242..253. The boundary of each append determines the
+        allocation size, so append the entire literal in one call. }
+      literal := p;
+      repeat Inc(p) until (p^ = #0) or (p^ = '%');
+      sqlite3_str_append(a, literal, p - literal);
       Continue;
     end;
     Inc(p); { past '%' }
@@ -1208,7 +1194,7 @@ begin
     { printf.c:256..259 — a trailing '%' at end of string emits a literal
       '%' and stops. }
     if p^ = #0 then begin
-      accumPutChar(a, '%');
+      sqlite3_str_appendchar(a, 1, '%');
       Break;
     end;
 
@@ -1282,7 +1268,7 @@ begin
     case p^ of
       '%':
         begin
-          accumPutChar(a, '%');
+          sqlite3_str_appendchar(a, 1, '%');
           Inc(p);
         end;
       'd', 'i':
@@ -1383,21 +1369,16 @@ begin
               path entirely (post-pad applied by emitField). }
             if (width > 1) and (not leftAlign) then
             begin
-              while width - 1 > 0 do
-              begin
-                accumPutChar(a, ' ');
-                Dec(width);
-              end;
+              sqlite3_str_appendchar(a, width - 1, ' ');
               width := 0;
             end
             else if width > 0 then
               width := width - (prec - 1);
             { Emit precision copies of body. }
-            for iv := 1 to prec do
-              accumPut(a, body);
+            sqlite3_str_appendchar(a, prec, body[1]);
             { Trailing pad for left-align. }
             if leftAlign and (width > 0) then
-              while width > 0 do begin accumPutChar(a, ' '); Dec(width); end;
+              sqlite3_str_appendchar(a, width, ' ');
           end
           else
             emitField(a, body, '', width, -1, leftAlign, False, True);
@@ -1413,9 +1394,26 @@ begin
         end;
       's', 'z':
         begin
-          NextArgStr(s, wasNil);
-          if wasNil then s := '';
-          emitField(a, s, '', width, prec, leftAlign, False, True);
+          { printf.c:804..823. Only pointer arguments transfer ownership.
+            A leading %z can reuse its storage, including any spare space. }
+          zExtra := nil;
+          if (p^ = 'z') and (ownZ <> 0) and (argIdx <= High(args))
+             and (args[argIdx].VType in [vtPChar, vtPointer]) then
+            zExtra := argAsPointer(args[argIdx]);
+          if (zExtra <> nil) and (a^.nChar = 0) and (a^.mxAlloc <> 0)
+             and (width = 0) and (prec < 0) and (a^.accError = 0)
+             and not isMallocedStr(a) then begin
+            a^.zText := zExtra;
+            a^.nAlloc := sqlite3DbMallocSize(a^.db, zExtra);
+            a^.nChar := sqlite3Strlen30(zExtra);
+            a^.printfFlags := a^.printfFlags or SQLITE_PRINTF_MALLOCED;
+            Inc(argIdx);
+          end else begin
+            NextArgStr(s, wasNil);
+            if wasNil then s := '';
+            emitField(a, s, '', width, prec, leftAlign, False, True);
+            if zExtra <> nil then sqlite3DbFree(a^.db, zExtra);
+          end;
           Inc(p);
         end;
       'q':
@@ -1467,7 +1465,7 @@ begin
           { printf.c:954..955 — etTOKEN is only valid with
             SQLITE_PRINTF_INTERNAL; otherwise it is an unknown specifier
             and formatting stops. }
-          if not useExtended then Break;
+          if (a^.printfFlags and SQLITE_PRINTF_INTERNAL) = 0 then Break;
           NextArgPtr(Pointer(uv));
           body := emitToken(Pointer(uv));
           emitField(a, body, '', width, prec, leftAlign, False, True);
@@ -1482,7 +1480,7 @@ begin
             zName to be shown even when an alias is set. }
           { printf.c:975..977 — etSRCITEM is only valid with
             SQLITE_PRINTF_INTERNAL. }
-          if not useExtended then Break;
+          if (a^.printfFlags and SQLITE_PRINTF_INTERNAL) = 0 then Break;
           NextArgPtr(Pointer(uv));
           body := emitSrcItem(Pointer(uv), altForm2);
           emitField(a, body, '', width, prec, leftAlign, False, True);
@@ -1596,8 +1594,8 @@ begin
             if fpDec.iDP - 1 > 0 then szBufNeeded := fpDec.iDP - 1
             else szBufNeeded := 0;
             szBufNeeded := szBufNeeded + i64(prec) + i64(width) + 10;
-            if a.used + szBufNeeded > ACCUM_MAX then begin
-              a.tooBig := True;
+            if (i64(a^.nChar) + szBufNeeded >= a^.nAlloc)
+               and (strAccumEnlarge(a, szBufNeeded) = 0) then begin
               Inc(p);
               Continue;
             end;
@@ -1628,47 +1626,34 @@ begin
       Break;
     end;
   end;
+end;
 
-  Result := accumFinish(a);
+function sqlite3FormatStr(fmt: PAnsiChar; const args: array of const;
+  useExtended: Boolean): AnsiString;
+var
+  a: TSqlite3Str;
+  zBase: array[0..SQLITE_PRINT_BUF_SIZE-1] of AnsiChar;
+begin
+  sqlite3StrAccumInit(@a, nil, @zBase[0], SizeOf(zBase), SQLITE_MAX_LENGTH);
+  if useExtended then a.printfFlags := SQLITE_PRINTF_INTERNAL;
+  sqlite3_str_vappendf(@a, fmt, args, 0);
+  SetString(Result, a.zText, a.nChar);
+  sqlite3_str_reset(@a);
 end;
 
 { ============================================================
   Allocation wrappers
   ============================================================ }
 
-function strDupLibc(const s: AnsiString): PAnsiChar;
-var n: PtrInt; r: PAnsiChar;
-begin
-  n := Length(s);
-  r := PAnsiChar(sqlite3Malloc(n + 1));
-  if r = nil then begin Result := nil; Exit; end;
-  if n > 0 then Move(PAnsiChar(s)^, r^, n);
-  r[n] := #0;
-  Result := r;
-end;
-
-function strDupDb(db: Psqlite3db; const s: AnsiString): PAnsiChar;
-var n: PtrInt; r: PAnsiChar;
-begin
-  if db = nil then begin Result := strDupLibc(s); Exit; end;
-  n := Length(s);
-  r := PAnsiChar(sqlite3DbMalloc(db, n + 1));
-  if r = nil then begin Result := nil; Exit; end;
-  if n > 0 then Move(PAnsiChar(s)^, r^, n);
-  r[n] := #0;
-  Result := r;
-end;
-
-{ ============================================================
-  Public entry points
-  ============================================================ }
-
 function sqlite3PfMprintf(fmt: PAnsiChar;
   const args: array of const): PAnsiChar;
+var
+  a: TSqlite3Str;
+  zBase: array[0..SQLITE_PRINT_BUF_SIZE-1] of AnsiChar;
 begin
-  { printf.c:1364 sqlite3_mprintf sets printfFlags=0 (no INTERNAL), so the
-    %T/%S extensions are NOT recognised here. }
-  Result := strDupLibc(sqlite3FormatStr(fmt, args, False));
+  sqlite3StrAccumInit(@a, nil, @zBase[0], SizeOf(zBase), SQLITE_MAX_LENGTH);
+  sqlite3_str_vappendf(@a, fmt, args, 0);
+  Result := sqlite3StrAccumFinish(@a);
 end;
 
 function sqlite3PfSnprintf(n: i32; zBuf: PAnsiChar; fmt: PAnsiChar;
@@ -1688,23 +1673,33 @@ end;
 function sqlite3MPrintf(db: Psqlite3db; fmt: PAnsiChar;
   const args: array of const): PAnsiChar;
 begin
-  Result := strDupDb(db, sqlite3FormatStr(fmt, args));
+  Result := sqlite3VMPrintf(db, fmt, args);
 end;
 
+{ printf.c:1347..1361 }
 function sqlite3VMPrintf(db: Psqlite3db; fmt: PAnsiChar;
   const args: array of const): PAnsiChar;
+var
+  a: TSqlite3Str;
+  zBase: array[0..SQLITE_PRINT_BUF_SIZE-1] of AnsiChar;
 begin
-  Result := strDupDb(db, sqlite3FormatStr(fmt, args));
+  sqlite3StrAccumInit(@a, db, @zBase[0], SizeOf(zBase), strLengthLimit(db));
+  a.printfFlags := SQLITE_PRINTF_INTERNAL;
+  sqlite3_str_vappendf(@a, fmt, args);
+  Result := sqlite3StrAccumFinish(@a);
+  if a.accError = SQLITE_NOMEM then sqlite3OomFault(db);
 end;
 
 function sqlite3MAppendf(db: Psqlite3db; zOld: PAnsiChar; fmt: PAnsiChar;
   const args: array of const): PAnsiChar;
-var s, base: AnsiString;
+var a: TSqlite3Str;
 begin
-  if zOld <> nil then base := AnsiString(zOld) else base := '';
-  s := base + sqlite3FormatStr(fmt, args);
-  if zOld <> nil then sqlite3DbFree(db, zOld);
-  Result := strDupDb(db, s);
+  if zOld = nil then Exit(sqlite3VMPrintf(db, fmt, args));
+  sqlite3StrAccumInit(@a, db, nil, 0, strLengthLimit(db));
+  a.printfFlags := SQLITE_PRINTF_INTERNAL;
+  sqlite3_str_vappendf(@a, '%z', [zOld]);
+  sqlite3_str_vappendf(@a, fmt, args);
+  Result := sqlite3StrAccumFinish(@a);
 end;
 
 { 10.1.42.c — sqlite3DebugPrintf body.  printf.c:1514..1532 renders into
@@ -1736,10 +1731,6 @@ end;
   Phase 8.5.1 — sqlite3_str_* implementation (printf.c:1141..1341).
   ============================================================ }
 
-const
-  SQLITE_PRINTF_MALLOCED = $04;
-  SQLITE_MAX_LENGTH_DEF  = 1000000000;   { matches SQLITE_MAX_LENGTH }
-
 { Singleton returned by sqlite3_str_new on OOM.  Refuses every append. }
 var
   gOomStr: TSqlite3Str = (
@@ -1747,28 +1738,13 @@ var
     nChar: 0; accError: 7 { SQLITE_NOMEM }; printfFlags: 0
   );
 
-function isMallocedStr(p: PSqlite3Str): Boolean; inline;
-begin
-  Result := (p^.printfFlags and SQLITE_PRINTF_MALLOCED) <> 0;
-end;
-
-procedure setStrError(p: PSqlite3Str; err: u8);
-begin
-  p^.accError := err;
-  if err = SQLITE_TOOBIG then
-    p^.nAlloc := 0
-  else if err = SQLITE_NOMEM then begin
-    p^.mxAlloc := 0; p^.nAlloc := 0;
-  end;
-end;
-
 { Grow the buffer so it can accept N more bytes.  Returns the number of
   bytes actually available (== N on success, less on truncation, 0 on
   error).  Mirrors sqlite3StrAccumEnlarge (printf.c). }
-function strAccumEnlarge(p: PSqlite3Str; N: i32): i32;
+function strAccumEnlarge(p: PSqlite3Str; N: i64): i32;
 var
   szNew: u64;
-  zNew:  PAnsiChar;
+  zOld, zNew: PAnsiChar;
 begin
   if p^.accError <> 0 then begin Result := 0; Exit; end;
   if p^.mxAlloc = 0 then begin
@@ -1786,29 +1762,32 @@ begin
   { printf.c:1103 — if the required size exceeds the cap, this is a hard
     SQLITE_TOOBIG (reset + error + return 0); C does NOT clamp-and-truncate. }
   if szNew > u64(p^.mxAlloc) then begin
-    sqlite3_str_reset(p);
     setStrError(p, SQLITE_TOOBIG);
     Result := 0; Exit;
   end;
-  if isMallocedStr(p) then
-    zNew := PAnsiChar(sqlite3_realloc64(p^.zText, szNew))
-  else begin
-    zNew := PAnsiChar(sqlite3_malloc64(szNew));
-    if (zNew <> nil) and (p^.nChar > 0) and (p^.zText <> nil) then
-      Move(p^.zText^, zNew^, p^.nChar);
-  end;
+  if isMallocedStr(p) then zOld := p^.zText else zOld := nil;
+  zNew := sqlite3DbRealloc(p^.db, zOld, szNew);
   if zNew = nil then begin
     setStrError(p, SQLITE_NOMEM);
     Result := 0; Exit;
   end;
+  if (zOld = nil) and (p^.nChar <> 0) then
+    Move(p^.zText^, zNew^, p^.nChar);
   p^.zText  := zNew;
   { printf.c:1119. An allocator may grant extra space. Only a new
     allocation needs to check mxAlloc again. }
   p^.nAlloc := u32(sqlite3DbMallocSize(p^.db, zNew));
+  { The reference mem1.c:139..150,182..186,232 stores the requested
+    size, rounded by malloc.c:296,503. The Pascal default allocator
+    reports libc padding too. Do not spend that padding on later appends.
+    Custom allocators determine their own usable size via xSize. }
+  if sqlite3MemIsDefault <> 0 then begin
+    if (zOld <> nil) or (sqlite3GlobalConfig.bMemstat <> 0) then
+      szNew := ROUND8(szNew);
+    if p^.nAlloc > szNew then p^.nAlloc := u32(szNew);
+  end;
   p^.printfFlags := p^.printfFlags or SQLITE_PRINTF_MALLOCED;
-  Result := N;
-  if u64(p^.nChar) + u64(N) + 1 > szNew then
-    Result := i32(szNew - p^.nChar - 1);
+  Result := i32(N);
 end;
 
 procedure sqlite3_str_appendchar(p: PSqlite3Str; N: i32; c: AnsiChar);
@@ -1846,22 +1825,15 @@ end;
 
 procedure sqlite3_str_appendf(p: PSqlite3Str; zFormat: PAnsiChar;
   const args: array of const);
-var s: AnsiString;
 begin
-  if (p = nil) or (zFormat = nil) then Exit;
-  s := sqlite3FormatStr(zFormat, args);
-  if Length(s) > 0 then
-    sqlite3_str_append(p, PAnsiChar(s), i32(Length(s)));
+  if p <> nil then sqlite3_str_vappendf(p, zFormat, args);
 end;
 
 function sqlite3_str_finish(p: PSqlite3Str): PAnsiChar;
 begin
   Result := nil;
   if (p = nil) or (p = @gOomStr) then Exit;
-  if p^.zText <> nil then begin
-    p^.zText[p^.nChar] := #0;
-    Result := p^.zText;
-  end;
+  Result := sqlite3StrAccumFinish(p);
   sqlite3_free(p);
 end;
 
@@ -1897,7 +1869,7 @@ procedure sqlite3_str_reset(p: PSqlite3Str);
 begin
   if p = nil then Exit;
   if isMallocedStr(p) then begin
-    sqlite3_free(p^.zText);
+    sqlite3DbFree(p^.db, p^.zText);
     p^.printfFlags := p^.printfFlags and (not SQLITE_PRINTF_MALLOCED);
   end;
   p^.nAlloc := 0;
@@ -1907,7 +1879,7 @@ end;
 
 procedure sqlite3_str_free(p: PSqlite3Str);
 begin
-  if p = nil then Exit;
+  if (p = nil) or (p = @gOomStr) then Exit;
   sqlite3_str_reset(p);
   sqlite3_free(p);
 end;
@@ -1917,9 +1889,7 @@ var p: PSqlite3Str;
 begin
   p := PSqlite3Str(sqlite3_malloc64(SizeOf(TSqlite3Str)));
   if p = nil then begin Result := @gOomStr; Exit; end;
-  FillChar(p^, SizeOf(p^), 0);
-  p^.db      := db;
-  p^.mxAlloc := SQLITE_MAX_LENGTH_DEF;
+  sqlite3StrAccumInit(p, nil, nil, 0, strLengthLimit(db));
   Result     := p;
 end;
 
