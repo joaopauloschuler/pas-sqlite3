@@ -6,13 +6,14 @@ from C to **Free Pascal (FPC 3.2.2+)** targeting x86-64 Linux.
 > **Phases 0–5 are complete. Phases 6–8 are ported and in testing.**
 > The Pascal port opens databases, parses SQL, generates VDBE bytecode,
 > and runs queries using its own pager, B-tree and VDBE. In the native
-> regression run at `50d45ab`, all **114 `Test*` binaries exited successfully**
-> and **5,326 of 5,326 reported assertions passed**. This run included
-> separate builds of `TestLimitOffset` and seven `TestTcl*` programs.
-> `TestFuzzDiff` skipped its workload because the gate supplied no input.
+> regression run at `0ff4894`, all **114 `Test*` binaries exited successfully**
+> and **all 5,487 reported assertions passed**. `src/tests/build.sh` now
+> builds `TestLimitOffset`. Only the seven `TestTcl*` programs required
+> separate builds. `TestFuzzDiff` skipped its workload because the gate
+> supplied no input. It passed **all 112 differential inputs** in a separate run.
 > `TestExplainParity` confirmed byte-identical VDBE bytecode against the C
 > reference for **all 1,026 SQL statements**. Separately, `DiagPubApi`
-> passed **268 of 268** checks. Differential probes (`DiagOps`, `DiagCast`,
+> passed **270 of 270** checks. Differential probes (`DiagOps`, `DiagCast`,
 > `DiagDate`, `DiagFunctions`, `DiagMoreFunc`, `DiagFeatureProbe`, ...)
 > drive the remaining runtime gaps.
 
