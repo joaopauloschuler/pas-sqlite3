@@ -44703,32 +44703,6 @@ begin
     else regIns := regRowid;
   end;
 
-  { Allocate aRegIdx[nIdx + 1] (Phase 6.8.6 — replaces the inline four-op
-    shortcut so non-IPK indexes get populated by sqlite3CompleteInsertion).
-    aRegIdx[i] for i in 0..nIdx-1 := first reg of per-index key block;
-    aRegIdx[nIdx] := the table-record register OP_MakeRecord writes.
-    Layout matches sqlite3Update's update.c:566..595 pattern. }
-  nIdx := 0;
-  pIdx := pTab^.pIndex;
-  while pIdx <> nil do begin
-    Inc(nIdx);
-    pIdx := pIdx^.pNext;
-  end;
-  aRegIdx := Pi32(sqlite3DbMallocZero(db,
-                  u64(SizeOf(i32)) * u64(nIdx + 1)));
-  if (aRegIdx = nil) and (nIdx + 1 > 0) then goto insert_cleanup;
-  i := 0;
-  pIdx := pTab^.pIndex;
-  while pIdx <> nil do begin
-    Inc(pParse^.nMem);
-    (aRegIdx + i)^ := pParse^.nMem;
-    pParse^.nMem := pParse^.nMem + i32(pIdx^.nColumn);
-    Inc(i);
-    pIdx := pIdx^.pNext;
-  end;
-  Inc(pParse^.nMem);
-  (aRegIdx + nIdx)^ := pParse^.nMem;
-
   { ExplainQueryPlan SCAN announcement — insert.c:1133 (ExplainQueryPlan
     "SCAN %S").  C emits this before OpenWrite so the EQP marker leads the
     consumer block.  Only the viaCoroutine arm (pSubqCoro <> nil) narrates
@@ -44751,9 +44725,26 @@ begin
 
   iDataCur := 0;
   iIdxCur  := 0;
-  if not (isView <> 0) then
-    sqlite3OpenTableAndIndices(pParse, pTab, OP_OpenWrite, 0, -1,
-                               nil, @iDataCur, @iIdxCur);
+  { insert.c:1273..1287. Only a non-view needs index keys and a table
+    record. Use the count returned when opening the write cursors. }
+  if isView = 0 then
+  begin
+    nIdx := sqlite3OpenTableAndIndices(pParse, pTab, OP_OpenWrite, 0, -1,
+                                      nil, @iDataCur, @iIdxCur);
+    aRegIdx := Pi32(sqlite3DbMallocRawNN(db, u64(SizeOf(i32)) * u64(nIdx + 2)));
+    if aRegIdx = nil then goto insert_cleanup;
+    pIdx := pTab^.pIndex;
+    for i := 0 to nIdx - 1 do
+    begin
+      Assert(pIdx <> nil);
+      Inc(pParse^.nMem);
+      aRegIdx[i] := pParse^.nMem;
+      Inc(pParse^.nMem, pIdx^.nColumn);
+      pIdx := pIdx^.pNext;
+    end;
+    Inc(pParse^.nMem);
+    aRegIdx[nIdx] := pParse^.nMem;
+  end;
 
   { UPSERT setup — port of insert.c:1289..1316.  Must run after
     OpenTableAndIndices so iDataCur/iIdxCur are populated. }

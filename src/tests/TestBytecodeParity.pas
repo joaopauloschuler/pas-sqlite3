@@ -67,7 +67,11 @@ const
   FIXTURE_SCHEMA: PAnsiChar =
     'CREATE TABLE t(a, b, c);' +
     'CREATE TABLE s(x, y, z);' +
-    'CREATE TABLE u(p PRIMARY KEY, q);';
+    'CREATE TABLE u(p PRIMARY KEY, q);' +
+    'CREATE TABLE base(id INTEGER PRIMARY KEY,x TEXT UNIQUE);' +
+    'CREATE VIEW v AS SELECT id,x FROM base;' +
+    'CREATE TRIGGER ins INSTEAD OF INSERT ON v BEGIN ' +
+    '  INSERT INTO base(x,id) SELECT new.x,new.id; END;';
 
 type
   TCorpusRow = record
@@ -233,7 +237,7 @@ end;
 { -------------------------------------------------------------------------- }
 
 const
-  N_CORPUS = 32;
+  N_CORPUS = 34;
 
 var
   CORPUS: array[0..N_CORPUS - 1] of TCorpusRow;
@@ -297,6 +301,11 @@ begin
   { 7.4b.5 — composite PK on rowid table / WITHOUT ROWID schema-row. }
   Add(i, 'CREATE TABLE composite PK',    'CREATE TABLE z7(a,b, PRIMARY KEY(a,b));');      Inc(i);
   Add(i, 'CREATE TABLE WITHOUT ROWID',   'CREATE TABLE z8(a PRIMARY KEY, b) WITHOUT ROWID;'); Inc(i);
+
+  { insert.c:1273..1287. Views need no table-record register. Check both
+    the INSTEAD OF trigger and the RETURNING cursor (select.c:6005). }
+  Add(i, 'view INSERT', 'INSERT INTO v VALUES(1,2);'); Inc(i);
+  Add(i, 'view INSERT RETURNING', 'INSERT INTO v VALUES(1,2) RETURNING id,x;'); Inc(i);
 
   { ----- EXCLUDED — known 7.4b follow-up codegen gaps -----
     These rows produce identical (op, p1, p2, p3, p5) but diverge on p4
