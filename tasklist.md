@@ -715,6 +715,8 @@ regressions without human triage.
   `oserror`, `tkt3457` and `wal64k`. `mmap2` also needs 6.41.2.
 - [ ] **9.4.port.threads** Port `sqlthread` (test_thread.c:642) for `thread001–005`
   and `thread1/2`. The latter two also need the `thread_step` commands (test4.c:721).
+  Load `thread_procs` and `thread_spawn` (thread_common.tcl:20,82) for `thread001–005`.
+  `notify2` also calls `thread_spawn` (notify2.test:206).
   Cases 001, 002, 004 and 005 also need shared cache (6.41.1).
 
 #### 9.4 divergence buckets (canonical ledger — STATUS.txt/SKIP.md cites resolve here)
