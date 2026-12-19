@@ -54,6 +54,17 @@ begin
   sqlite3_result_int(ctx, calls);
 end;
 
+procedure ExpectCalls(const label_, sql, want: AnsiString; n: i32);
+begin
+  calls := 0;
+  RjExpect(db, label_, sql, want, failures);
+  if calls <> n then
+  begin
+    WriteLn('FAIL  ', label_, ' expected ', n, ' calls, got ', calls);
+    Inc(failures);
+  end;
+end;
+
 begin
   if sqlite3_open(':memory:', @db) <> SQLITE_OK then begin
     WriteLn('open failed');
@@ -208,6 +219,60 @@ begin
   RjExpect(db, 'LIMIT 1 exits both RIGHT JOIN scans',
     'SELECT z,l.a,r.a FROM u RIGHT JOIN t l ON z=l.a ' +
     'RIGHT JOIN t r ON l.a=r.a LIMIT 1', '1|1|1', failures);
+
+  { select.c:1216..1285,1817. A volatile ORDER BY result must have
+    the same value in the output as in the sorter, including in INSERT. }
+  RcRunDdl(db, 'CREATE TABLE q(y)');
+  RcRunDdl(db, 'INSERT INTO q VALUES(3),(2),(1),(4)');
+  ExpectCalls('ordinal key with LIMIT',
+    'SELECT call_number(y) FROM q ORDER BY 1 LIMIT 1', '1', 4);
+  ExpectCalls('payload on both sides of the key',
+    'SELECT y*2, call_number(y) AS k, y FROM q ORDER BY k DESC LIMIT 2 OFFSET 1',
+    '2|3|1;4|2|2', 4);
+  ExpectCalls('only the referenced result is omitted',
+    'SELECT call_number(y) AS k, call_number(y) FROM q ORDER BY k',
+    '2|1;4|3;6|5;8|7', 8);
+  ExpectCalls('repeated references use the last key field',
+    'SELECT call_number(y) AS k FROM q ORDER BY k,k', '2;4;6;8', 8);
+  ExpectCalls('LIMIT defers non-key results until the row is accepted',
+    'SELECT call_number(y) AS k, call_number(y) FROM q ORDER BY k LIMIT 1',
+    '1|2', 5);
+  RjExpect(db, 'rejected rows skip failing result expressions',
+    'SELECT CASE WHEN y=4 THEN abs(-9223372036854775808) ELSE y END ' +
+    'FROM q ORDER BY y LIMIT 1', '1', failures);
+  ExpectCalls('DISTINCT supplies the key from the complete row',
+    'SELECT DISTINCT call_number(y) AS k,y FROM q ORDER BY k DESC LIMIT 2',
+    '4|4;3|1', 4);
+  ExpectCalls('scalar reuses its sorted result after OFFSET',
+    'SELECT (SELECT call_number(y) AS k FROM q ORDER BY k DESC LIMIT 1 OFFSET 2)',
+    '2', 4);
+  ExpectCalls('sorted set contains the selected keys',
+    'SELECT 3 IN (SELECT call_number(y) AS k FROM q ORDER BY k DESC LIMIT 2)',
+    '1', 4);
+  ExpectCalls('materialised rows supply their sort keys',
+    'WITH c AS MATERIALIZED (SELECT call_number(y) AS k FROM q ORDER BY k DESC LIMIT 2) ' +
+    'SELECT k FROM c', '4;3', 4);
+  RcRunDdl(db, 'CREATE TABLE saved(v)');
+  RcRunDdl(db, 'CREATE TABLE audit(v)');
+  RcRunDdl(db, 'CREATE TRIGGER tr AFTER INSERT ON saved BEGIN INSERT INTO audit VALUES(new.v); END');
+  ExpectCalls('INSERT coroutine yields sorted keys',
+    'INSERT INTO saved SELECT call_number(y) AS k FROM q ORDER BY k DESC', '', 4);
+  RjExpect(db, 'stored keys', 'SELECT v FROM saved ORDER BY rowid', '4;3;2;1', failures);
+  RjExpect(db, 'trigger sees the same keys', 'SELECT v FROM audit ORDER BY rowid',
+    '4;3;2;1', failures);
+  ExpectCalls('grouped result supplies the key',
+    'SELECT call_number(y) AS k FROM q GROUP BY y ORDER BY k DESC LIMIT 2',
+    '4;3', 4);
+  ExpectCalls('window result supplies the key',
+    'SELECT call_number(y) AS k,row_number() OVER () FROM q ORDER BY k DESC LIMIT 2',
+    '4|4;3|3', 4);
+  ExpectCalls('VALUES coroutine supplies the key',
+    'SELECT call_number(column1) AS k FROM (VALUES(3),(2),(1),(4)) ORDER BY k DESC LIMIT 2',
+    '4;3', 4);
+  RcRunDdl(db, 'CREATE INDEX qy ON q(y)');
+  ExpectCalls('an ordered index scan evaluates only the returned rows',
+    'SELECT call_number(y),y FROM q ORDER BY 2 LIMIT 2 OFFSET 1',
+    '1|2;2|3', 2);
 
   sqlite3_close(db);
 

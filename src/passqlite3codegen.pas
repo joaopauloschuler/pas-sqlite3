@@ -8386,7 +8386,6 @@ end;
 function sqlite3ExprCodeExprList(pParse: PParse; pList: PExprList;
   target, srcReg: i32; flags: u8): i32;
 var
-  items: PExprListItem;
   pItem: PExprListItem;
   pXp:   PExpr;
   i, j, n, inReg: i32;
@@ -8405,11 +8404,12 @@ begin
   n := pList^.nExpr;
   if (pParse^.parseFlags and PARSEFLAG_OkConstFactor) = 0 then
     flags := flags and (not SQLITE_ECEL_FACTOR);
-  items := ExprListItems(pList);
+  { expr.c:5971. Advance the input item even when OMITREF leaves the
+    output register index unchanged. }
+  pItem := ExprListItems(pList);
   i := 0;
   while i < n do
   begin
-    pItem := PExprListItem(PByte(items) + i * SZ_EXPRLIST_ITEM);
     pXp := pItem^.pExpr;
     if ((flags and SQLITE_ECEL_REF) <> 0)
        and (pItem^.u.x.iOrderByCol > 0) then
@@ -8450,6 +8450,7 @@ begin
       end;
     end;
     Inc(i);
+    Inc(pItem);
   end;
   Result := n;
 end;
@@ -34526,11 +34527,7 @@ var
     validate non-driver items and emit schema-verify per item. }
   iSrcCheck:       i32;
   pItemCheck:      PSrcItem;
-  { ORDER BY sorter locals (select.c pushOntoSorter / generateSortTail —
-    minimal slice: SRT_Output only, no nOBSat optimisation, no LIMIT
-    pushdown, no SORTFLAG_UseSorter shortcut).  bSort=1 means the inner
-    loop pushes rows into the sorter and a sort-tail is emitted after
-    sqlite3WhereEnd. }
+  { ORDER BY sorter (select.c pushOntoSorter / generateSortTail). }
   bSort:        i32;
   bUseSorter:   i32;            { 1 = SorterOpen/SorterInsert (no LIMIT);
                                   0 = OpenEphemeral/IdxInsert (Top-N) }
@@ -34553,18 +34550,14 @@ var
                                   for the Top-N IdxLE when the sorter is full
                                   and the planner delivers rows in ORDER BY
                                   order (sqlite3WhereOrderByLimitOptLabel). }
-  regSeq:       i32;
-  { OMITREF / nPrefixReg locals (select.c:1216..1265) — when every
-    pEList result column appears verbatim in pOrderBy (with the resolver
-    setting pOrderBy[i].iOrderByCol = j+1), the result column emit is
-    elided and the value is read back from the sorter's KEY area on
-    output.  bSortOmitRef=1 means the simple "all-columns-omitted" arm
-    applies; nPrefixReg = sortNKey reserved before iSdst so regBase =
-    iSdst - nPrefixReg overlaps with the pre-iSdst window. }
-  nPrefixReg:   i32;
-  bSortOmitRef: i32;
+  nPrefixReg:   i32;           { key and sequence slots before iSdst }
+  nSortData:    i32;           { payload columns after OMITREF }
+  nSortField:   i32;           { keys + optional sequence + payload }
+  regOrig:      i32;           { complete result row, or 0 if unavailable }
+  ecelFlags:    u8;
+  deferSortRow: Boolean;
   jOBC:         i32;
-  pELItm, pOBItm: PExprListItem;
+  pOBItm:       PExprListItem;
   { TVF (table-valued function) arg count for eponymous-vtab arms —
     e.g. pragma_table_info('t').  Drives the regArgc / argv slots
     handed to OP_VFilter so xFilter sees the user-supplied args. }
@@ -34682,6 +34675,18 @@ var
   msvRow:       i32;        { multiSelectValues — number of CONSTANT ROWS }
   msvShowAll:   i32;        { multiSelectValues — bShowAll (pLimit=0) }
   msvWalk:      PSelect;    { multiSelectValues — pPrior walker }
+
+  { pushOntoSorter (select.c:778). If the complete result row is in
+    registers, use its resolved ORDER BY references instead of running
+    those expressions again. A compacted or deferred row has no regOrig. }
+  procedure CodeSortKeys(regBase, regOrig: i32);
+  var
+    flags: u8;
+  begin
+    flags := SQLITE_ECEL_DUP;
+    if regOrig <> 0 then flags := flags or SQLITE_ECEL_REF;
+    sqlite3ExprCodeExprList(pParse, p^.pOrderBy, regBase, regOrig, flags);
+  end;
 
   { selectInnerLoop (select.c:1307..1351). A recursive FIFO uses the
     same rowid table as SRT_EphemTab. For UNION, skip rows already in
@@ -36812,14 +36817,7 @@ begin
           register block. }
         regSortBaseOB := sqlite3GetTempRange(pParse,
                                              nOrderByOB + nResultCol);
-        for iOB := 0 to nOrderByOB - 1 do
-        begin
-          r1 := sqlite3ExprCodeTarget(pParse,
-                  ExprListItems(p^.pOrderBy)[iOB].pExpr,
-                  regSortBaseOB + iOB);
-          if r1 <> regSortBaseOB + iOB then
-            sqlite3VdbeAddOp2(v, OP_Copy, r1, regSortBaseOB + iOB);
-        end;
+        CodeSortKeys(regSortBaseOB, pDest^.iSdst);
         for iOB := 0 to nResultCol - 1 do
           sqlite3VdbeAddOp2(v, OP_Copy, pDest^.iSdst + iOB,
                             regSortBaseOB + nOrderByOB + iOB);
@@ -37309,19 +37307,9 @@ begin
 
     if bSortW <> 0 then
     begin
-      { pushOntoSorter — encode (orderby keys ++ result cols) into the
-        sorter row.  Keys built via ExprCodeTarget against pOrderBy;
-        data block SCopy'd from the result-row slot just populated above. }
       regSortBaseW := pParse^.nMem + 1;
       Inc(pParse^.nMem, sortNKeyW + nResultCol);
-      for jj := 0 to sortNKeyW - 1 do
-      begin
-        r1 := sqlite3ExprCodeTarget(pParse,
-                ExprListItems(p^.pOrderBy)[jj].pExpr,
-                regSortBaseW + jj);
-        if r1 <> regSortBaseW + jj then
-          sqlite3VdbeAddOp2(v, OP_Copy, r1, regSortBaseW + jj);
-      end;
+      CodeSortKeys(regSortBaseW, pDest^.iSdst);
       for jj := 0 to nResultCol - 1 do
         sqlite3VdbeAddOp2(v, OP_SCopy, pDest^.iSdst + jj,
                           regSortBaseW + sortNKeyW + jj);
@@ -39086,14 +39074,7 @@ begin
       begin
         regSortBase := pParse^.nMem + 1;
         Inc(pParse^.nMem, sortNKey + nResultCol);
-        for jj := 0 to sortNKey - 1 do
-        begin
-          r1 := sqlite3ExprCodeTarget(pParse,
-                  ExprListItems(p^.pOrderBy)[jj].pExpr,
-                  regSortBase + jj);
-          if r1 <> regSortBase + jj then
-            sqlite3VdbeAddOp2(v, OP_Copy, r1, regSortBase + jj);
-        end;
+        CodeSortKeys(regSortBase, pDest^.iSdst);
       end;
 
       { Rewrite OP_Column iCsr,col,dest → OP_Copy regResult+col,dest. }
@@ -39386,22 +39367,14 @@ begin
     end;
   end;
 
-  { ORDER BY sorter open — minimal slice: SRT_Output only, no DISTINCT,
-    no Exists, no LIMIT.  Open the sorter cursor BEFORE sqlite3WhereBegin
-    so the open executes once at the top of the program, not inside the
-    per-row loop body.  Mirrors C select.c:7470 (allocSortIndex /
-    OP_OpenEphemeral with KeyInfo, later promoted to OP_SorterOpen).
-    Always sorts even when WhereBegin could satisfy ORDER BY through an
-    index — the nOBSat shortcut is deferred. }
+  { Open the sorter before the scan. If the planner supplies the
+    complete order, the open becomes a no-op below. }
   bSort := 0; iSorterCsr := -1; sortNKey := 0; addrSorter := -1;
-  nPrefixReg := 0; bSortOmitRef := 0;
   bUseSorter := 1; bSeqExtra := 0;
   addrSortBrk := 0;  { 0 = unallocated; valid labels are < 0 }
   if (p^.pOrderBy <> nil)
-     and ((pDest^.eDest = SRT_Output) or (pDest^.eDest = SRT_EphemTab)
-          or (pDest^.eDest = SRT_Coroutine) or (pDest^.eDest = SRT_Mem)
-          or (pDest^.eDest = SRT_Set))
-     and (not isExists) then
+     and (pDest^.eDest in [SRT_Output, SRT_EphemTab, SRT_Table,
+                           SRT_Coroutine, SRT_Mem, SRT_Set]) then
   begin
     bSort := 1;
     { Pre-allocate the post-sort break label so the LIMIT-0 short-circuit
@@ -39418,46 +39391,6 @@ begin
     sortNKey := p^.pOrderBy^.nExpr;
     sortKeyInfo := sqlite3KeyInfoFromExprList(pParse, p^.pOrderBy, 0,
                                               nResultCol);
-    { OMITREF detect (select.c:1216..1238) — count whether every pEList
-      result column has a matching ORDER BY entry whose iOrderByCol points
-      back to it.  When true, set bSortOmitRef=1 so the inner loop and
-      sort tail emit the C-shape (no duplicate Column for the data side). }
-    if (pDest^.eDest = SRT_Output) and ((p^.selFlags and SF_Distinct) = 0) then
-    begin
-      pOBItm := ExprListItems(p^.pOrderBy);
-      pELItm := items;
-      bSortOmitRef := 1;
-      { reset pEList iOrderByCol — sqlite3ResolveOrderGroupBy sets it for
-        ORDER BY items only; the propagation to pEList items is what
-        select.c:1224..1228 does. }
-      for i := 0 to pEList^.nExpr - 1 do
-        pELItm[i].u.x.iOrderByCol := 0;
-      for i := 0 to sortNKey - 1 do
-      begin
-        jOBC := pOBItm[i].u.x.iOrderByCol;
-        if (jOBC > 0) and (jOBC <= pEList^.nExpr) then
-          pELItm[jOBC - 1].u.x.iOrderByCol := u16(i + 1);
-      end;
-      for i := 0 to pEList^.nExpr - 1 do
-        if pELItm[i].u.x.iOrderByCol = 0 then begin
-          bSortOmitRef := 0;
-          break;
-        end;
-    end;
-    { Top-N (bUseSorter=0) emits a sequence column between keys and
-      data; the OMITREF prefix-register layout doesn't yet account for
-      that slot, so disable OMITREF on the LIMIT path. }
-    if bUseSorter = 0 then bSortOmitRef := 0;
-    if bSortOmitRef <> 0 then
-      nPrefixReg := sortNKey;
-    { Bug 6.12 fix: do NOT bump nMem here.  Mirror C select.c:1181..1186 —
-      the nPrefixReg slots are reserved *inside* selectInnerLoop, after
-      sqlite3WhereBegin has already emitted any WHERE-clause constants
-      (e.g. LIKE pattern / ESCAPE arg).  Reserving them early caused the
-      WHERE-LIKE escape constant register to overlap with the sorter
-      OMITREF prefix slot, so the sorter MakeRecord stomped the escape
-      between loop iterations and patternCompare raised "ESCAPE
-      expression must be a single character" on the second row. }
     { OpenEphemeral p2 mirrors C select.c:8211 —
       pOrderBy->nExpr + 1 + pEList->nExpr.  The +1 reserves the rowid /
       sequence slot in the sorter row layout; later promoted to
@@ -39576,18 +39509,9 @@ begin
     if addrSorter >= 0 then
       sqlite3VdbeChangeToNoop(v, addrSorter);
     bSort := 0;
-    { 10.1.bug.109 — when the planner satisfies ORDER BY natively, there
-      is no sort tail to read back OMITREF'd columns from the sorter KEY,
-      so the inner loop must emit the result columns directly.  Clear
-      bSortOmitRef / nPrefixReg so the column-emit loop below fires. }
-    bSortOmitRef := 0;
-    nPrefixReg   := 0;
   end;
 
-  { ORDER BY bail — destinations / shapes the sorter slice does not
-    handle yet (DISTINCT+ORDER BY, SRT_Set/EphemTab/Coroutine/Mem with
-    sorting, LIMIT-with-sort).  Bail cleanly via WhereEnd to avoid
-    emitting a body that returns rows in the wrong order. }
+  { Bail cleanly for destinations that do not handle ordered rows. }
   if (p^.pOrderBy <> nil) and (bSort = 0)
      and (nOBSat < p^.pOrderBy^.nExpr) then
   begin
@@ -39612,14 +39536,15 @@ begin
     selectInnerLoop:1179-1194 which bumps pDest->iSdst/pParse->nMem even
     for SRT_Exists (code emission is skipped for SRT_Exists but the register
     slot is still reserved, matching C's register-allocation order). }
+  nPrefixReg := 0;
+  nSortField := 0;
   if pDest^.iSdst = 0 then
   begin
-    { Bug 6.12 fix: reserve the OMITREF prefix slots here, mirroring
-      C select.c:1181..1186, so they sit between the WHERE-clause
-      registers and iSdst (and never overlap with WHERE-LIKE
-      constants reserved during sqlite3WhereBegin). }
-    if (bSort <> 0) and (nPrefixReg > 0) then
-      pParse^.nMem := pParse^.nMem + nPrefixReg;
+    { select.c:1180..1187. Reserve a prefix after the WHERE registers.
+      Preallocated destinations need a separate sorter record instead. }
+    if bSort <> 0 then
+      nPrefixReg := sortNKey + bSeqExtra;
+    Inc(pParse^.nMem, nPrefixReg);
     pDest^.iSdst := pParse^.nMem + 1;
     pParse^.nMem := pParse^.nMem + nResultCol;
   end
@@ -39643,21 +39568,45 @@ begin
     if iLimitReg > 0 then
       sqlite3VdbeAddOp2(v, OP_DecrJumpZero, iLimitReg, pWInfo^.iBreak);
   end else begin
-    { Non-EXISTS path: emit result columns. iSdst was already allocated above. }
-
-    { Inner loop body — one OP_Column per result column (selectInnerLoop:1197).
-      For TK_COLUMN / TK_AGG_COLUMN use sqlite3ExprCodeGetColumnOfTable
-      (preserves the OP_Column-direct-to-target shape that the existing
-      passing rows depend on).  For general expressions (TK_PLUS, literals,
-      etc.) defer to sqlite3ExprCode, which walks sqlite3ExprCodeTarget
-      and handles the operator-table arms.
-
-      OMITREF skip (select.c:1244..1252) — when the column was tagged with
-      iOrderByCol > 0 by the OMITREF setup loop above, it will be supplied
-      by the ORDER BY emit in pushOntoSorter (overlapping prefix region)
-      and read back from the sorter KEY on output.  Skip the duplicate
-      emit here. }
-    if bSortOmitRef = 0 then
+    regOrig := pDest^.iSdst;
+    nSortData := nResultCol;
+    deferSortRow := False;
+    ecelFlags := 0;
+    if bSort <> 0 then
+    begin
+      { select.c:1210..1285. A DISTINCT comparison or a table destination
+        needs the complete row. Otherwise omit each result referenced by
+        ORDER BY and read it from its key field in generateSortTail. }
+      if pDest^.eDest in [SRT_Output, SRT_Mem, SRT_Coroutine] then
+        ecelFlags := SQLITE_ECEL_DUP;
+      for i := 0 to nResultCol - 1 do
+        items[i].u.x.iOrderByCol := 0;
+      if ((p^.selFlags and SF_Distinct) = 0)
+         and not (pDest^.eDest in [SRT_EphemTab, SRT_Table]) then
+      begin
+        ecelFlags := ecelFlags or SQLITE_ECEL_REF or SQLITE_ECEL_OMITREF;
+        pOBItm := ExprListItems(p^.pOrderBy);
+        { This sorter stores the full key even for a partially ordered
+          scan. Repeated references to a single result omit it only once. }
+        for i := 0 to sortNKey - 1 do
+        begin
+          jOBC := pOBItm[i].u.x.iOrderByCol;
+          if (jOBC > 0) and (jOBC <= nResultCol) then
+          begin
+            if items[jOBC-1].u.x.iOrderByCol = 0 then Dec(nSortData);
+            items[jOBC-1].u.x.iOrderByCol := u16(i + 1);
+          end;
+        end;
+        if nSortData < nResultCol then regOrig := 0;
+      end;
+      deferSortRow := (p^.iLimit <> 0) and (nPrefixReg > 0)
+                      and ((ecelFlags and SQLITE_ECEL_OMITREF) <> 0);
+      if deferSortRow then
+        regOrig := 0
+      else
+        sqlite3ExprCodeExprList(pParse, pEList, pDest^.iSdst, 0, ecelFlags);
+    end
+    else
       for i := 0 to nResultCol - 1 do
       begin
         pE := items[i].pExpr;
@@ -39760,46 +39709,31 @@ begin
        and ((p^.selFlags and SF_Distinct) <> 0) then
       sqlite3VdbeAddOp3(v, OP_IfPos, p^.iOffset, pWInfo^.iContinue, 1);
 
-    { Disposal — selectInnerLoop:1304..1370.  SRT_Output emits
-      OP_ResultRow; SRT_Set hashes the row into the eph cursor referenced
-      by iSDParm via OP_MakeRecord + OP_IdxInsert with the per-row
-      affinity string in P4. }
-    if (bSort <> 0) and (pDest^.eDest = SRT_EphemTab) then
+    if bSort <> 0 then
     begin
-      { pushOntoSorter for SRT_EphemTab — mirrors the SRT_Output non-OMITREF
-        arm below, including the bUseSorter=0 Top-N B-tree gate
-        (Sequence/Last/IdxLE/Delete + IdxInsert).  Sort tail (32316..) drains
-        the sorted store via OP_SorterSort/OP_Sort and re-emits
-        MakeRecord+NewRowid+Insert into iSDParm instead of OP_ResultRow.
-        9.4.divbug.82 — without the bUseSorter switch, SorterInsert into a
-        B-tree cursor opened with OpenEphemeral silently no-ops; the sort
-        tail then drains an empty store, so an outer GROUP BY over a
-        FROM-subquery with ORDER BY + LIMIT yields zero rows
-        (tkt-31338dca7e-3.1).  Port of select.c:1341..1352 routed through
-        pushOntoSorter (select.c:860..866). }
-      regSortBase := pParse^.nMem + 1;
-      Inc(pParse^.nMem, sortNKey + bSeqExtra + nResultCol);
-      for jj := 0 to sortNKey - 1 do
+      { pushOntoSorter (select.c:730..870). When the full row has been
+        evaluated, copy referenced keys from it. Otherwise the key
+        expressions themselves supply the omitted result fields. }
+      nSortField := sortNKey + bSeqExtra + nSortData;
+      if nPrefixReg <> 0 then
+        regSortBase := pDest^.iSdst - nPrefixReg
+      else
       begin
-        r1 := sqlite3ExprCodeTarget(pParse,
-                ExprListItems(p^.pOrderBy)[jj].pExpr,
-                regSortBase + jj);
-        if r1 <> regSortBase + jj then
-          sqlite3VdbeAddOp2(v, OP_Copy, r1, regSortBase + jj);
+        regSortBase := pParse^.nMem + 1;
+        Inc(pParse^.nMem, nSortField);
       end;
-      { bSeq=1 path (Top-N): emit OP_Sequence between keys and data so
-        duplicate sort-keys remain insertable into the B-tree. }
+      CodeSortKeys(regSortBase, regOrig);
       if bSeqExtra <> 0 then
-      begin
-        regSeq := regSortBase + sortNKey;
-        sqlite3VdbeAddOp2(v, OP_Sequence, iSorterCsr, regSeq);
-      end;
-      for jj := 0 to nResultCol - 1 do
-        sqlite3VdbeAddOp2(v, OP_SCopy, pDest^.iSdst + jj,
-                          regSortBase + sortNKey + bSeqExtra + jj);
-      { Top-N gate (select.c pushOntoSorter:832..856).  When LIMIT is set
-        and we are in B-tree mode (bUseSorter=0), cap the B-tree at
-        LIMIT+OFFSET entries via the Last+IdxLE+Delete sequence. }
+        sqlite3VdbeAddOp2(v, OP_Sequence, iSorterCsr, regSortBase + sortNKey);
+      if (nPrefixReg = 0) and (nSortData > 0) then
+        sqlite3ExprCodeMove(pParse, pDest^.iSdst,
+                            regSortBase + sortNKey + bSeqExtra, nSortData);
+
+      { For a partially ordered scan C forms the record before the
+        block boundary check (select.c:789). Otherwise evaluate the
+        deferred columns only if the row enters the top N. }
+      if deferSortRow and (nOBSat > 0) then
+        sqlite3ExprCodeExprList(pParse, pEList, pDest^.iSdst, 0, ecelFlags);
       iSkipTopN := 0;
       if (bUseSorter = 0) and (p^.iLimit <> 0) then
       begin
@@ -39808,294 +39742,40 @@ begin
         sqlite3VdbeAddOp2(v, OP_IfNotZero, iLimitTopN,
                           sqlite3VdbeCurrentAddr(v) + 4);
         sqlite3VdbeAddOp2(v, OP_Last, iSorterCsr, 0);
-        iSkipTopN := sqlite3VdbeAddOp4Int(v, OP_IdxLE,
-                          iSorterCsr, 0,
-                          regSortBase,
-                          sortNKey);
+        { Keep the full comparison until block sorting is implemented
+          (9.4.divbug.54, orderby6-1.12..1.14). }
+        iSkipTopN := sqlite3VdbeAddOp4Int(v, OP_IdxLE, iSorterCsr, 0,
+                                          regSortBase, sortNKey);
         sqlite3VdbeAddOp1(v, OP_Delete, iSorterCsr);
       end;
       Inc(pParse^.nMem);
       regSortRec := pParse^.nMem;
-      sqlite3VdbeAddOp3(v, OP_MakeRecord, regSortBase,
-                        sortNKey + bSeqExtra + nResultCol, regSortRec);
+      if deferSortRow and (nOBSat <= 0) then
+        sqlite3ExprCodeExprList(pParse, pEList, pDest^.iSdst, 0, ecelFlags);
+      sqlite3VdbeAddOp3(v, OP_MakeRecord, regSortBase, nSortField, regSortRec);
       if bUseSorter <> 0 then
         sqlite3VdbeAddOp4Int(v, OP_SorterInsert, iSorterCsr, regSortRec,
-                             regSortBase, nResultCol)
+                             regSortBase, nSortField)
       else
         sqlite3VdbeAddOp4Int(v, OP_IdxInsert, iSorterCsr, regSortRec,
-                             regSortBase,
-                             sortNKey + bSeqExtra + nResultCol);
+                             regSortBase, nSortField);
       if iSkipTopN > 0 then
       begin
-        { select.c:867..869 — retarget the Top-N IdxLE to labelOBLopt (the
-          ORDER BY LIMIT early-out) when set, else fall through to the next
-          instruction.  This lets a full sorter abandon the rest of an
-          ordered inner scan. }
         if labelOBLopt <> 0 then
           sqlite3VdbeChangeP2(v, iSkipTopN, labelOBLopt)
         else
-          sqlite3VdbeChangeP2(v, iSkipTopN, sqlite3VdbeCurrentAddr(v));
+          sqlite3VdbeJumpHere(v, iSkipTopN);
       end;
+      if pDest^.eDest = SRT_Mem then
+        pDest^.iSDParm := pDest^.iSdst
+      else if pDest^.eDest = SRT_Set then
+        pDest^.iSDParm2 := 0;  { no Bloom filter for sorted sets }
     end
-    else if (bSort <> 0) and (pDest^.eDest = SRT_Mem) then
+    else if pDest^.eDest = SRT_Output then
     begin
-      { 9.4.divbug.90.007 — pushOntoSorter for SRT_Mem scalar subquery
-        with ORDER BY.  Mirrors the SRT_EphemTab arm above; sort tail
-        below (extended to admit SRT_Mem) re-emits OP_Column from the
-        sorter into pDest^.iSdst on the first sorted row, then the
-        post-tail OP_DecrJumpZero on p^.iLimit short-circuits out of
-        the sort drain after row 1.  Without this, scalar subqueries
-        like `(SELECT x FROM t ORDER BY random() LIMIT 1)` silently
-        dropped the ORDER BY and returned the natural-scan-first row.
-        Port of selectInnerLoop SRT_Mem + sSort arm via pushOntoSorter
-        (select.c:1422..1438 dispatch through select.c:730..870). }
-      regSortBase := pParse^.nMem + 1;
-      Inc(pParse^.nMem, sortNKey + bSeqExtra + nResultCol);
-      for jj := 0 to sortNKey - 1 do
-      begin
-        r1 := sqlite3ExprCodeTarget(pParse,
-                ExprListItems(p^.pOrderBy)[jj].pExpr,
-                regSortBase + jj);
-        if r1 <> regSortBase + jj then
-          sqlite3VdbeAddOp2(v, OP_Copy, r1, regSortBase + jj);
-      end;
-      if bSeqExtra <> 0 then
-      begin
-        regSeq := regSortBase + sortNKey;
-        sqlite3VdbeAddOp2(v, OP_Sequence, iSorterCsr, regSeq);
-      end;
-      for jj := 0 to nResultCol - 1 do
-        sqlite3VdbeAddOp2(v, OP_SCopy, pDest^.iSdst + jj,
-                          regSortBase + sortNKey + bSeqExtra + jj);
-      iSkipTopN := 0;
-      if (bUseSorter = 0) and (p^.iLimit <> 0) then
-      begin
-        if p^.iOffset <> 0 then iLimitTopN := p^.iOffset + 1
-                            else iLimitTopN := p^.iLimit;
-        sqlite3VdbeAddOp2(v, OP_IfNotZero, iLimitTopN,
-                          sqlite3VdbeCurrentAddr(v) + 4);
-        sqlite3VdbeAddOp2(v, OP_Last, iSorterCsr, 0);
-        iSkipTopN := sqlite3VdbeAddOp4Int(v, OP_IdxLE,
-                          iSorterCsr, 0,
-                          regSortBase,
-                          sortNKey);
-        sqlite3VdbeAddOp1(v, OP_Delete, iSorterCsr);
-      end;
-      Inc(pParse^.nMem);
-      regSortRec := pParse^.nMem;
-      sqlite3VdbeAddOp3(v, OP_MakeRecord, regSortBase,
-                        sortNKey + bSeqExtra + nResultCol, regSortRec);
-      if bUseSorter <> 0 then
-        sqlite3VdbeAddOp4Int(v, OP_SorterInsert, iSorterCsr, regSortRec,
-                             regSortBase, nResultCol)
-      else
-        sqlite3VdbeAddOp4Int(v, OP_IdxInsert, iSorterCsr, regSortRec,
-                             regSortBase,
-                             sortNKey + bSeqExtra + nResultCol);
-      if iSkipTopN > 0 then
-      begin
-        { select.c:867..869 — retarget the Top-N IdxLE to labelOBLopt (the
-          ORDER BY LIMIT early-out) when set, else fall through to the next
-          instruction.  This lets a full sorter abandon the rest of an
-          ordered inner scan. }
-        if labelOBLopt <> 0 then
-          sqlite3VdbeChangeP2(v, iSkipTopN, labelOBLopt)
-        else
-          sqlite3VdbeChangeP2(v, iSkipTopN, sqlite3VdbeCurrentAddr(v));
-      end;
-      { selectInnerLoop SRT_Mem + sort (select.c:1427) — `pDest->iSDParm =
-        regResult`.  The result columns were coded into pDest^.iSdst (==
-        regResult here) and re-read into the same registers by the sort
-        tail; point iSDParm at them so the caller (sqlite3CodeSubselect /
-        the outer BeginSubrtn Copy) reads the sorted value rather than the
-        stale NULL it pre-allocated.  Without this, a scalar subquery with
-        both DISTINCT and OFFSET (which forces iSdst<>iSDParm) returned
-        empty — subquery2-7.4. }
-      pDest^.iSDParm := pDest^.iSdst;
-    end
-    else if (bSort <> 0) and (pDest^.eDest = SRT_Set) then
-    begin
-      { pushOntoSorter for SRT_Set (IN (...) RHS) with ORDER BY.  Mirrors
-        the SRT_Mem / SRT_EphemTab arms above.  C selectInnerLoop:1384..1407
-        notes that even though set membership ignores row order, a LIMIT on
-        the subquery makes the ORDER BY significant — so the rows must be
-        sorted and the Top-N cap applied before the surviving rows are
-        IdxInserted into the set cursor by the sort tail below.  Setting
-        pDest^.iSDParm2 := 0 signals that any companion Bloom filter is left
-        unpopulated on this path (select.c:1392).  Without this arm the
-        ORDER BY bail emitted an empty loop body, leaving the IN-set empty
-        so `x IN (SELECT ... ORDER BY ... LIMIT n)` matched nothing
-        (subselect-3.10/4.2/4.3). }
-      regSortBase := pParse^.nMem + 1;
-      Inc(pParse^.nMem, sortNKey + bSeqExtra + nResultCol);
-      for jj := 0 to sortNKey - 1 do
-      begin
-        r1 := sqlite3ExprCodeTarget(pParse,
-                ExprListItems(p^.pOrderBy)[jj].pExpr,
-                regSortBase + jj);
-        if r1 <> regSortBase + jj then
-          sqlite3VdbeAddOp2(v, OP_Copy, r1, regSortBase + jj);
-      end;
-      if bSeqExtra <> 0 then
-      begin
-        regSeq := regSortBase + sortNKey;
-        sqlite3VdbeAddOp2(v, OP_Sequence, iSorterCsr, regSeq);
-      end;
-      for jj := 0 to nResultCol - 1 do
-        sqlite3VdbeAddOp2(v, OP_SCopy, pDest^.iSdst + jj,
-                          regSortBase + sortNKey + bSeqExtra + jj);
-      iSkipTopN := 0;
-      if (bUseSorter = 0) and (p^.iLimit <> 0) then
-      begin
-        if p^.iOffset <> 0 then iLimitTopN := p^.iOffset + 1
-                            else iLimitTopN := p^.iLimit;
-        sqlite3VdbeAddOp2(v, OP_IfNotZero, iLimitTopN,
-                          sqlite3VdbeCurrentAddr(v) + 4);
-        sqlite3VdbeAddOp2(v, OP_Last, iSorterCsr, 0);
-        iSkipTopN := sqlite3VdbeAddOp4Int(v, OP_IdxLE,
-                          iSorterCsr, 0,
-                          regSortBase,
-                          sortNKey);
-        sqlite3VdbeAddOp1(v, OP_Delete, iSorterCsr);
-      end;
-      Inc(pParse^.nMem);
-      regSortRec := pParse^.nMem;
-      sqlite3VdbeAddOp3(v, OP_MakeRecord, regSortBase,
-                        sortNKey + bSeqExtra + nResultCol, regSortRec);
-      if bUseSorter <> 0 then
-        sqlite3VdbeAddOp4Int(v, OP_SorterInsert, iSorterCsr, regSortRec,
-                             regSortBase, nResultCol)
-      else
-        sqlite3VdbeAddOp4Int(v, OP_IdxInsert, iSorterCsr, regSortRec,
-                             regSortBase,
-                             sortNKey + bSeqExtra + nResultCol);
-      if iSkipTopN > 0 then
-      begin
-        { select.c:867..869 — retarget the Top-N IdxLE to labelOBLopt (the
-          ORDER BY LIMIT early-out) when set, else fall through to the next
-          instruction.  This lets a full sorter abandon the rest of an
-          ordered inner scan. }
-        if labelOBLopt <> 0 then
-          sqlite3VdbeChangeP2(v, iSkipTopN, labelOBLopt)
-        else
-          sqlite3VdbeChangeP2(v, iSkipTopN, sqlite3VdbeCurrentAddr(v));
-      end;
-      pDest^.iSDParm2 := 0;
-    end
-    else if (pDest^.eDest = SRT_Output)
-         or ((pDest^.eDest = SRT_Coroutine) and (bSort <> 0)) then
-    begin
-      if bSort <> 0 then
-      begin
-        { pushOntoSorter (select.c:730..870) — minimal slice.
-          OMITREF arm (bSortOmitRef=1): regBase = iSdst - nPrefixReg
-          overlaps the prefix window reserved before iSdst; emit ORDER BY
-          exprs there and MakeRecord(regBase, sortNKey, regOut).  No
-          data section.
-          Non-OMITREF arm: keep the original [orderBy ; resultCols] layout
-          for compatibility with already-passing rows. }
-        if bSortOmitRef <> 0 then
-        begin
-          regSortBase := pDest^.iSdst - nPrefixReg;
-          for jj := 0 to sortNKey - 1 do
-          begin
-            r1 := sqlite3ExprCodeTarget(pParse,
-                    ExprListItems(p^.pOrderBy)[jj].pExpr,
-                    regSortBase + jj);
-            if r1 <> regSortBase + jj then
-              sqlite3VdbeAddOp2(v, OP_Copy, r1, regSortBase + jj);
-          end;
-          Inc(pParse^.nMem);
-          regSortRec := pParse^.nMem;
-          sqlite3VdbeAddOp3(v, OP_MakeRecord, regSortBase,
-                            sortNKey, regSortRec);
-          sqlite3VdbeAddOp4Int(v, OP_SorterInsert, iSorterCsr, regSortRec,
-                               regSortBase, sortNKey);
-        end
-        else
-        begin
-          regSortBase := pParse^.nMem + 1;
-          Inc(pParse^.nMem, sortNKey + bSeqExtra + nResultCol);
-          for jj := 0 to sortNKey - 1 do
-          begin
-            r1 := sqlite3ExprCodeTarget(pParse,
-                    ExprListItems(p^.pOrderBy)[jj].pExpr,
-                    regSortBase + jj);
-            if r1 <> regSortBase + jj then
-              sqlite3VdbeAddOp2(v, OP_Copy, r1, regSortBase + jj);
-          end;
-          { bSeq=1 path (Top-N): emit OP_Sequence between keys and data
-            so duplicate sort-keys remain insertable into the B-tree. }
-          if bSeqExtra <> 0 then
-          begin
-            regSeq := regSortBase + sortNKey;
-            sqlite3VdbeAddOp2(v, OP_Sequence, iSorterCsr, regSeq);
-          end;
-          for jj := 0 to nResultCol - 1 do
-            sqlite3VdbeAddOp2(v, OP_SCopy, pDest^.iSdst + jj,
-                              regSortBase + sortNKey + bSeqExtra + jj);
-          { Top-N gate (select.c pushOntoSorter:832..856).  When LIMIT
-            is set, cap the B-tree at LIMIT+OFFSET entries: when iLimit
-            > 0 there is room (skip the delete); otherwise compare new
-            key against largest (Last+IdxLE) — if new >= largest, jump
-            past IdxInsert; else delete the largest first. }
-          iSkipTopN := 0;
-          if (bUseSorter = 0) and (p^.iLimit <> 0) then
-          begin
-            if p^.iOffset <> 0 then iLimitTopN := p^.iOffset + 1
-                                else iLimitTopN := p^.iLimit;
-            sqlite3VdbeAddOp2(v, OP_IfNotZero, iLimitTopN,
-                              sqlite3VdbeCurrentAddr(v) + 4);
-            sqlite3VdbeAddOp2(v, OP_Last, iSorterCsr, 0);
-            { 9.4.divbug.54 — C pushOntoSorter (select.c:852..853) uses
-              `regBase+nOBSat, nExpr-nOBSat` because the nOBSat>0 arm at
-              select.c:789..831 has already flushed the sorter at every
-              block boundary, leaving only entries that share the first
-              nOBSat key columns.  The Pas port of that block-flush arm
-              is deferred — so feeding `nOBSat>0, nExpr-nOBSat` here lets
-              the Top-N cap compare only the trailing (non-satisfied)
-              keys across block boundaries, which is wrong:  after the
-              first block exhausts the LIMIT+OFFSET budget the second
-              block's trailing-key comparison drops valid rows of the
-              new block (orderby6-1.12..1.14 with `b DESC,a`).  Until
-              the block-flush lands, compare the FULL sort key (which is
-              correct in all cases, only slightly less efficient). }
-            iSkipTopN := sqlite3VdbeAddOp4Int(v, OP_IdxLE,
-                              iSorterCsr, 0,
-                              regSortBase,
-                              sortNKey);
-            sqlite3VdbeAddOp1(v, OP_Delete, iSorterCsr);
-          end;
-          Inc(pParse^.nMem);
-          regSortRec := pParse^.nMem;
-          sqlite3VdbeAddOp3(v, OP_MakeRecord, regSortBase,
-                            sortNKey + bSeqExtra + nResultCol, regSortRec);
-          if bUseSorter <> 0 then
-            sqlite3VdbeAddOp4Int(v, OP_SorterInsert, iSorterCsr, regSortRec,
-                                 regSortBase, nResultCol)
-          else
-            sqlite3VdbeAddOp4Int(v, OP_IdxInsert, iSorterCsr, regSortRec,
-                                 regSortBase,
-                                 sortNKey + bSeqExtra + nResultCol);
-          if iSkipTopN > 0 then
-          begin
-            { select.c:867..869 — retarget to labelOBLopt when set. }
-            if labelOBLopt <> 0 then
-              sqlite3VdbeChangeP2(v, iSkipTopN, labelOBLopt)
-            else
-              sqlite3VdbeChangeP2(v, iSkipTopN, sqlite3VdbeCurrentAddr(v));
-          end;
-        end;
-      end
-      else
-      begin
-        sqlite3VdbeAddOp2(v, OP_ResultRow, pDest^.iSdst, nResultCol);
-        { LIMIT decrement — selectInnerLoop:1522..1525.  Constant-integer
-          LIMIT case only (matched at the gate above); see computeLimitRegisters
-          block earlier in this function. }
-        if (p^.iLimit <> 0) and (not isExists) then
-          sqlite3VdbeAddOp2(v, OP_DecrJumpZero, p^.iLimit, pWInfo^.iBreak);
-      end;
+      sqlite3VdbeAddOp2(v, OP_ResultRow, pDest^.iSdst, nResultCol);
+      if p^.iLimit <> 0 then
+        sqlite3VdbeAddOp2(v, OP_DecrJumpZero, p^.iLimit, pWInfo^.iBreak);
     end
     else if pDest^.eDest = SRT_Mem then
     begin
@@ -40231,14 +39911,7 @@ begin
   {$ENDIF}
   sqlite3WhereEnd(pWInfo);
 
-  { generateSortTail (select.c:1673) — minimal slice for SRT_Output:
-      OpenPseudo iSortTab, regSortOut, nKey+nData
-      SorterSort iSorter -> addrBrk
-      addrLoop: SorterData iSorter, regSortOut, iSortTab
-      for i in 0..nData-1: Column iSortTab, nKey+i, iSdst+i
-      ResultRow iSdst, nData
-      SorterNext iSorter -> addrLoop
-      addrBrk: (no Close — eph cursor freed at Halt) }
+  { generateSortTail (select.c:1673). }
   if bSort <> 0 then
   begin
     { explainTempTable("ORDER BY") — select.c:8905..8907 (and the analogous
@@ -40322,34 +39995,22 @@ begin
     end
     else
       addrSortContinue := 0;
-    { OMITREF readback (select.c:1722..1737) — when bSortOmitRef=1, every
-      result column was tagged with iOrderByCol > 0, meaning it lives in
-      the sorter KEY area at index (iOrderByCol-1).  Read from there
-      instead of from the data area at sortNKey + bSeqExtra + i. }
-    if bSortOmitRef <> 0 then
+    { select.c:1809..1825. Read each key by its 1-based reference and
+      consume the compacted payload from right to left. }
+    jj := nSortField - 1;
+    for i := nResultCol - 1 downto 0 do
     begin
-      pELItm := items;
-      for i := 0 to nResultCol - 1 do
-        sqlite3VdbeAddOp3(v, OP_Column, iSortTab,
-                          i32(pELItm[i].u.x.iOrderByCol) - 1,
-                          pDest^.iSdst + i);
-    end
-    else
-      for i := 0 to nResultCol - 1 do
-        sqlite3VdbeAddOp3(v, OP_Column, iSortTab,
-                          sortNKey + bSeqExtra + i,
-                          pDest^.iSdst + i);
-    if pDest^.eDest = SRT_EphemTab then
-    begin
-      r1 := sqlite3GetTempReg(pParse);
-      r2 := sqlite3GetTempReg(pParse);
-      sqlite3VdbeAddOp3(v, OP_MakeRecord, pDest^.iSdst, nResultCol, r1);
-      sqlite3VdbeAddOp2(v, OP_NewRowid, pDest^.iSDParm, r2);
-      sqlite3VdbeAddOp3(v, OP_Insert, pDest^.iSDParm, r1, r2);
-      sqlite3VdbeChangeP5(v, OPFLAG_APPEND);
-      sqlite3ReleaseTempReg(pParse, r2);
-      sqlite3ReleaseTempReg(pParse, r1);
-    end
+      jOBC := items[i].u.x.iOrderByCol;
+      if jOBC > 0 then
+        sqlite3VdbeAddOp3(v, OP_Column, iSortTab, jOBC - 1, pDest^.iSdst + i)
+      else
+      begin
+        sqlite3VdbeAddOp3(v, OP_Column, iSortTab, jj, pDest^.iSdst + i);
+        Dec(jj);
+      end;
+    end;
+    if pDest^.eDest in [SRT_EphemTab, SRT_Table] then
+      EmitTableRow(nResultCol)
     else if pDest^.eDest = SRT_Coroutine then
       sqlite3VdbeAddOp1(v, OP_Yield, pDest^.iSDParm)
     else if pDest^.eDest = SRT_Set then
