@@ -26529,7 +26529,6 @@ begin
       end;
       ljNullRowFixup(pPrs, v, pWInfo, pLevel);
     end;
-    sqlite3VdbeResolveLabel(v, pWInfo^.iBreak);
 
     { where.c:7732..7748 — RIGHT JOIN unmatched-rows pass.  After all
       level-bodies are closed, walk forward and emit
@@ -26546,6 +26545,9 @@ begin
           sqlite3WhereRightJoinLoop(pWInfo, i, pLevel);
       end;
     end;
+    { where.c:7892 — LIMIT and constant-false WHERE terms must skip
+      every unmatched-row scan, even when no cursors were opened. }
+    sqlite3VdbeResolveLabel(v, pWInfo^.iBreak);
   end;
 
   pPrs^.nQueryLoop := i16(pWInfo^.savedNQueryLoop);

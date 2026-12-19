@@ -37,6 +37,7 @@ uses
 
 const
   FailingSource = '(SELECT abs(-9223372036854775808) AS n FROM t LIMIT 2)';
+  CountingSource = '(SELECT call_number(a) AS n FROM t LIMIT 2)';
   RepeatedAggregate =
     'SELECT (SELECT sum(n) FROM (SELECT call_number(a) AS n FROM t LIMIT 2) ' +
     'WHERE n>=o.a) FROM t o WHERE o.a<=2 ORDER BY o.a';
@@ -178,6 +179,35 @@ begin
   RjExpect(db, 'two aggregates share a materialised CTE',
     'WITH c AS MATERIALIZED (SELECT call_number(a) AS n FROM t LIMIT 2) ' +
     'SELECT (SELECT max(n) FROM c), (SELECT min(n) FROM c)', '2|1', failures);
+
+  { A WHERE break must skip every RIGHT/FULL JOIN unmatched-row scan.
+    LIMIT 0 can take that branch before any join cursor is open. }
+  RcRunDdl(db, 'CREATE TABLE u(z)');
+  RcRunDdl(db, 'DELETE FROM x');
+  calls := 0;
+  RjExpect(db, 'LIMIT 0 skips the right source',
+    'SELECT n FROM u RIGHT JOIN ' + CountingSource + ' ON n=z LIMIT 0',
+    '', failures);
+  RjExpect(db, 'computed LIMIT 0 skips both sides of a FULL JOIN',
+    'INSERT INTO x SELECT n FROM ' + CountingSource +
+    ' FULL JOIN t ON n=a LIMIT (SELECT 0)', '', failures);
+  RjExpect(db, 'false WHERE skips the unmatched CTE rows',
+    'WITH c AS MATERIALIZED ' + CountingSource +
+    ' SELECT n FROM u FULL JOIN c ON n=z WHERE 0', '', failures);
+  RjExpect(db, 'skipped joins made no calls or writes',
+    'SELECT call_number(0), (SELECT count(*) FROM x)', '1|0', failures);
+  RjExpect(db, 'LIMIT 1 stops after the first unmatched right row',
+    'SELECT z,a FROM u RIGHT JOIN t ON z=a LIMIT 1', 'NULL|1', failures);
+  RcRunDdl(db, 'INSERT INTO u VALUES(1)');
+  RjExpect(db, 'LIMIT 1 stops after the first unmatched left row',
+    'SELECT a,z FROM t FULL JOIN u ON z=a+1 LIMIT 1', '1|NULL', failures);
+  RjExpect(db, 'LIMIT 1 stops an INSERT after the first match',
+    'INSERT INTO x SELECT a FROM u FULL JOIN t ON z=a LIMIT 1', '', failures);
+  RjExpect(db, 'no unmatched rows were inserted',
+    'SELECT a FROM x', '1', failures);
+  RjExpect(db, 'LIMIT 1 exits both RIGHT JOIN scans',
+    'SELECT z,l.a,r.a FROM u RIGHT JOIN t l ON z=l.a ' +
+    'RIGHT JOIN t r ON l.a=r.a LIMIT 1', '1|1|1', failures);
 
   sqlite3_close(db);
 
