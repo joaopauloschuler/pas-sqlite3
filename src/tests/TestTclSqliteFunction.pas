@@ -22,7 +22,7 @@ program TestTclSqliteFunction;
        db1 eval {select tcl_det(7)} -> "49"  (just confirms the
        flag parser accepts -deterministic; we don't probe the
        function-flags bitmask explicitly).
-    7. Check test_error messages and test_frombind masks.
+    7. Check test_auxdata lifetimes, test_error messages and test_frombind masks.
     8. db1 close.  Halt(0).
 }
 
@@ -126,6 +126,21 @@ begin
   if rc <> TCL_OK then Die('register tcl_det rc=' + IntToStr(rc) + ' err=' + sRes);
   Writeln('PASS: db1 function tcl_det -deterministic registered');
   ExpectOk('db1 eval {select tcl_det(7)}', '49', 'tcl_det(7)');
+
+  { func.test 13. Different opcodes have independent argument masks.
+    Executing the cached statement again starts with empty caches. }
+  ExpectOk('db1 eval {CREATE TABLE q(x); INSERT INTO q VALUES(7),(9)}',
+    '', 'auxdata fixture');
+  ExpectOk('set v one; set query {SELECT test_auxdata($v,x),test_auxdata(x,2) FROM q}; ' +
+    'db1 eval $query', '{0 0} {0 0} {1 0} {0 1}', 'two auxdata masks');
+  ExpectOk('set v two; db1 eval $query', '{0 0} {0 0} {1 0} {0 1}',
+    'auxdata after rebinding cached statement');
+  ExpectOk('db1 eval "SELECT substr(test_auxdata([join [lrepeat 33 1] ,]),-5) FROM q"',
+    '{0 0 0} {1 1 0}', 'keep constant bit 31 and discard argument index 32');
+  ExpectOk('db1 eval {SELECT typeof(test_auxdata()),hex(test_auxdata(1,NULL,x)) FROM q}',
+    'null 3020000030 null 3120000030', 'empty and NULL auxdata arguments');
+  ExpectOk('load_static_extension db1 regexp; ' +
+    'db1 eval {SELECT regexp(x,''7'') FROM q}', '1 0', 'regexp with changing pattern');
 
   { func.test 15.1–4. A NULL message formats as empty text. }
   ExpectOk('list [catch {db1 eval {SELECT test_error(NULL)}} msg] $msg [db1 errorcode]',

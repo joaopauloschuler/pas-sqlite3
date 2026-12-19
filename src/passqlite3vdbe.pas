@@ -775,7 +775,8 @@ type
   { -----------------------------------------------------------------------
     TAuxData — per-invocation auxiliary data for SQL functions.
     vdbeInt.h struct AuxData.
-    Linked list headed at Vdbe.pAuxData; freed when VM is reset.
+    Linked list headed at Vdbe.pAuxData. Constant arguments and shared
+    entries with negative keys survive until the VM halts.
     ----------------------------------------------------------------------- }
 
   TAuxData = record
@@ -4910,6 +4911,10 @@ begin
     end;
   end;
 
+  { vdbeaux.c:2855. A reset at SQLITE_ROW also halts the VM. }
+  if v^.pAuxData <> nil then
+    sqlite3VdbeDeleteAuxData(db, @v^.pAuxData, -1, 0);
+
   if (v^.vdbeFlags and VDBF_IsReader) <> 0 then begin
     eStatementOp   := 0;
     sqlite3VdbeEnter(v);
@@ -5143,19 +5148,25 @@ begin
   Result := rc;
 end;
 
-{ --- AuxData cleanup --- }
+{ vdbeaux.c:3706. A negative iOp clears the whole list. After a scalar
+  call, drop just that opcode's arguments without a constant bit in P1. }
 
 procedure sqlite3VdbeDeleteAuxData(db: Psqlite3; pp: PPAuxData; iOp, mask: i32);
 var
   pAux: PAuxData;
 begin
-  pAux := pp^;
-  while pAux <> nil do begin
-    pp^   := pAux^.pNextAux;
-    if pAux^.xDeleteAux <> nil then
-      pAux^.xDeleteAux(pAux^.pAux);
-    sqlite3DbFree(db, pAux);
+  while pp^ <> nil do begin
     pAux := pp^;
+    if (iOp < 0) or
+       ((pAux^.iAuxOp = iOp) and (pAux^.iAuxArg >= 0) and
+        ((pAux^.iAuxArg > 31) or
+         ((u32(mask) and (u32(1) shl pAux^.iAuxArg)) = 0))) then begin
+      if Assigned(pAux^.xDeleteAux) then
+        pAux^.xDeleteAux(pAux^.pAux);
+      pp^ := pAux^.pNextAux;
+      sqlite3DbFree(db, pAux);
+    end else
+      pp := @pAux^.pNextAux;
   end;
 end;
 
@@ -12228,6 +12239,9 @@ begin
           sqlite3VdbeError(v, zErr);
           rc := pCtxAgg^.isError;
         end;
+        { vdbe.c:8882–8889. Setting new auxdata marks isError = -1.
+          A positive callback error also needs cleanup before abort. }
+        sqlite3VdbeDeleteAuxData(db, @v^.pAuxData, pCtxAgg^.iOp, pOp^.p1);
         pCtxAgg^.isError := 0;
         if rc <> 0 then goto abort_due_to_error;
       end;

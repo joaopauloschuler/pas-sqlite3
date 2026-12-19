@@ -9,6 +9,7 @@
     * randstr               — randStr            (test_func.c:40)
     * test_destructor       — test_destructor     (test_func.c:91)
     * test_destructor_count — test_destructor_count (test_func.c:139)
+    * test_auxdata          — test_auxdata        (test_func.c:184)
     * test_error            — test_error          (test_func.c:212)
     * test_counter          — counterFunc         (test_func.c:233)
     * test_isolation        — test_isolation      (test_func.c:268)
@@ -35,8 +36,8 @@
   sqlite3VdbeSerialTypeLen + sqlite3GetVarint, all exported from the
   engine (passqlite3vdbe / passqlite3util).
 
-  Not ported: test_destructor16, test_auxdata,
-  install_fts3_rank_function.  test_getsubtype/test_setsubtype ported
+  Not ported: test_destructor16, install_fts3_rank_function.
+  test_getsubtype/test_setsubtype ported
   (task 6.40.8).
   Md5_Register is registered as an auto-extension elsewhere is N/A here.
 
@@ -176,6 +177,41 @@ begin
   sqlite3_aggregate_context(context, 2048);
   sqlite3_result_text(context, sqlite3_errmsg(PTsqlite3(db)), -1,
     SQLITE_TRANSIENT);
+end;
+
+{ test_func.c:184–215. Report cache hits, then replace each non-NULL
+  argument's cached copy. NULL arguments leave zero bytes in the result. }
+procedure test_auxdata(context: Psqlite3_context; argc: cint;
+  argv: PPsqlite3_value); cdecl;
+var
+  zRet, z, zAux: PAnsiChar;
+  i, n: cint;
+begin
+  zRet := testContextMalloc(context, 2 * argc);
+  if zRet = nil then Exit;
+  FillChar(zRet^, 2 * argc, 0);
+  for i := 0 to argc - 1 do
+  begin
+    z := sqlite3_value_text(argv[i]);
+    if z = nil then Continue;
+    zAux := sqlite3_get_auxdata(context, i);
+    if zAux <> nil then
+    begin
+      zRet[2*i] := '1';
+      Assert(StrComp(zAux, z) = 0);
+    end
+    else
+      zRet[2*i] := '0';
+    n := StrLen(z) + 1;
+    zAux := testContextMalloc(context, n);
+    if zAux <> nil then
+    begin
+      Move(z^, zAux^, n);
+      sqlite3_set_auxdata(context, i, zAux, @testFreeXDel);
+    end;
+    zRet[2*i+1] := ' ';
+  end;
+  sqlite3_result_text(context, zRet, 2 * argc - 1, @testFreeXDel);
 end;
 
 { test_func.c:212 test_error — return arg[0] as the error message; if a
@@ -563,7 +599,7 @@ type
 function registerTestFunctions(db: PTsqlite3; pzErrMsg: PPAnsiChar;
   pThunk: Pointer): cint; cdecl;
 const
-  aFuncs: array[0..15] of TTestFuncDef = (
+  aFuncs: array[0..16] of TTestFuncDef = (
     (zName: 'randstr';               nArg: 2;
        eTextRep: SQLITE_UTF8; xFunc: @randStr),
     (zName: 'hex_to_utf16be';         nArg: 1;
@@ -574,6 +610,8 @@ const
        eTextRep: SQLITE_UTF8; xFunc: @test_destructor),
     (zName: 'test_destructor_count';  nArg: 0;
        eTextRep: SQLITE_UTF8; xFunc: @test_destructor_count),
+    (zName: 'test_auxdata';           nArg: -1;
+       eTextRep: SQLITE_UTF8; xFunc: @test_auxdata),
     (zName: 'test_error';             nArg: 1;
        eTextRep: SQLITE_UTF8; xFunc: @test_error),
     (zName: 'test_error';             nArg: 2;

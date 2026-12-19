@@ -148,6 +148,76 @@ begin
   sqlite3_finalize(stmt);
 end;
 
+var
+  auxDeleted: AnsiString;
+
+procedure AuxDestroy(p: Pointer); cdecl;
+begin
+  auxDeleted := auxDeleted + PAnsiChar(p)^;
+end;
+
+{ Argument 0 is constant, argument 1 varies by row. A negative key is
+  shared by both calls in the statement, as used by stmtrand and JSON. }
+procedure AuxProbe(ctx: Psqlite3_context; argc: i32; argv: PPMem); cdecl;
+var
+  hits: i32;
+begin
+  hits := 0;
+  if sqlite3_get_auxdata(ctx, 0) <> nil then hits := hits or 1;
+  if sqlite3_get_auxdata(ctx, 1) <> nil then hits := hits or 2;
+  if sqlite3_get_auxdata(ctx, -10) <> nil then hits := hits or 4
+  else sqlite3_set_auxdata(ctx, -10, PAnsiChar('S'), @AuxDestroy);
+  sqlite3_set_auxdata(ctx, 1, PAnsiChar('D'), @AuxDestroy);
+  sqlite3_set_auxdata(ctx, 0, PAnsiChar('C'), @AuxDestroy);
+  if sqlite3_value_int(argv[0]) < 0 then
+    sqlite3_result_error(ctx, 'aux error', -1)
+  else
+    sqlite3_result_int(ctx, hits);
+end;
+
+procedure TestAuxData(db: PTsqlite3);
+const
+  sql = 'WITH q(x) AS (VALUES(7),(9)) SELECT aux_probe(?1,x),aux_probe(2,x) FROM q';
+var
+  stmt: PVdbe;
+  rc: i32;
+
+  procedure CheckRow(first, second: i32; const deleted: AnsiString);
+  begin
+    ExpectEq(sqlite3_step(stmt), SQLITE_ROW, 'auxdata row');
+    ExpectEq(sqlite3_column_int(stmt, 0), first, 'first opcode cache hits');
+    ExpectEq(sqlite3_column_int(stmt, 1), second, 'second opcode cache hits');
+    Expect(auxDeleted = deleted, 'destructors before row returned: ' + deleted);
+    auxDeleted := '';
+  end;
+
+begin
+  ExpectEq(sqlite3_create_function(db, 'aux_probe', 2, SQLITE_UTF8, nil,
+    @AuxProbe, nil, nil), SQLITE_OK, 'register auxdata probe');
+  rc := sqlite3_prepare_v2(db, sql, -1, @stmt, nil);
+  ExpectEq(rc, SQLITE_OK, 'prepare auxdata probe');
+  if rc <> SQLITE_OK then Exit;
+  auxDeleted := '';
+  ExpectEq(sqlite3_bind_int(stmt, 1, 1), SQLITE_OK, 'bind constant');
+  CheckRow(0, 4, 'DD');
+  CheckRow(5, 5, 'CDCD');  { Each replacement destroys the old constant. }
+  ExpectEq(sqlite3_step(stmt), SQLITE_DONE, 'finish auxdata probe');
+  Expect(auxDeleted = 'CCS', 'halt frees both constants and the shared value');
+  ExpectEq(sqlite3_reset(stmt), SQLITE_OK, 'reset after DONE');
+  auxDeleted := '';
+  CheckRow(0, 4, 'DD');
+  ExpectEq(sqlite3_reset(stmt), SQLITE_OK, 'reset at ROW');
+  Expect(auxDeleted = 'CCS', 'early reset releases remaining auxdata');
+  auxDeleted := '';
+  ExpectEq(sqlite3_bind_int(stmt, 1, -1), SQLITE_OK, 'bind error case');
+  ExpectEq(sqlite3_step(stmt), SQLITE_ERROR, 'auxdata callback error');
+  Expect(AnsiString(sqlite3_errmsg(db)) = 'aux error', 'preserve callback error');
+  Expect(auxDeleted = 'DCS', 'discard dynamic argument before error halt');
+  ExpectEq(sqlite3_reset(stmt), SQLITE_ERROR, 'reset after callback error');
+  ExpectEq(sqlite3_finalize(stmt), SQLITE_OK, 'finalize auxdata probe');
+  Expect(auxDeleted = 'DCS', 'reset and finalize do not repeat destructors');
+end;
+
 procedure TestLikelihood(db: PTsqlite3);
 const
   badProbability = 'second argument to likelihood() must be a constant between 0.0 and 1.0';
@@ -345,6 +415,7 @@ begin
   ExpectEq(rc, SQLITE_MISUSE, 'T3 create_function bad nArg');
 
   TestFunctionArgs(db);
+  TestAuxData(db);
   TestLikelihood(db);
   TestQuoteReal(db);
 {$ifndef SQLITE_UNTESTABLE}
