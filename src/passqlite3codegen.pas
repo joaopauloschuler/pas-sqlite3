@@ -31215,6 +31215,11 @@ begin
   end;
 end;
 
+{ When a fixed CTE width is already invalid, complete expansion but
+  do not resolve nested result expressions (select.c:5793..5831). }
+procedure expandSelect(pParse: PParse; pSelect: PSelect;
+  pOuterNC: PNameContext; expandOnly: Boolean); forward;
+
 { select.c:5670 — resolveFromTermToCte.  Match pFrom against an in-scope
   CTE; on match, attach pCt^.pSelect as a subquery of pFrom and synthesise
   the ephemeral Table* for column-resolution.  Returns 0 on no match,
@@ -31222,7 +31227,7 @@ end;
   parse error if SF_Compound is detected on the CTE body so the caller
   surfaces a graceful failure rather than silently producing wrong rows. }
 function resolveFromTermToCte(pParse: PParse; pFrom: PSrcItem;
-  pOuterNC: PNameContext): i32;
+  pOuterNC: PNameContext; expandOnly: Boolean): i32;
 var
   pCt:   PCte;
   pWthC: Pointer;
@@ -31402,7 +31407,7 @@ begin
       pCt^.zCteErr := PAnsiChar('circular reference: %s');
       Assert(pRecTerm^.pWith = nil);
       pRecTerm^.pWith := pSel^.pWith;
-      sqlite3SelectExpand(pParse, pRecTerm, pOuterNC);
+      expandSelect(pParse, pRecTerm, pOuterNC, expandOnly);
       pRecTerm^.pWith := nil;
       pCt^.zCteErr := nil;
       pParse^.pWith := pSavedWith;
@@ -31423,10 +31428,9 @@ begin
     CTEs visible where this CTE was DEFINED, then restore the use-site With. }
   pSavedWith := pParse^.pWith;
   pParse^.pWith := PWith(pWthC);
-  { Only the recursive path still resolves the entire compound in one
-    pass. Check an explicit width early there. Other CTEs must look up
-    their FROM sources before checking the width (select.c:5810..5831). }
-  if ((pSel^.selFlags and SF_Recursive) <> 0) and (pCt^.pCols <> nil) then
+  { select.c:5796..5831. A fixed width mismatch precedes resolution
+    errors, but only after expansion has checked the setup sources. }
+  if pCt^.pCols <> nil then
   begin
     pLeft := pSel;
     while pLeft^.pPrior <> nil do pLeft := pLeft^.pPrior;
@@ -31446,12 +31450,20 @@ begin
        and (not leftHasStar)
        and (pLeft^.pEList^.nExpr <> pCt^.pCols^.nExpr) then
     begin
-      zMsg := sqlite3MPrintf(db,
-        'table %s has %d values for %d columns',
-        [pCt^.zName, pLeft^.pEList^.nExpr, pCt^.pCols^.nExpr]);
-      if zMsg <> nil then begin
-        sqlite3ErrorMsg(pParse, zMsg);
-        sqlite3DbFree(db, zMsg);
+      { pRecTerm is the entire body for a nonrecursive CTE. For a
+        recursive CTE, expand only its setup terms under the same WITH. }
+      if pRecTerm <> pSel then pRecTerm^.pWith := pSel^.pWith;
+      expandSelect(pParse, pRecTerm, pOuterNC, True);
+      if pRecTerm <> pSel then pRecTerm^.pWith := nil;
+      if (pParse^.nErr = 0) and (db^.mallocFailed = 0) then
+      begin
+        zMsg := sqlite3MPrintf(db,
+          'table %s has %d values for %d columns',
+          [pCt^.zName, pLeft^.pEList^.nExpr, pCt^.pCols^.nExpr]);
+        if zMsg <> nil then begin
+          sqlite3ErrorMsg(pParse, zMsg);
+          sqlite3DbFree(db, zMsg);
+        end;
       end;
       pParse^.pWith := pSavedWith;
       pCt^.zCteErr := nil;
@@ -31464,7 +31476,7 @@ begin
     { select.c:5810..5831. Infer names from the expanded leftmost
       result list while its original identifier tokens are still intact. }
     if (pSel^.selFlags and SF_HasTypeInfo) = 0 then
-      sqlite3SelectExpand(pParse, pSel, pOuterNC);
+      expandSelect(pParse, pSel, pOuterNC, expandOnly);
     if (pParse^.nErr <> 0) or (db^.mallocFailed <> 0) then
     begin
       pParse^.pWith := pSavedWith;
@@ -31497,7 +31509,10 @@ begin
        and cteRecursiveArmsHaveExtraRef(pSel, pRecTerm, pCt^.zName) then
       pCt^.zCteErr := PAnsiChar('multiple recursive references: %s');
 
-    sqlite3SelectPrep(pParse, pSel, pOuterNC);
+    if expandOnly then
+      expandSelect(pParse, pSel, pOuterNC, True)
+    else
+      sqlite3SelectPrep(pParse, pSel, pOuterNC);
     { A self-reference bound during the prep trips zCteErr (the pre-classified
       message).  Defer the bail to AFTER the column-count check below so a
       wrong-width anchor whose expand also raised "no tables specified"
@@ -31524,7 +31539,7 @@ begin
   { select.c:5831. Recursive arms already have their column list. }
   if (pParse^.nErr = 0) and (pTab^.nCol = 0) then
     sqlite3ColumnsFromExprList(pParse, pEList, @pTab^.nCol, @pTab^.aCol);
-  if (pSel^.selFlags and SF_Recursive) = 0 then
+  if not expandOnly and ((pSel^.selFlags and SF_Recursive) = 0) then
     finishSelectPrep(pParse, pSel, pOuterNC);
   pParse^.pWith := pSavedWith;
   pCt^.zCteErr := nil;
@@ -31749,10 +31764,20 @@ begin
   Result := WRC_Continue;
 end;
 
+{ Normally the resolver visits expression subqueries. When stopping
+  after expansion, check their sources here too (walker.c:133..152). }
+function expandExprSubquery(pWalker: PWalker; pSel: PSelect): i32; cdecl;
+begin
+  expandSelect(pWalker^.pParse, pSel, pWalker^.u.pNC, True);
+  if pWalker^.pParse^.nErr <> 0 then Exit(WRC_Abort);
+  Result := WRC_Prune;
+end;
+
 { Iterative equivalent of selectExpander for the terms of a compound. }
 procedure expandSelectTerms(pParse: PParse; pSelect: PSelect;
-  pOuterNC: PNameContext);
+  pOuterNC: PNameContext; expandOnly: Boolean);
 var
+  w:        TWalker;
   pSrc:     PSrcList;
   pItem:    PSrcItem;
   base:     PSrcItem;
@@ -31841,7 +31866,7 @@ begin
           if pItem^.zName <> nil then
             pParse^.zAuthContext := pItem^.zName;
           if (pSubSel^.selFlags and SF_HasTypeInfo) = 0 then
-            sqlite3SelectExpand(pParse, pSubSel, pOuterNC);
+            expandSelect(pParse, pSubSel, pOuterNC, expandOnly);
           if (pParse^.nErr <> 0) or (db^.mallocFailed <> 0)
              or ((pItem^.pSTab = nil) and
                  (sqlite3ExpandSubquery(pParse, pItem) <> SQLITE_OK)) then
@@ -31849,7 +31874,7 @@ begin
             pParse^.zAuthContext := zSavedAuthCtx;
             Exit;
           end;
-          if (pSubSel^.selFlags and SF_HasTypeInfo) = 0 then
+          if not expandOnly and ((pSubSel^.selFlags and SF_HasTypeInfo) = 0) then
           begin
             { resolve.c:1898..1908,2021..2028. Move ORDER BY onto the
               converted compound only during resolution, after expansion
@@ -31912,7 +31937,7 @@ begin
           lookup.  rcCte=1 means the SrcItem was rewritten into a
           subquery FROM-item carrying the CTE body; recurse into the
           subquery branch above by jumping back to start of iteration. }
-        rcCte := resolveFromTermToCte(pParse, pItem, pOuterNC);
+        rcCte := resolveFromTermToCte(pParse, pItem, pOuterNC, expandOnly);
         if rcCte > 1 then Exit;
         if rcCte = 1 then
         begin
@@ -32373,6 +32398,21 @@ begin
     end;
   end;
 
+  if expandOnly and (pParse^.nErr = 0) and (db^.mallocFailed = 0) then
+  begin
+    FillChar(w, SizeOf(w), 0);
+    w.pParse := pParse;
+    w.u.pNC := pOuterNC;
+    w.xExprCallback := @sqlite3ExprWalkNoop;
+    w.xSelectCallback := @expandExprSubquery;
+    w.xSelectCallback2 := @sqlite3WalkWinDefnDummyCallback;
+    pCur := pSelect;
+    while pCur <> nil do
+    begin
+      if sqlite3WalkSelectExpr(@w, pCur) = WRC_Abort then Exit;
+      pCur := pCur^.pPrior;
+    end;
+  end;
   {$IFDEF SQLITE_DEBUG}
   { 10.1.42.a.2 — TREETRACE(0x8) "After result-set wildcard expansion"
     (select.c:6337..6341).  Lands at the tail of the star-expansion
@@ -32389,8 +32429,8 @@ end;
   FROM subqueries. Pair its push with the leftmost term's pop directly,
   even on an early return from expandSelectTerms. A separate walk with
   xSelectCallback=nil never invokes xSelectCallback2 (walker.c:205). }
-procedure sqlite3SelectExpand(pParse: PParse; pSelect: PSelect;
-  pOuterNC: PNameContext);
+procedure expandSelect(pParse: PParse; pSelect: PSelect;
+  pOuterNC: PNameContext; expandOnly: Boolean);
 var
   w: TWalker;
   pLeft: PSelect;
@@ -32410,14 +32450,20 @@ begin
   if (pSelect^.pWith <> nil) and (pParse^.nErr = 0) then
   begin
     sqlite3WithPush(pParse, pSelect^.pWith, 0);
-    expandSelectTerms(pParse, pSelect, pOuterNC);
+    expandSelectTerms(pParse, pSelect, pOuterNC, expandOnly);
     pLeft := pSelect;
     while pLeft^.pPrior <> nil do pLeft := pLeft^.pPrior;
     sqlite3SelectPopWith(@w, pLeft);
   end
   else
-    expandSelectTerms(pParse, pSelect, pOuterNC);
+    expandSelectTerms(pParse, pSelect, pOuterNC, expandOnly);
   if pOuterNC <> nil then Dec(pOuterNC^.nNestedSelect);
+end;
+
+procedure sqlite3SelectExpand(pParse: PParse; pSelect: PSelect;
+  pOuterNC: PNameContext);
+begin
+  expandSelect(pParse, pSelect, pOuterNC, False);
 end;
 
 { selectAddSubqueryTypeInfo — fill datatype/affinity/coll on FROM-clause

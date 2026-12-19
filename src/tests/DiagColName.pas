@@ -124,6 +124,17 @@ begin
   Probe('WITH x AS (SELECT s.missing FROM sheep s) SELECT * FROM x', SQLITE_ERROR);
   Probe('WITH x(a) AS (SELECT missing,* FROM sheep) SELECT * FROM x', SQLITE_ERROR);
   Probe('WITH x(a) AS (SELECT missing,col FROM nosuch) SELECT * FROM x', SQLITE_ERROR);
+  { select.c:5796..5831. Check FROM sources, then width, then names. }
+  Probe('WITH x(a) AS (SELECT 1,2 FROM (SELECT missing)) SELECT * FROM x', SQLITE_ERROR);
+  Probe('WITH x(a) AS (SELECT 1,2 FROM (SELECT * FROM nosuch)) SELECT * FROM x', SQLITE_ERROR);
+  Probe('WITH x(a) AS (SELECT 1,2 FROM (SELECT missing) JOIN nosuch) SELECT * FROM x', SQLITE_ERROR);
+  Probe('WITH x(a) AS (SELECT 1,2 WHERE EXISTS(SELECT 1 FROM nosuch)) SELECT * FROM x', SQLITE_ERROR);
+  Probe('WITH v AS (SELECT missing), x(a) AS (SELECT 1,2 FROM v UNION ALL SELECT 1) ' +
+        'SELECT * FROM x', SQLITE_ERROR);
+  Probe('WITH RECURSIVE x(a) AS (SELECT 1,2 FROM nosuch UNION ALL SELECT 1 FROM x) ' +
+        'SELECT * FROM x', SQLITE_ERROR);
+  Probe('WITH RECURSIVE x(a) AS (SELECT 1,2 UNION ALL SELECT 1 FROM x JOIN nosuch) ' +
+        'SELECT * FROM x', SQLITE_ERROR);
 
   Setup('PRAGMA short_column_names=OFF');
   Probe('SELECT * FROM (SELECT s."address.city", s.nAMe FROM sheep s)');
