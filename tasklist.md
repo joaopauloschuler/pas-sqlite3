@@ -634,9 +634,9 @@ regressions without human triage.
       - [X] **9.4.8.f.2.g** `hex()`, `quote()` and `unistr_quote()` use one byte per hex pair (func.c:1120,1349).
     - [ ] **9.4.8.f.3** sweep shard 3/5 — rows 93–138
       - [X] **9.4.8.f.3.a** Local columns take precedence over RETURNING references (`returning1` 20–21, resolve.c:522).
-      - [X] **9.4.8.f.3.b** `affinity(X)` reads the type without evaluating X (`returning1` strict, expr.c:4666–4681).
+      - [X] **9.4.8.f.3.b** `affinity(X)` reads affinity without evaluating X (`returning1` strict, expr.c:4666–4681).
       - [ ] **9.4.8.f.3.c** Additional RETURNING probes match C results but EXPLAIN still differs for a scalar `count(*)` (aggregate scan vs OP_Count), a correlated CTE (materialization) and multi-row INSERT (VALUES staging and register numbers).
-      - [X] **9.4.8.f.3.d** Materialised subqueries share SELECT’s LIMIT and OFFSET (`selectB` strict, select.c:8245).
+      - [X] **9.4.8.f.3.d** Materialised subqueries use SELECT’s LIMIT/OFFSET loop (`selectB` strict, select.c:8245).
       - [X] **9.4.8.f.3.e** Without FROM, OFFSET follows WHERE and leaves skipped scalars NULL (select.c:1169).
       - [X] **9.4.8.f.3.f** The WHERE loop fills FROM sources after LIMIT and independent filters (where.c:7439–7452).
       - [X] **9.4.8.f.3.g** LIMIT can skip unmatched RIGHT and FULL JOIN scans (where.c:7746,7892).
@@ -1042,7 +1042,7 @@ regressions without human triage.
   - [X] **9.4.divbug.92.008** `with1-22.1`
   - [X] **9.4.divbug.92.009** `with5` passes recursive CTE ordering case 310 (fcc4d3c, **9.4.port.coroutine-from**).
 - [X] **9.4.divbug.93** Fixed `bin/passqlite3` parsing, dot commands, imports and QRF output (9.4.divbug.98).
-  - [X] **9.4.divbug.93.a** `.import` resolves outer FROM columns before aliases (`shell5`, resolve.c:445–620,658–698).
+  - [X] **9.4.divbug.93.a** Outer FROM columns precede aliases in `.import` SQL (`shell5`, resolve.c:445–620,658–698).
   - [X] **9.4.divbug.93.b** `shellB` and `fpconv1` pass with libc conversion and the MATERIALIZED fence (select.c:7782).
 - [ ] **9.4.divbug.94** 240 s watchdog timeouts, 0 subtests, formerly cited to closed buckets — sort4 (ex-63), e_fkey (ex-38), e_walauto (ex-87), fuzz (ex-89).  Timeout class: root-cause per-test slowness or raise the per-test budget knob before re-tagging.
   - [X] **9.4.divbug.94.e_walauto** Fixed WAL autocheckpoint signs and commands and enabled Tcl-only `SQLITE_NO_SYNC`.
@@ -1065,7 +1065,7 @@ regressions without human triage.
   - [X] **9.4.divbug.97.e** Window subqueries validate HAVING before inheriting `SF_Aggregate` (window.c:797–805).
   - [X] **9.4.divbug.97.f** `INSERT INTO dst SELECT max(1) OVER () UNION ALL SELECT 2` stores 1 and 2 (insert.c:953).
 - [X] **9.4.divbug.98** `recover` and `avfs` use `bin/passqlite3` via `TESTFIXTURE_HOME`. `sqldiff1` needs `sqldiff`.
-- [X] **9.4.divbug.99** `soak -timeout 1` passes (300 s). `sqlthread` is unported and `fuzz` times out (9.4.divbug.94).
+- [X] **9.4.divbug.99** `soak -timeout 1` passes (300 s cap). `sqlthread` is unported. `fuzz` times out (9.4.divbug.94).
 - [X] **9.4.divbug.100** WAL recovery passes under the `walcrash` (1,200 s) and `walcrash3` (7,200 s) watchdogs.
 
 ---
