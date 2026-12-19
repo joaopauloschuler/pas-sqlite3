@@ -44552,6 +44552,12 @@ begin
           ipkColumn := i;
           { assert( withoutRowid = 0 ) }
         end;
+        if (pTab^.aCol[j].colFlags and COLFLAG_GENERATED) <> 0 then
+        begin
+          sqlite3ErrorMsgArgs(pParse, 'cannot INSERT into generated column "%s"',
+            [pTab^.aCol[j].zCnName]);
+          goto insert_cleanup;
+        end;
       end
       else if (sqlite3IsRowid(pIdItems[i].zName) <> 0) and (withoutRowid = 0) then
       begin

@@ -35,6 +35,11 @@ const
   ReadAudit = 'SELECT stage,id,typeof(id),x,typeof(x) FROM log ORDER BY rowid';
   Plain = 'CREATE TABLE t(x TEXT);' + Audit;
   WithKey = 'CREATE TABLE t(id INTEGER PRIMARY KEY,x TEXT);' + Audit;
+  Generated =
+    'CREATE TABLE t(x, v AS (x+1), id INTEGER PRIMARY KEY, s AS (x+id) STORED);' +
+    'CREATE TABLE log(id,v,s); CREATE TRIGGER bi BEFORE INSERT ON t BEGIN ' +
+    '  INSERT INTO log VALUES(new.id,new.v,new.s); END;';
+  InvalidTarget = 'INSERT INTO t(x,v,id) SELECT 2,3,7';
 
 begin
   ProbeRows('AFTER INSERT reads NEW.a',
@@ -82,6 +87,16 @@ begin
     'CREATE TABLE log(id,g); CREATE TRIGGER bi BEFORE INSERT ON t BEGIN ' +
     '  INSERT INTO log VALUES(new.id,new.g); END;' +
     'INSERT INTO t VALUES(2,20),(3,NULL);', 'SELECT id,g FROM log ORDER BY rowid');
+  { insert.c:1088..1095. Reject generated columns before compiling
+    the source or running any trigger. Check the error and both tables. }
+  ProbeRows('reject VIRTUAL INSERT target', Generated, InvalidTarget);
+  ProbeRows('reject STORED INSERT target', Generated,
+    'INSERT INTO t(x,s,id) VALUES(2,3,7)');
+  ProbeRows('rejected INSERT leaves target and audit empty', Generated +
+    InvalidTarget, 'SELECT (SELECT count(*) FROM t),(SELECT count(*) FROM log)');
+  ProbeRows('compute both generated columns for BEFORE and INSERT', Generated +
+    'INSERT INTO t(x,id) SELECT 2,7;',
+    'SELECT t.id,t.v,t.s,log.id,log.v,log.s FROM t,log');
   ProbeRows('WITHOUT ROWID key keeps text affinity',
     'CREATE TABLE t(id TEXT PRIMARY KEY,x) WITHOUT ROWID;' +
     'CREATE TABLE log(id,x); CREATE TRIGGER bi BEFORE INSERT ON t BEGIN ' +
