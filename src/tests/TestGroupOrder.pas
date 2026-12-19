@@ -627,6 +627,45 @@ begin
   RjExpect(db, 'T141 trigger observes exactly the accepted rows in order',
            'SELECT v FROM audit ORDER BY rowid', '1;2;3;4;5;0;1;7;8', failures);
 
+  { A VALUES coroutine supplies rows to its immediate SELECT.  The
+    aggregate must read that SELECT's result, including any expressions
+    and the order in which the source delivers the rows. }
+  RjRunDdl(db, 'DELETE FROM saved');
+  RjRunDdl(db, 'DELETE FROM audit');
+  RjExpect(db, 'T142 GROUP BY reads the projected VALUES expression',
+           'INSERT INTO saved SELECT sum(a) FROM ' +
+           '(SELECT column1*10 AS a FROM (VALUES(2),(3),(5))) ' +
+           'GROUP BY a ORDER BY 1 RETURNING v', '20;30;50', failures);
+  RjExpect(db, 'T143 trigger sees the projected groups',
+           'SELECT v FROM audit ORDER BY rowid', '20;30;50', failures);
+  RjExpect(db, 'T144 GROUP BY reads the selected column',
+           'SELECT sum(a) FROM (SELECT column2 AS a FROM (VALUES(2,7),(3,7),(5,9))) ' +
+           'GROUP BY a ORDER BY 1', '9;14', failures);
+  RjExpect(db, 'T145 ungrouped aggregate reads the projected expression',
+           'SELECT sum(a) FROM (SELECT abs(column1) AS a FROM (VALUES(-2),(-3),(-5)))',
+           '10', failures);
+  RjExpect(db, 'T146 preserve the input order within a group',
+           'SELECT group_concat(a) FROM (SELECT column1 AS a FROM ' +
+           '(VALUES(2),(3),(5)) ORDER BY 1 DESC LIMIT 3) GROUP BY a%2 ORDER BY 1',
+           '2;5,3', failures);
+  RjExpect(db, 'T147 GROUP BY reads window results',
+           'SELECT sum(a) FROM (SELECT row_number() OVER (ORDER BY column1 DESC) AS a ' +
+           'FROM (VALUES(2),(3),(5))) GROUP BY a ORDER BY 1', '1;2;3', failures);
+  RjExpect(db, 'T148 false WHERE rejects projected VALUES before grouping',
+           'SELECT sum(a) FROM (SELECT column1*10 AS a FROM (VALUES(2),(3),(5))) ' +
+           'WHERE 0 GROUP BY a', '', failures);
+  RjExpect(db, 'T149 false WHERE rejects bare VALUES before grouping',
+           'SELECT sum(column1) FROM (VALUES(2),(3),(5)) WHERE 0 GROUP BY column1',
+           '', failures);
+  RjExpect(db, 'T150 WHERE filters bare VALUES before grouping',
+           'SELECT sum(column1) FROM (VALUES(2),(3),(5)) WHERE column1>2 GROUP BY column1',
+           '3;5', failures);
+  db^.dbOptFlags := u32(not SQLITE_QueryFlattener);
+  RjExpect(db, 'T151 materialised VALUES projection respects the outer WHERE',
+           'SELECT sum(a) FROM (SELECT column1*10 AS a FROM (VALUES(2),(3),(5))) ' +
+           'WHERE a>20 GROUP BY a ORDER BY 1', '30;50', failures);
+  db^.dbOptFlags := 0;
+
   sqlite3_close(db);
 
   if failures = 0 then begin
