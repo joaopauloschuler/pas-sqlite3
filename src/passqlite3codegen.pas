@@ -10598,9 +10598,8 @@ begin
 end;
 
 { resolve.c:1314..1353. OVER leaves a function as TK_FUNCTION. FILTER
-  without OVER still denotes an ordinary aggregate. The Pascal resolver
-  defers the conversion to TK_AGG_FUNCTION, so classification and marking
-  must apply the same FuncDef test. }
+  without OVER still denotes an ordinary aggregate. Use the same FuncDef
+  test for calls that have not yet been resolved. }
 function isOrdinaryAggregate(pParse: PParse; pExpr: PExpr): Boolean;
 var
   db: PTsqlite3;
@@ -10741,9 +10740,7 @@ begin
   w.u.ptr := @x;
   x.db := pParse^.db;
   x.pRef := pSrcList;
-  { The Pascal resolver marks TK_AGG_FUNCTION after finding its owner. }
-  AssertH((pExpr^.op = TK_FUNCTION) or (pExpr^.op = TK_AGG_FUNCTION),
-          'sqlite3ReferencesSrcList: aggregate');
+  AssertH(pExpr^.op = TK_AGG_FUNCTION, 'sqlite3ReferencesSrcList: aggregate');
   AssertH(ExprUseXList(pExpr), 'sqlite3ReferencesSrcList: args');
   sqlite3WalkExprList(@w, pExpr^.x.pList);
   if pExpr^.pLeft <> nil then
@@ -11521,229 +11518,6 @@ var
     end;
   end;
 
-  { resolve.c:1337..1352. For an aggregate inside a subquery, op2 is
-    the distance to the SELECT that owns it. Track intermediate FROM
-    lists on both expression and FROM subqueries (aggnested-7.x/8.x). }
-  procedure FindNestedAggDeep(pSel: PSelect; pOuterSrc: PSrcList;
-    depth: i32; const pSrcStack: array of PSrcList; nStack: i32;
-    var bFound: Boolean); forward;
-
-  { Append pPushSrc to the current stack and descend the expression-subquery
-    pSel.  Needed because Pascal cannot extend an open `array of` in place. }
-  procedure DescendExprSubqueryWithSrc(pSel: PSelect; pOuterSrc: PSrcList;
-    depth: i32; const pSrcStack: array of PSrcList; nStack: i32;
-    pPushSrc: PSrcList; var bFound: Boolean);
-  var
-    childStack: array[0..31] of PSrcList;
-    s, nChild: i32;
-  begin
-    nChild := nStack;
-    for s := 0 to nStack - 1 do childStack[s] := pSrcStack[s];
-    if (pPushSrc <> nil) and (nChild < 32) then
-    begin
-      childStack[nChild] := pPushSrc;
-      Inc(nChild);
-    end;
-    FindNestedAggDeep(pSel, pOuterSrc, depth, childStack, nChild, bFound);
-  end;
-
-  { A bare identifier pre-bound by ResolveOuterIDs may have a nearer
-    same-named source (aggnested-5.5). A qualified reference is resolved
-    after expansion and its cursor identifies the matching scope. }
-  function OuterColNameAlsoInStack(pX: PExpr; pOuterSrc: PSrcList;
-    const pSrcStack: array of PSrcList; nStack: i32): Boolean;
-  var
-    j, s, k: i32;
-    obase, sbase, pIt: PSrcItem;
-    pT: PTable2;
-    zName: PAnsiChar;
-  begin
-    Result := False;
-    if pX = nil then Exit;
-    if (pX^.op = TK_COLUMN) or (pX^.op = TK_AGG_COLUMN) then
-    begin
-      { TK_ID keeps its token. TK_DOT has its tokens on its children. }
-      if pX^.u.zToken = nil then Exit;
-      obase := SrcListItems(pOuterSrc);
-      for j := 0 to pOuterSrc^.nSrc - 1 do
-      begin
-        pIt := PSrcItem(PByte(obase) + j * SizeOf(TSrcItem));
-        if pX^.iTable <> pIt^.iCursor then Continue;
-        pT := pIt^.pSTab;
-        if (pT = nil) then Exit;
-        if (pX^.iColumn < 0) or (pX^.iColumn >= pT^.nCol) then Exit;
-        zName := PColumn(PByte(pT^.aCol)
-                         + pX^.iColumn * SizeOf(TColumn))^.zCnName;
-        if zName = nil then Exit;
-        for s := 0 to nStack - 1 do
-        begin
-          if pSrcStack[s] = nil then Continue;
-          sbase := SrcListItems(pSrcStack[s]);
-          for k := 0 to pSrcStack[s]^.nSrc - 1 do
-          begin
-            pIt := PSrcItem(PByte(sbase) + k * SizeOf(TSrcItem));
-            if (pIt^.pSTab <> nil)
-               and (sqlite3ColumnIndex(pIt^.pSTab, zName) >= 0) then
-            begin Result := True; Exit; end;
-          end;
-        end;
-        Exit;
-      end;
-      Exit;
-    end;
-    if ExprHasProperty(pX, EP_TokenOnly or EP_Leaf) then Exit;
-    if OuterColNameAlsoInStack(pX^.pLeft,  pOuterSrc, pSrcStack, nStack) then
-    begin Result := True; Exit; end;
-    if OuterColNameAlsoInStack(pX^.pRight, pOuterSrc, pSrcStack, nStack) then
-    begin Result := True; Exit; end;
-    if (pX^.flags and EP_xIsSelect) = 0 then
-      if pX^.x.pList <> nil then
-        for j := 0 to pX^.x.pList^.nExpr - 1 do
-          if OuterColNameAlsoInStack(ExprListItems(pX^.x.pList)[j].pExpr,
-                                     pOuterSrc, pSrcStack, nStack) then
-          begin Result := True; Exit; end;
-  end;
-
-  { Forward — FindNestedAggExprDeep descends a window function's PARTITION BY /
-    ORDER BY clauses via this list helper, which is defined just below it. }
-  procedure FindNestedAggExprListDeep(pList: PExprList; pOuterSrc: PSrcList;
-    pInnerSrc: PSrcList; depth: i32;
-    const pSrcStack: array of PSrcList; nStack: i32;
-    var bFound: Boolean); forward;
-
-  { Scan a single expression at the given select-nesting depth.  Aggregates
-    found directly here (not inside an expr-subquery) get op2 := depth when
-    promoted to the outer query.  Expression-subqueries are descended via
-    FindNestedAggDeep at depth+1. }
-  procedure FindNestedAggExprDeep(pX: PExpr; pOuterSrc: PSrcList;
-    pInnerSrc: PSrcList; depth: i32;
-    const pSrcStack: array of PSrcList; nStack: i32; var bFound: Boolean);
-  var
-    j: i32;
-  begin
-    if pX = nil then Exit;
-    if ExprHasProperty(pX, EP_TokenOnly or EP_Leaf) then Exit;
-    { walker.c:65..89. The left operand of IN stays at this depth even
-      when its right operand is a SELECT. }
-    FindNestedAggExprDeep(pX^.pLeft,  pOuterSrc, pInnerSrc, depth,
-                          pSrcStack, nStack, bFound);
-    FindNestedAggExprDeep(pX^.pRight, pOuterSrc, pInnerSrc, depth,
-                          pSrcStack, nStack, bFound);
-    { Window clauses can also contain ordinary aggregates (rowvalue-30.2). }
-    if ExprHasProperty(pX, EP_WinFunc) and (pX^.y.pWin <> nil) then
-    begin
-      FindNestedAggExprListDeep(pX^.y.pWin^.pPartition, pOuterSrc, pInnerSrc,
-                                depth, pSrcStack, nStack, bFound);
-      FindNestedAggExprListDeep(pX^.y.pWin^.pOrderBy, pOuterSrc, pInnerSrc,
-                                depth, pSrcStack, nStack, bFound);
-      FindNestedAggExprDeep(pX^.y.pWin^.pFilter, pOuterSrc, pInnerSrc,
-                            depth, pSrcStack, nStack, bFound);
-    end;
-    if (pX^.flags and EP_xIsSelect) <> 0 then
-    begin
-      { Expression-subquery — descend one nesting level.  The enclosing
-        select's FROM (pInnerSrc) is now an intervening level for anything
-        inside this subquery, so push it on the stack (matches the NC chain
-        in resolve.c, which links the enclosing select's pSrcList whether the
-        descent is via an expression- or FROM-subquery). }
-      if (pInnerSrc <> nil) and (nStack < 31) then
-      begin
-        DescendExprSubqueryWithSrc(pX^.x.pSelect, pOuterSrc, depth + 1,
-                                   pSrcStack, nStack, pInnerSrc, bFound);
-      end
-      else
-        FindNestedAggDeep(pX^.x.pSelect, pOuterSrc, depth + 1,
-                          pSrcStack, nStack, bFound);
-      Exit;
-    end;
-    { resolve.c:1307..1352. Resolve aggregates in argument subqueries first,
-      even when the enclosing function is itself an aggregate. }
-    FindNestedAggExprListDeep(pX^.x.pList, pOuterSrc, pInnerSrc, depth,
-                              pSrcStack, nStack, bFound);
-    if (pX^.op = TK_AGG_FUNCTION) or isOrdinaryAggregate(pParse, pX) then
-    begin
-      { Follow resolve.c's pNC2 loop, starting at the innermost source.
-        A nearer reference in any arm, ORDER BY or FILTER wins. }
-      if sqlite3ReferencesSrcList(pParse, pX, pInnerSrc) <> 0 then Exit;
-      for j := nStack - 1 downto 0 do
-        if sqlite3ReferencesSrcList(pParse, pX, pSrcStack[j]) <> 0 then Exit;
-      if (sqlite3ReferencesSrcList(pParse, pX, pOuterSrc) = 1)
-         and not OuterColNameAlsoInStack(pX, pOuterSrc, pSrcStack, nStack) then
-      begin
-        pX^.op  := TK_AGG_FUNCTION;
-        pX^.op2 := depth;
-        bFound  := True;
-      end;
-    end;
-  end;
-
-  procedure FindNestedAggExprListDeep(pList: PExprList; pOuterSrc: PSrcList;
-    pInnerSrc: PSrcList; depth: i32;
-    const pSrcStack: array of PSrcList; nStack: i32; var bFound: Boolean);
-  var i: i32;
-  begin
-    if pList = nil then Exit;
-    for i := 0 to pList^.nExpr - 1 do
-      FindNestedAggExprDeep(ExprListItems(pList)[i].pExpr,
-                            pOuterSrc, pInnerSrc, depth,
-                            pSrcStack, nStack, bFound);
-  end;
-
-  { Descend a SELECT (and its compound arms) at the given nesting depth.
-    For each arm, scan its scalar clauses at this depth, then descend each
-    FROM-subquery at depth+1 with this arm's pSrc pushed on the stack. }
-  procedure FindNestedAggDeep(pSel: PSelect; pOuterSrc: PSrcList;
-    depth: i32; const pSrcStack: array of PSrcList; nStack: i32;
-    var bFound: Boolean);
-  var
-    pArm: PSelect;
-    pSrc: PSrcList;
-    base: PSrcItem;
-    pIt:  PSrcItem;
-    k:    i32;
-    childStack: array[0..31] of PSrcList;
-    s, nChild: i32;
-  begin
-    if (pSel = nil) or (depth > 30) or (nStack >= 31) then Exit;
-    pArm := pSel;
-    while pArm <> nil do
-    begin
-      pSrc := pArm^.pSrc;
-      FindNestedAggExprListDeep(pArm^.pEList, pOuterSrc, pSrc, depth,
-                                pSrcStack, nStack, bFound);
-      FindNestedAggExprDeep(pArm^.pHaving, pOuterSrc, pSrc, depth,
-                            pSrcStack, nStack, bFound);
-      FindNestedAggExprDeep(pArm^.pWhere, pOuterSrc, pSrc, depth,
-                            pSrcStack, nStack, bFound);
-      FindNestedAggExprListDeep(pArm^.pGroupBy, pOuterSrc, pSrc, depth,
-                                pSrcStack, nStack, bFound);
-      FindNestedAggExprListDeep(pArm^.pOrderBy, pOuterSrc, pSrc, depth,
-                                pSrcStack, nStack, bFound);
-      { Build child stack = current stack + this arm's pSrc. }
-      nChild := nStack;
-      for s := 0 to nStack - 1 do childStack[s] := pSrcStack[s];
-      if (pSrc <> nil) and (nChild < 32) then
-      begin
-        childStack[nChild] := pSrc;
-        Inc(nChild);
-      end;
-      if pSrc <> nil then
-      begin
-        base := SrcListItems(pSrc);
-        for k := 0 to pSrc^.nSrc - 1 do
-        begin
-          pIt := PSrcItem(PByte(base) + k * SizeOf(TSrcItem));
-          if (pIt^.fg.fgBits and SRCITEM_FG_IS_SUBQUERY) <> 0 then
-            if pIt^.u4.pSubq <> nil then
-              FindNestedAggDeep(PSubquery(pIt^.u4.pSubq)^.pSelect,
-                                pOuterSrc, depth + 1, childStack, nChild,
-                                bFound);
-        end;
-      end;
-      pArm := pArm^.pPrior;
-    end;
-  end;
-
   { Recursive helper for 9.4.divbug.59 — given a nested-from wrapper pWrap,
     locate the pEList-index inside pWrap^.pSelect^.pEList that corresponds
     to qualifier (zTab, zCol).  Each pEList entry is a TK_COLUMN whose
@@ -12172,7 +11946,6 @@ var
     pInner: PSelect;
     bOuterID: Boolean;
     nRefBefore: i32;
-    bNestedAgg: Boolean;
     pFJMatch: PExprList;  { 9.4.divbug.89.013 — FULL JOIN coalesce gather (resolve.c:297) }
     pCompArm: PSelect;   { 9.4.divbug.75 — walks pInner^.pPrior chain }
     zDb: PAnsiChar;        { 9.4.divbug.87.058 — 3-part qualifier `db.tab.col` }
@@ -13020,8 +12793,8 @@ var
         { misc5-6.2 — if expand surfaced a missing-table error (e.g. inner
           `FROM logs_base` against a nonexistent table), stop here so the
           "no such table" message is preserved.  Without this gate the
-          downstream FindNestedAggDeep / outer-resolver passes and the
-          enclosing select's later LIMIT walk can call sqlite3ErrorMsg,
+          downstream resolver passes and the enclosing select's later
+          LIMIT walk can call sqlite3ErrorMsg,
           which unconditionally frees+replaces pParse^.zErrMsg, clobbering
           the original error (memory: feedback_select1_6_8c). }
         if pParse^.nErr > 0 then Exit;
@@ -13101,38 +12874,6 @@ var
         begin
           ExprSetProperty(pE, EP_VarSelect);
           pInner^.selFlags := pInner^.selFlags or SF_Correlated;
-        end;
-        { resolve.c:1337..1352 — record ownership in the name context.
-          Set op2 even in WHERE and ORDER BY so evaluating an aggregate
-          without an accumulator still reports misuse. }
-        if (p^.pSrc <> nil) and (p^.pSrc^.nSrc > 0) then
-        begin
-          bNestedAgg := False;
-          { resolve.c iterates every arm of a compound (resolveSelectStep
-            walks the pPrior chain), so the aggregate-to-outer promotion at
-            resolve.c:1337 must run on EACH arm's clauses, not just the
-            rightmost (pInner).  Without the pPrior loop, an aggregate in a
-            non-rightmost arm — e.g. `avg(a)` in
-            `(SELECT avg(a) UNION SELECT min(a) OVER())` (colname-9.330) —
-            never promotes to the outer SELECT, so the outer query is not
-            marked SF_Aggregate and wrongly yields one row per outer row
-            instead of a single aggregated row.
-
-            9.4.divbug.24.b.3 — aggregate function may also live in the
-            inner subquery's WHERE clause, e.g. aggnested-3.11:
-              (SELECT count(*) FROM t2 WHERE value2=max(value1))
-            without this scan, max(value1) stays TK_FUNCTION and the
-            inner codegen emits OP_Function dispatch on an aggregate
-            FuncDef whose xFunc=NULL → SIGSEGV. }
-          { Depth-aware descent: pInner is one WalkSelect level below the
-            outer (depth 1).  This descends pInner's whole subtree (compound
-            arms, FROM-subqueries, expression-subqueries), stamping each
-            promoted aggregate's op2 with its true nesting depth so
-            analyzeAggregate's `walkerDepth == op2` gate fires (aggnested-8.x,
-            7.x).  An empty initial stack means only refs to p^.pSrc promote. }
-          FindNestedAggDeep(pInner, p^.pSrc, 1, [], 0, bNestedAgg);
-          if bNestedAgg then
-            sSelectNC.ncFlags := sSelectNC.ncFlags or NC_HasAgg;
         end;
       end;
     end;
@@ -13281,6 +13022,26 @@ var
               gNcAllowAggWin := iCol;
             end;
             sqlite3WindowLink(p, pWin_);
+          end
+          else if Assigned(pDef_^.xFinalize) and (pParse^.nErr = 0) then
+          begin
+            { resolve.c:1330..1352 — resolve the owner before the result
+              can be copied by resolveAlias. Its depth walker adjusts
+              direct aggregates only and skips nested SELECTs. }
+            pE^.op := TK_AGG_FUNCTION;
+            pE^.op2 := 0;
+            pLookup := @sSelectNC;
+            while (pLookup <> nil)
+               and (sqlite3ReferencesSrcList(pParse, pE, pLookup^.pSrcList) = 0) do
+            begin
+              Inc(pE^.op2, 1 + pLookup^.nNestedSelect);
+              pLookup := pLookup^.pNext;
+            end;
+            if pLookup <> nil then
+            begin
+              Inc(pE^.op2, pLookup^.nNestedSelect);
+              pLookup^.ncFlags := pLookup^.ncFlags or NC_HasAgg;
+            end;
           end;
         end;
         { divbug.14 (residual aggorderby-1.3) — resolve.c:1288..1290.  If
@@ -13848,34 +13609,17 @@ var
 
   function ExprIsOrContainsAggregate(pX: PExpr): i32;
     { Returns 1 if pX (or any descendant) is an aggregate function call,
-      2 if it contains a window function, else 0.  The Pas port has not
-      yet rewritten TK_FUNCTION to TK_AGG_FUNCTION at this point in the
-      resolution pipeline (markAggregateInExprList runs later), so the
-      check probes FuncDef^.xFinalize via sqlite3FindFunction. }
+      2 for a window function, else 0. FILTER without OVER is an
+      ordinary aggregate even though it also carries EP_WinFunc. }
   var
-    pDef: PTFuncDef;
-    db:   PTsqlite3;
-    n:    i32;
     sub:  i32;
     items: PExprListItem;
     i:    i32;
   begin
     Result := 0;
     if pX = nil then Exit;
-    if ExprHasProperty(pX, EP_WinFunc) then begin Result := 2; Exit; end;
-    if pX^.op = TK_AGG_FUNCTION then begin Result := 1; Exit; end;
-    if (pX^.op = TK_FUNCTION) and (pX^.u.zToken <> nil) then
-    begin
-      if ExprUseXList(pX) and (pX^.x.pList <> nil) then
-        n := pX^.x.pList^.nExpr
-      else
-        n := 0;
-      db := pParse^.db;
-      pDef := sqlite3FindFunction(db, pX^.u.zToken, n, db^.enc, 0);
-      if (pDef = nil) and (n <> 0) then
-        pDef := sqlite3FindFunction(db, pX^.u.zToken, -1, db^.enc, 0);
-      if (pDef <> nil) and Assigned(pDef^.xFinalize) then begin Result := 1; Exit; end;
-    end;
+    if exprIsWindowFunc(pX) then Exit(2);
+    if (pX^.op = TK_AGG_FUNCTION) or isOrdinaryAggregate(pParse, pX) then Exit(1);
     if not ExprHasProperty(pX, EP_TokenOnly or EP_Leaf) then
     begin
       sub := ExprIsOrContainsAggregate(pX^.pLeft);
@@ -14010,81 +13754,8 @@ var
     end;
   end;
 
-  { MarkOrRejectAggInWhere — post-resolution pass over the WHERE clause
-    that mirrors resolve.c:1112..1266 for an aggregate-function TK_FUNCTION
-    node encountered while resolving WHERE.
-
-    resolve.c resolves WHERE with NC_AllowAgg set iff the query is an
-    aggregate (pGroupBy || NC_HasAgg, resolve.c:1961..1967).  When it is
-    set, an aggregate-function call is rewritten to TK_AGG_FUNCTION with no
-    AggInfo (WHERE aggregates are never analysed) → codegen's misuse arm
-    (expr.c:5320) emits "misuse of aggregate: NAME()" (tkt1514-1.1).  When
-    NC_AllowAgg is *not* set (non-aggregate query), resolve.c:1245..1257
-    emits "misuse of aggregate function NAME()" up front.
-
-    The pas resolver lacks NC_AllowAgg tracking and does not rewrite scalar
-    TK_FUNCTION calls to TK_AGG_FUNCTION (markAggregate runs only over the
-    result set / HAVING / ORDER BY of an aggregate query), so without this
-    a WHERE aggregate stayed TK_FUNCTION and codegen hit the unknown-function
-    arm (expr.c:5363) → "unknown function: NAME()". }
-  procedure MarkOrRejectAggInWhere(pX: PExpr; allowAgg: Boolean);
-  var
-    pDef:  PTFuncDef;
-    n:     i32;
-    items: PExprListItem;
-    j:     i32;
-  begin
-    if pX = nil then Exit;
-    if pParse^.nErr > 0 then Exit;
-    if (pX^.op = TK_FUNCTION) and (pX^.u.zToken <> nil) then
-    begin
-      if ExprUseXList(pX) and (pX^.x.pList <> nil) then
-        n := pX^.x.pList^.nExpr
-      else
-        n := 0;
-      pDef := sqlite3FindFunction(pParse^.db, pX^.u.zToken, n,
-                                  pParse^.db^.enc, 0);
-      if (pDef = nil) and (n <> 0) then
-        pDef := sqlite3FindFunction(pParse^.db, pX^.u.zToken, -1,
-                                    pParse^.db^.enc, 0);
-      if (pDef <> nil) and Assigned(pDef^.xFinalize) then
-      begin
-        if allowAgg then
-        begin
-          { resolve.c:1330-style rewrite: leave pAggInfo NULL so codegen's
-            TK_AGG_FUNCTION misuse arm fires. }
-          pX^.op  := TK_AGG_FUNCTION;
-          pX^.op2 := 0;
-        end
-        else if (pX^.flags and EP_IntValue) = 0 then
-        begin
-          { resolve.c:1256/1262 — "misuse of aggregate function NAME()". }
-          sqlite3ErrorMsg(pParse, sqlite3MPrintf(pParse^.db,
-            'misuse of aggregate function %s()', [pX^.u.zToken]));
-          sqlite3RecordErrorOffsetOfExpr(pParse^.db, pX);
-          Exit;
-        end;
-      end;
-    end;
-    if not ExprHasProperty(pX, EP_TokenOnly or EP_Leaf) then
-    begin
-      MarkOrRejectAggInWhere(pX^.pLeft,  allowAgg);
-      MarkOrRejectAggInWhere(pX^.pRight, allowAgg);
-      if not ExprHasProperty(pX, EP_xIsSelect) and (pX^.x.pList <> nil) then
-      begin
-        items := ExprListItems(pX^.x.pList);
-        for j := 0 to pX^.x.pList^.nExpr - 1 do
-        begin
-          if pParse^.nErr > 0 then Exit;
-          MarkOrRejectAggInWhere(items[j].pExpr, allowAgg);
-        end;
-      end;
-    end;
-  end;
-
 var
   pTopSel:    PSelect;
-  bDmlAgg:    Boolean;
   pSavedWith: PWith;
   isCompound: Boolean;
   deferOB:    Boolean;
@@ -14134,9 +13805,9 @@ begin
   sSelectNC.pWinSelect := p;
   sSelectNC.pNext := pOuterNC;
   ResolveExprList(p^.pEList);
-  { resolve.c:1953..1966 — only promote the SELECT for an outer-bound
-    aggregate found while resolving its result list. Later clauses can
-    also set NC_HasAgg without changing the number of result rows. }
+  { resolve.c:1953..1966 — check NC_HasAgg after the result list,
+    including any subqueries that bind an aggregate to this SELECT.
+    Later clauses cannot change the number of result rows. }
   if (sSelectNC.ncFlags and NC_HasAgg) <> 0 then
     p^.selFlags := p^.selFlags or SF_Aggregate;
   sSelectNC.uNC.pEList := p^.pEList;
@@ -14197,7 +13868,13 @@ begin
   if p^.pWhere <> nil then
     ResolveAliasInWhere(p^.pWhere);
   if pParse^.nErr = 0 then
-    ResolveExpr    (p^.pWhere);
+  begin
+    { resolve.c:1961..1966,1987..1989 — only aggregate queries allow
+      aggregate calls in WHERE through name resolution. }
+    if not isAgg then gNcAllowAggWin := gNcAllowAggWin and not NC_AllowAgg;
+    ResolveExpr(p^.pWhere);
+    gNcAllowAggWin := gNcAllowAggWin or NC_AllowAgg;
+  end;
   { resolve.c:1022..1062 / 1987 — apply NOT NULL strength reduction to
     pWhere now that columns are bound (so sqlite3ExprCanBeNull can consult
     aCol[i].notNull).  In C this runs inline in resolveExprStep gated by
@@ -14206,20 +13883,10 @@ begin
     `0==1` constant-folds to FALSE during planning). }
   if (pParse^.nErr = 0) and (p^.pWhere <> nil) then
     ApplyNotNullStrengthReductionWhere(pParse, p^.pWhere);
-  { resolve.c:1954/1248..1257 — WHERE is resolved with NC_AllowWin cleared, so
-    a window-function call here is "misuse of window function NAME()".  Check
-    before the aggregate-misuse pass so the window wording wins (a window func
-    is also an aggregate, but C's pWin!=0 selects zType="window").
-    window1-3.1. }
+  { resolve.c:1954/1248..1257 — WHERE also disallows window functions
+    in aggregate queries (window1-3.1). }
   if (pParse^.nErr = 0) and (p^.pWhere <> nil) then
     reportWindowMisuse(pParse, p^.pWhere);
-  { resolve.c:1112..1266 — an aggregate-function call resolved in WHERE is
-    illegal.  In an aggregate query (NC_AllowAgg set) rewrite it to
-    TK_AGG_FUNCTION so codegen emits "misuse of aggregate: NAME()"
-    (tkt1514-1.1 / tkt3508-1.1); in a non-aggregate query emit
-    "misuse of aggregate function NAME()" directly (select1-2.x). }
-  if (pParse^.nErr = 0) and (p^.pWhere <> nil) then
-    MarkOrRejectAggInWhere(p^.pWhere, isAgg);
   { 9.4.divbug.72 — vector-size consistency check on the WHERE clause.
     Mirrors resolve.c:1420..1453's per-step comparison/BETWEEN check that
     Pas's lean ResolveExpr lacks; without it `WHERE (b,b) <= 1` slips
@@ -14406,17 +14073,6 @@ begin
   p := p^.pPrior;
   end;
   p := pTopSel;
-  { resolve.c:1337..1352 — a subquery aggregate that references only
-    the target row belongs to the enclosing DML context. Assign its
-    depth as for a SELECT. DML has no aggregate accumulator, so the
-    TK_AGG_FUNCTION check in sqlite3ExprCodeTarget reports misuse. }
-  if (pParse^.nErr = 0) and (pOuterNC <> nil)
-     and (pOuterNC^.pWinSelect = nil) and (pOuterNC^.pSrcList <> nil)
-     and (pOuterNC^.pSrcList^.nSrc > 0) then
-  begin
-    bDmlAgg := False;
-    FindNestedAggDeep(p, pOuterNC^.pSrcList, 1, [], 0, bDmlAgg);
-  end;
   pParse^.pWith := pSavedWith;
   { filter1-2.2/2.3 — restore the unit-level NC_AllowAgg/NC_AllowWin tracker
     so that an outer (caller's) sqlite3ResolveSelectNames invocation sees
@@ -15974,15 +15630,8 @@ begin
   Result := 1;
 end;
 
-{ existsToJoinSelectIsAggregate — top-level analog of the nested
-  SelectIsAggregate helper, usable from the top-level existsToJoin.
-  C sets SF_Aggregate on a SELECT at resolve time (resolve.c:1964 when
-  pGroupBy or NC_HasAgg). This port defers marking direct aggregate
-  calls until code generation. So at existsToJoin time the inner
-  `SELECT count(*)` subquery has selFlags & SF_Aggregate == 0 and the C
-  guard `(pSub->selFlags & SF_Aggregate)==0` (select.c:7341) would wrongly
-  pass.  This mirrors the SF_Aggregate intent by checking for a GROUP BY
-  or any aggregate function call in the result set / HAVING. }
+{ Check the aggregate scope of an EXISTS subquery before rewriting it
+  as a join (select.c:7341). }
 function existsToJoinExprHasAgg(pParse: PParse; pX: PExpr): Boolean;
 var
   pDef: PTFuncDef;
@@ -33216,6 +32865,9 @@ begin
     w.xSelectCallback := @convertCompoundSelectToSubquery;
     sqlite3WalkSelect(@w, pSelect);
   end;
+  { resolve.c:1912..1941 — FROM subqueries resolve during expansion
+    in this port. They share the outer context but add a SELECT level. }
+  if pOuterNC <> nil then Inc(pOuterNC^.nNestedSelect);
   if (pSelect^.pWith <> nil) and (pParse^.nErr = 0) then
   begin
     sqlite3WithPush(pParse, pSelect^.pWith, 0);
@@ -33226,6 +32878,7 @@ begin
   end
   else
     expandSelectTerms(pParse, pSelect, pOuterNC);
+  if pOuterNC <> nil then Dec(pOuterNC^.nNestedSelect);
 end;
 
 { selectAddSubqueryTypeInfo — fill datatype/affinity/coll on FROM-clause
@@ -35580,19 +35233,8 @@ begin
   end;
 
   selectMarkAggregate(pParse, p);
-  { resolve.c:1330 — for an aggregate query, flip every aggregate-function
-    call in the result list from TK_FUNCTION to TK_AGG_FUNCTION now, during
-    the analysis phase, exactly as C's resolveExprStep does during name
-    resolution.  C performs this flip eagerly so that downstream analysis
-    (notably countOfViewOptimization at select.c:7924, which tests
-    pExpr->op==TK_AGG_FUNCTION) sees the rewritten node.  This Pas port
-    otherwise defers the flip into the aggregate-codegen path
-    (markAggregateInExprList at codegen.pas:37411 etc.), which runs AFTER
-    count-of-view — so `SELECT count(*) FROM <compound-view>` never matched
-    the count-of-view shape (pushdown-3.8).  Gate on SF_Aggregate so that
-    non-aggregate queries are untouched (their deferred-flip path raises the
-    correct "misuse of aggregate" diagnostic via a NULL pAggInfo).  The
-    later markAggregateInExprList calls re-run idempotently. }
+  { Ensure any remaining calls are marked before countOfViewOptimization
+    checks for TK_AGG_FUNCTION (select.c:7924, pushdown-3.8). }
   if (p^.selFlags and SF_Aggregate) <> 0 then
     markAggregateInExprList(pParse, p^.pEList);
   { Mirror select.c:7682..7684 — emit OP_ResultRow column names early (BEFORE

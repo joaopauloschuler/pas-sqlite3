@@ -399,6 +399,41 @@ begin
   RjExpect(db, 'T82 window argument retains the correlated aggregate',
            'SELECT sum((SELECT sum(g.val) FROM dst)) OVER () FROM g', '133', failures);
 
+  { resolve.c:39..46,91,1330..1352 — copying an alias to another
+    SELECT increases the depth of direct aggregates only. The walker
+    skips aggregates inside a scalar subquery in the copied expression. }
+  RjRunDdl(db, 'DELETE FROM saved');
+  RjRunDdl(db, 'CREATE TABLE audit(v)');
+  RjRunDdl(db, 'CREATE TRIGGER tr AFTER INSERT ON saved BEGIN ' +
+               'INSERT INTO audit VALUES(new.v); END');
+  ExpectError('T83 copied scalar sum has no accumulator at its new depth',
+              'INSERT INTO saved SELECT (SELECT sum(g.val) FROM dst) AS s ' +
+              'FROM g HAVING (SELECT s)>0', 'misuse of aggregate: sum()');
+  ExpectError('T84 a deeper reference preserves the original max depth',
+              'SELECT (SELECT max(g.val) FROM dst)+1 AS m FROM g GROUP BY grp ' +
+              'HAVING (SELECT (SELECT m FROM dst))>0', 'misuse of aggregate: max()');
+  RjRunDdl(db, 'INSERT INTO saved SELECT (SELECT sum(g.val) FROM dst) AS s ' +
+               'FROM g GROUP BY grp HAVING (SELECT s FROM dst)>0');
+  RjExpect(db, 'T85 rejected inserts leave both tables empty',
+           'SELECT (SELECT count(*) FROM saved), (SELECT count(*) FROM audit)',
+           '0|0', failures);
+  RjRunDdl(db, 'INSERT INTO saved SELECT count(*) AS n FROM g ' +
+               'HAVING (SELECT n FROM dst)=5');
+  RjExpect(db, 'T86 direct count alias reads the outer count and fires the trigger',
+           'SELECT saved.v,audit.v FROM saved,audit', '5|5', failures);
+  RjExpect(db, 'T87 inner column shadows the outer alias',
+           'SELECT (SELECT sum(g.val) FROM dst) AS v FROM g ' +
+           'HAVING (SELECT v FROM dst ORDER BY v)=3', '133', failures);
+  RjExpect(db, 'T88 direct FILTER aggregate alias is visible in an inner WHERE',
+           'SELECT sum(val) FILTER(WHERE grp=''a'') AS s FROM g ' +
+           'HAVING EXISTS(SELECT 1 FROM dst WHERE v=s)', '3', failures);
+  RjExpect(db, 'T89 a direct alias already refers to an enclosing SELECT',
+           'SELECT (SELECT sum(g.val) AS s FROM dst GROUP BY v ' +
+           'HAVING (SELECT s)>2) FROM g', '133', failures);
+  ExpectError('T90 the outer sum does not qualify the inner HAVING',
+              'SELECT (SELECT sum(g.val) AS s FROM dst HAVING (SELECT s)>2) FROM g',
+              'HAVING clause on a non-aggregate query');
+
   sqlite3_close(db);
 
   if failures = 0 then begin
