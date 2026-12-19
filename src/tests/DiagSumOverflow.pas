@@ -160,6 +160,12 @@ const
             + 'INSERT INTO t VALUES(9000000000000000);';
   SETUP_TRIGGER = SETUP_INT + 'CREATE TABLE dst(v);'
                 + 'CREATE TRIGGER tr AFTER INSERT ON dst BEGIN ';
+  SETUP_COVER = 'CREATE TABLE src(a INT,b TEXT COLLATE NOCASE,c);'
+              + 'INSERT INTO src VALUES (9223372036854775807,''A'',9),'
+              + '(-1,''A'',12),(1,''A'',7);'
+              + 'CREATE INDEX ib ON src(b,a DESC);'
+              + 'CREATE TABLE dst(v);';
+  GROUP_FILTER = ' WHERE b=''A'' COLLATE BINARY GROUP BY abs(a)>0';
 
 begin
   { Empty table — sum() returns NULL, total() returns 0.0, avg() returns NULL. }
@@ -202,6 +208,16 @@ begin
   Probe('trigger skips ORDER BY sum',
         SETUP_TRIGGER + 'SELECT count(*) FROM t ORDER BY sum(x); END;',
         'INSERT INTO dst VALUES(1)');
+
+  { where.c:3087..3102,4193..4248. BINARY makes the equality a
+    residual predicate for both scans. The covering index visits +1
+    before -1, so sum overflows. Table order stays in range. }
+  Probe('grouped sum table order', SETUP_COVER,
+        'SELECT sum(a) FROM src NOT INDEXED' + GROUP_FILTER);
+  Probe('grouped sum input order', SETUP_COVER,
+        'SELECT group_concat(a) FROM src' + GROUP_FILTER);
+  Probe('grouped sum overflow aborts INSERT from covering scan', SETUP_COVER,
+        'INSERT INTO dst SELECT sum(a) FROM src' + GROUP_FILTER);
 
   { Mixed integer + real — promotes to REAL throughout. }
   Probe('sum mixed',   SETUP_MIX, 'SELECT sum(x) FROM t');

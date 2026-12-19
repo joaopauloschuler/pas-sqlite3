@@ -1714,7 +1714,9 @@ const
   TERM_VARSELECT = u16($1000);
   TERM_HEURTRUTH = u16($2000);
   {$IFDEF SQLITE_ENABLE_STAT4}
-  TERM_HIGHTRUTH = u16($4000);  { whereInt.h:317 — only defined under STAT4 }
+  TERM_HIGHTRUTH = u16($4000);  { whereInt.h:317 — term excludes few rows }
+  {$ELSE}
+  TERM_HIGHTRUTH = u16(0);      { whereInt.h:319 }
   {$ENDIF}
   TERM_SLICE     = u16($8000);
 
@@ -18148,8 +18150,8 @@ end;
 
     H1 — generic predicate: nOut -= 1 (≈93.75%) per leftover term unless the
          application supplied an explicit truthProb via likelihood().
-    H2 — `x==EXPR`: cap iReduce at 10 (boolean / -1/0/1 literal) or 20 (other
-         constant); flag the term TERM_HEURTRUTH so it is not double-counted.
+    H2 — `x==EXPR`: reduce the output cap by 10 (-1/0/1 literal) or 20
+         (otherwise). TERM_HEURTRUTH records the estimate for STAT4.
     H3 — LIKE/GLOB/MATCH/REGEXP: subtract 2*pattern-length LogEst points.
          estLikePatternLength walks the pattern once and remembers the longest
          literal run between wildcards; longer literals → tighter selectivity.
@@ -18157,9 +18159,8 @@ end;
   No interaction with codegen — purely the planner's nOut book-keeping ahead of
   whereLoopAddBtreeIndex (step 11g.2.d-iii) and wherePathSolver (step 11g.2.d-x).
 
-  TERM_HIGHTRUTH is compiled out (the project does not enable
-  SQLITE_ENABLE_STAT4) so the `tag-20200224-1` guard collapses to a no-op —
-  matching upstream behaviour for non-STAT4 builds.
+  Apply H2 to every candidate scan unless STAT4 has marked the term
+  TERM_HIGHTRUTH (where.c:3504..3525).
   =========================================================================== }
 
 { where.c:700.  N≤10 → 0; otherwise sqlite3LogEst(N) - 33 (== logest(N/10)). }
@@ -18313,7 +18314,7 @@ begin
         pLoop^.nOut := i16(pLoop^.nOut - 1);             { H1: -1 LogEst }
 
         if ((pTerm^.eOperator and (WO_EQ or WO_IS)) <> 0)
-          and ((pTerm^.wtFlags and TERM_HEURTRUTH) = 0) { TERM_HIGHTRUTH=0 here }
+          and ((pTerm^.wtFlags and TERM_HIGHTRUTH) = 0) { tag-20200224-1 }
         then begin
           pRight := pOpExpr^.pRight;
           k := 0;
