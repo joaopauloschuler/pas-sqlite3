@@ -37231,12 +37231,6 @@ begin
     if pDest^.eDest = SRT_Output then sqlite3GenerateColumnNames(pParse, p);
     pEList := p^.pEList;
     nResultCol := pEList^.nExpr;
-    pDest^.nSdst := nResultCol;
-    if pDest^.iSdst = 0 then
-    begin
-      pDest^.iSdst := pParse^.nMem + 1;
-      pParse^.nMem := pParse^.nMem + nResultCol;
-    end;
     { LIMIT/OFFSET on no-FROM SELECT (6.10 step 9(e)).  Allocate a tail
       label, run computeLimitRegisters (early-init for constant LIMIT,
       MustBeInt+IfNot for non-constant; OP_OffsetLimit when OFFSET is
@@ -37250,6 +37244,21 @@ begin
       addrEndNoFrom := sqlite3VdbeMakeLabel(pParse);
     if p^.pLimit <> nil then
       computeLimitRegisters(pParse, p, addrEndNoFrom);
+    explainConstantRow(pParse, p);
+    if p^.pWhere <> nil then
+      codeNoFromWhere(pParse, p^.pWhere, addrEndNoFrom);
+    { selectInnerLoop (select.c:1169..1176,1293..1301).  Skip a qualifying
+      row before evaluating its expressions or writing a scalar result.
+      Even though a single row needs no deduplication, DISTINCT still
+      evaluates its expressions before OFFSET. }
+    if sDistinctIsTnct = 0 then
+      codeOffset(v, p^.iOffset, addrEndNoFrom);
+    pDest^.nSdst := nResultCol;
+    if pDest^.iSdst = 0 then
+    begin
+      pDest^.iSdst := pParse^.nMem + 1;
+      pParse^.nMem := pParse^.nMem + nResultCol;
+    end;
     { Multi-row VALUES coroutine register-numbering parity (Phase 6.8.6
       step 5).  C's selectInnerLoop / multiSelectValues route allocates a
       few transient temp regs while emitting the per-row Integer/Yield
@@ -37265,17 +37274,9 @@ begin
     if ((p^.selFlags and SF_MultiValue) <> 0)
        and (pDest^.eDest = SRT_Coroutine) then
       pParse^.nMem := pParse^.nMem + 3;
-    explainConstantRow(pParse, p);
-    { WHERE — bypass body when pWhere is false (mirrors WhereBegin's
-      false-WHERE-term-bypass). }
-    if p^.pWhere <> nil then
-      codeNoFromWhere(pParse, p^.pWhere, addrEndNoFrom);
     if pDest^.eDest <> SRT_Exists then
       sqlite3ExprCodeExprList(pParse, pEList, pDest^.iSdst, 0, SQLITE_ECEL_DUP);
-    { OFFSET — codeOffset emits IfPos to skip the row when iOffset>0.
-      Jumps to addrEndNoFrom (i.e. past the row emission) so this single
-      row is suppressed and the consumer sees zero rows for OFFSET>=1. }
-    if (p^.iOffset <> 0) and (addrEndNoFrom <> 0) then
+    if sDistinctIsTnct <> 0 then
       codeOffset(v, p^.iOffset, addrEndNoFrom);
     if pDest^.eDest = SRT_Output then
       sqlite3VdbeAddOp2(v, OP_ResultRow, pDest^.iSdst, nResultCol)
@@ -37304,10 +37305,10 @@ begin
     end
     else if pDest^.eDest = SRT_Mem then
     begin
-      { SRT_Mem — values are already coded into iSdst (which equals iSDParm
-        in sqlite3CodeSubselect's destination init), so no further dispatch
-        is needed.  Mirrors selectInnerLoop SRT_Mem arm (select.c:1325) which
-        is a no-op when regResult == dest->iSDParm. }
+      { DISTINCT with OFFSET uses separate registers (expr.c:3911..3926).
+        Copy only a surviving row to the scalar result (select.c:1429..1434). }
+      if pDest^.iSdst <> pDest^.iSDParm then
+        sqlite3VdbeAddOp3(v, OP_Copy, pDest^.iSdst, pDest^.iSDParm, nResultCol - 1);
     end
     else if pDest^.eDest = SRT_Discard then
     begin

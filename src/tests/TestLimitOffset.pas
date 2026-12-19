@@ -33,7 +33,7 @@ uses
   SysUtils,
   passqlite3types, passqlite3util, passqlite3vdbe,
   passqlite3codegen, passqlite3main,
-  TestRowCollectCommon;
+  TestRowCollectCommon, TestRowJoinCommon;
 
 var
   db: PTsqlite3;
@@ -59,6 +59,24 @@ begin
   RcExpect(db,'LIMIT -1',         'SELECT a FROM t LIMIT -1',          '1,2,3,4,5,6,7,8,9,10', failures);
   RcExpect(db,'LIMIT -1 OFFSET 7','SELECT a FROM t LIMIT -1 OFFSET 7', '8,9,10', failures);
 
+  { Extend limit.test limit-14.1/14.2 to scalar destinations and skipped
+    expressions.  RjExpect distinguishes no rows, NULL and step errors. }
+  RjExpect(db, 'OFFSET leaves a no-FROM scalar NULL',
+    'SELECT (SELECT 123 LIMIT 1 OFFSET 1)', 'NULL', failures);
+  RcExpect(db, 'negative OFFSET keeps a no-FROM scalar',
+    'SELECT (SELECT 123 LIMIT 1 OFFSET -1)', '123', failures);
+  RjExpect(db, 'OFFSET skips a failing no-FROM expression',
+    'SELECT abs(-9223372036854775808) LIMIT 1 OFFSET 1', '', failures);
+  RcExpect(db, 'OFFSET skips the first UNION ALL expression',
+    'SELECT abs(-9223372036854775808) UNION ALL SELECT 7 LIMIT 1 OFFSET 1',
+    '7', failures);
+  RjExpect(db, 'DISTINCT evaluates expressions before OFFSET',
+    'SELECT DISTINCT abs(-9223372036854775808) LIMIT 1 OFFSET 1',
+    '<step-failed rc=' + IntToStr(SQLITE_ERROR) + '>', failures);
+  RjExpect(db, 'DISTINCT copies only the surviving scalar',
+    'SELECT (SELECT DISTINCT 123 LIMIT 1 OFFSET 0), (SELECT DISTINCT 123 LIMIT 1 OFFSET 1)',
+    '123|NULL', failures);
+
   { A nested LIMIT prevents flattening.  Materialising the middle query
     must stop after the requested number of qualifying rows. }
   RcExpect(db, 'nested UNION ALL row count',
@@ -71,6 +89,9 @@ begin
     'SELECT a FROM (SELECT a FROM (SELECT a FROM t LIMIT 6) WHERE a>2 LIMIT 2 OFFSET 1), (SELECT 1)',
     '4,5', failures);
   RcRunDdl(db, 'CREATE TABLE x(a)');
+  RcRunDdl(db, 'INSERT INTO x SELECT (SELECT CASE WHEN 1 THEN abs(-9223372036854775808) END LIMIT 1 OFFSET 1)');
+  RcExpect(db, 'INSERT stores NULL for a skipped scalar', 'SELECT a IS NULL FROM x', '1', failures);
+  RcRunDdl(db, 'DELETE FROM x');
   RcRunDdl(db, 'INSERT INTO x SELECT a FROM (SELECT * FROM (SELECT a FROM t LIMIT 3) LIMIT 1), (SELECT 1)');
   RcExpect(db, 'INSERT from a limited join', 'SELECT a FROM x', '1', failures);
   RcRunDdl(db, 'DELETE FROM x');
