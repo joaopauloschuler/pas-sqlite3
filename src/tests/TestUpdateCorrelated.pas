@@ -16,7 +16,7 @@ program TestUpdateCorrelated;
 uses
   SysUtils,
   passqlite3types, passqlite3util, passqlite3main, passqlite3vdbe,
-  passqlite3os,
+  passqlite3os, passqlite3codegen,
   TestSqlOracleCommon, TestRowJoinCommon;
 
 var
@@ -297,6 +297,47 @@ begin
   CheckRows('Temporary schema target',
     'INSERT INTO sqlite_temp_schema DEFAULT VALUES RETURNING sqlite_temp_schema.name', 'NULL');
   OracleRun(db, 'ROLLBACK; PRAGMA writable_schema=OFF;');
+
+  { where.c:6377..6427,7079 — only single-row lookups imply DISTINCT.
+    Each correlated scan must deduplicate values before applying LIMIT. }
+  OracleRun(db, 'CREATE TABLE readings(k INTEGER PRIMARY KEY,y);' +
+    'INSERT INTO readings VALUES(1,2),(2,2),(3,4),(4,5),(5,NULL),(6,NULL),(7,4);' +
+    'CREATE TABLE totals(k INTEGER PRIMARY KEY,v);' +
+    'INSERT INTO totals VALUES(1,9),(3,4),(6,2);' +
+    'CREATE TABLE audit(k,v); CREATE TRIGGER record_total AFTER UPDATE ON totals ' +
+    'BEGIN INSERT INTO audit VALUES(new.k,new.v); END;');
+  CheckRows('DISTINCT over an upper bound on the primary key',
+    'SELECT DISTINCT y FROM readings WHERE k<=4', '2;4;5');
+  CheckRows('A lower bound leaves one NULL and one copy of each value',
+    'SELECT DISTINCT y FROM readings WHERE rowid>2', '4;5;NULL');
+  CheckRows('OFFSET counts distinct values within a bounded range',
+    'SELECT DISTINCT y FROM readings WHERE k BETWEEN 1 AND 6 LIMIT 3 OFFSET 1',
+    '4;5;NULL');
+  CheckRows('Descending scan keeps the last occurrence of each value',
+    'SELECT DISTINCT y FROM readings WHERE k<=7 ORDER BY k DESC', '4;NULL;5;2');
+  db^.dbOptFlags := SQLITE_DistinctOpt;
+  CheckRows('Descending scan with the DISTINCT optimization disabled',
+    'SELECT DISTINCT y FROM readings WHERE k<=7 ORDER BY k DESC', '4;NULL;5;2');
+  db^.dbOptFlags := 0;
+  CheckRows('DISTINCT with a single primary key lookup',
+    'SELECT DISTINCT y FROM readings WHERE k=3', '4');
+  CheckRows('DISTINCT over multiple rowid lookups',
+    'SELECT DISTINCT y FROM readings WHERE rowid IN (1,2,2,3,5,6)', '2;4;NULL');
+  CheckRows('A DISTINCT aggregate ignores duplicates and NULLs in the range',
+    'SELECT count(DISTINCT y) FROM readings WHERE k<=6', '3');
+  CheckRows('An aggregate reads distinct rows from the subquery',
+    'SELECT sum(y) FROM (SELECT DISTINCT y FROM readings WHERE k<=4)', '11');
+  CheckRows('UPDATE sums the first three distinct values for each bound',
+    'UPDATE totals SET v=(WITH c AS (SELECT DISTINCT y FROM readings ' +
+    'WHERE readings.k<=totals.k LIMIT 3) SELECT sum(y) FROM c) RETURNING k,v',
+    '1|2;3|6;6|11');
+  CheckRows('Stored totals match the correlated results',
+    'SELECT k,v FROM totals ORDER BY k', '1|2;3|6;6|11');
+  CheckRows('The AFTER UPDATE trigger sees each distinct sum',
+    'SELECT k,v FROM audit ORDER BY rowid', '1|2;3|6;6|11');
+  OracleRun(db, 'CREATE INDEX readings_y ON readings(y)');
+  CheckRows('A secondary index preserves DISTINCT over a rowid list',
+    'SELECT DISTINCT y FROM readings WHERE rowid IN (1,2,3,5,6)', '2;4;NULL');
 
   sqlite3_close(db);
   WriteLn;

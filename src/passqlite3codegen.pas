@@ -23654,11 +23654,10 @@ end;
         the index covers every column the query needs); cost = LogEst(15) = 39.
   Returns 1 on hit (populates pBuilder^.pNew and pWInfo^.a[0]), 0 on miss.
 
-  Today this function returns 0 for every corpus shape because exprAnalyze
-  (whereexpr.c:1122) is still stubbed — until terms get populated eOperator /
-  leftCursor / u.x.leftColumn / prereqRight, the inner whereScanInit walk
-  finds nothing.  The function lands now so 11g.2.c can wire it in
-  immediately after exprAnalyze starts populating WhereTerm fields.
+  For DISTINCT, keep exactly these two WHERE_ONEROW cases.
+  The Pascal-only rowid IN and range shortcuts can visit multiple rows.
+  Leave those to wherePathSolver for duplicate handling, scan order and
+  the DISTINCT row estimate (where.c:6185..6203,7079..7121).
 
   Helpers consumed:
     * whereScanInit / whereScanNext (already ported, see banner above)
@@ -23707,7 +23706,7 @@ begin
     { TUNING: cost of a rowid lookup is 10 → sqlite3LogEst(10) = 33. }
     pLoop^.rRun := 33;
   end
-  else
+  else if (pWInfo^.wctrlFlags and WHERE_WANT_DISTINCT) = 0 then
   begin
     { Phase 6.9-bis 11g.2.f sub-progress 20 — WO_IN arm: rowid IN
       literal-list scan plan.  The C planner places the IPK-IN scan plan
@@ -23808,6 +23807,10 @@ begin
     shortcut so simple `WHERE rowid>?` cases don't pay the planner cost. }
   if pLoop^.wsFlags = 0 then
   begin
+    { ORDER BY still determines which duplicate survives when
+      SQLITE_DistinctOpt is disabled and WHERE_WANT_DISTINCT is clear. }
+    if (pWInfo^.pOrderBy <> nil)
+       or ((pWInfo^.wctrlFlags and WHERE_WANT_DISTINCT) <> 0) then Exit(0);
     { 9.4.divbug.87.029 (indexA-1.2) — defer to the cost-based planner
       whenever pTab has ANY index, partial or not.  A partial index whose
       WHERE clause is implied by the query's WHERE terms is a valid (and
@@ -23891,22 +23894,15 @@ begin
     pLoop^.maskSelf := 1; { sqlite3WhereGetMask(&pWInfo^.sMaskSet, iCur) }
     whereInfoLevels(pWInfo)[0].iTabCur := iCur;
     pWInfo^.nRowOut := pLoop^.nOut;
-    { where.c whereShortCut sets nOBSat = pOrderBy->nExpr unconditionally
-      because every plan it produces is WHERE_ONEROW (IPK-EQ / IN /
-      unique-index-EQ): a one-row result trivially satisfies any ORDER BY.
-      The Pascal port additionally folds an IPK *range* scan into this
-      shortcut (a stand-in for the full whereLoopAddBtree path); a range
-      scan visits many rows, so its b-tree traversal order only satisfies
-      ORDER BY rowid — never ORDER BY on an arbitrary column.  Claiming
-      nOBSat = nExpr there made select.c skip the sorter and emit rows in
-      raw rowid order (9.4.divbug.13).  Restrict the nOBSat=nExpr claim to
-      genuine ONEROW plans; range plans leave nOBSat at its zeroed default
-      so select.c installs the sorter. }
-    if (pWInfo^.pOrderBy <> nil)
-       and ((pLoop^.wsFlags and WHERE_ONEROW) <> 0) then
-      pWInfo^.nOBSat := i8(pWInfo^.pOrderBy^.nExpr);
-    if (pWInfo^.wctrlFlags and WHERE_WANT_DISTINCT) <> 0 then
-      pWInfo^.eDistinct := WHERE_DISTINCT_UNIQUE;
+    { where.c:6424..6427 — only a one-row lookup trivially satisfies
+      both ORDER BY and DISTINCT (9.4.divbug.13, 9.4.8.f.3.r). }
+    if (pLoop^.wsFlags and WHERE_ONEROW) <> 0 then
+    begin
+      if pWInfo^.pOrderBy <> nil then
+        pWInfo^.nOBSat := i8(pWInfo^.pOrderBy^.nExpr);
+      if (pWInfo^.wctrlFlags and WHERE_WANT_DISTINCT) <> 0 then
+        pWInfo^.eDistinct := WHERE_DISTINCT_UNIQUE;
+    end;
     if scan.iEquiv > 1 then
       pLoop^.wsFlags := pLoop^.wsFlags or WHERE_TRANSCONS;
     {$IFDEF SQLITE_DEBUG}
