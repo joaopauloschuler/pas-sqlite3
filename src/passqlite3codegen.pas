@@ -1671,6 +1671,7 @@ const
   SQLITE_CoverIdxScan   = u32($00000020);  { covering-index scan opt (sqliteInt.h:1904) }
   SQLITE_DistinctOpt    = u32($00000010);
   SQLITE_GroupByOrder   = u32($00000004);  { GROUP BY cover of ORDER BY (sqliteInt.h:1901) }
+  SQLITE_FactorOutConst = u32($00000008);  { Constant factoring (sqliteInt.h:1902) }
   SQLITE_OrderByIdxJoin = u32($00000040);  { ORDER BY of joins via index (sqliteInt.h:1905) }
   SQLITE_OmitNoopJoin   = u32($00000100);
   SQLITE_Stat4          = u32($00000800);
@@ -29392,7 +29393,7 @@ end_of_recursive:
   p^.pLimit   := pLimit;
 end;
 
-{ sqlite3GetVdbe — get or create a VDBE for this Parse context }
+{ sqlite3GetVdbe — get or create a VDBE for this Parse context (select.c:2472–2482) }
 function sqlite3GetVdbe(pParse: PParse): PVdbe;
 begin
   if pParse^.pVdbe <> nil then
@@ -29400,7 +29401,8 @@ begin
     Result := pParse^.pVdbe;
     Exit;
   end;
-  if pParse^.pToplevel = nil then
+  if (pParse^.pToplevel = nil)
+     and OptimizationEnabled(pParse^.db, SQLITE_FactorOutConst) then
     pParse^.parseFlags := pParse^.parseFlags or PARSEFLAG_OkConstFactor;
   Result := sqlite3VdbeCreate(pParse);
 end;
