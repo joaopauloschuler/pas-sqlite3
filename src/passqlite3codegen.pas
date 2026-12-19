@@ -34690,6 +34690,40 @@ var
     sqlite3ExprCodeExprList(pParse, p^.pOrderBy, regBase, regOrig, flags);
   end;
 
+  { DISTINCT with OFFSET uses separate registers even if DISTINCT later
+    becomes GROUP BY (expr.c:3911..3926). Only a row that passed OFFSET
+    can replace the initial NULLs in the scalar result (select.c:1429..1434). }
+  procedure EmitScalarRow(nResultCol: i32);
+  begin
+    if pDest^.iSdst <> pDest^.iSDParm then
+      sqlite3VdbeAddOp3(v, OP_Copy, pDest^.iSdst, pDest^.iSDParm, nResultCol - 1);
+  end;
+
+  { A scalar destination has preallocated result registers. Move all
+    columns into the sort record after reading any ORDER BY aliases
+    (select.c:778..787), leaving those registers NULL for the drain. }
+  procedure CodeSortPayload(regPayload, nResultCol, copyOp: i32);
+  var
+    i: i32;
+  begin
+    if pDest^.eDest = SRT_Mem then
+      sqlite3ExprCodeMove(pParse, pDest^.iSdst, regPayload, nResultCol)
+    else
+      for i := 0 to nResultCol - 1 do
+        sqlite3VdbeAddOp2(v, copyOp, pDest^.iSdst + i, regPayload + i);
+  end;
+
+  { Sorted scalar results come directly from the sorter into iSdst
+    (select.c:1423..1427,1734..1739). A duplicate can bypass the move,
+    so clear the scalar before OFFSET can skip all the sorted rows. }
+  procedure PrepareScalarSortTail;
+  begin
+    if pDest^.eDest <> SRT_Mem then Exit;
+    pDest^.iSDParm := pDest^.iSdst;
+    if p^.iOffset <> 0 then
+      sqlite3VdbeAddOp2(v, OP_Null, 0, pDest^.iSdst);
+  end;
+
   { selectInnerLoop (select.c:1307..1351). A recursive FIFO uses the
     same rowid table as SRT_EphemTab. For UNION, skip rows already in
     the adjacent distinct index before allocating a rowid. }
@@ -34806,12 +34840,7 @@ var
       sqlite3ReleaseTempReg(pParse, r1);
     end
     else if pDest^.eDest = SRT_Mem then
-    begin
-      { DISTINCT with OFFSET uses separate registers (expr.c:3911..3926).
-        Copy only a surviving row to the scalar result (select.c:1429..1434). }
-      if pDest^.iSdst <> pDest^.iSDParm then
-        sqlite3VdbeAddOp3(v, OP_Copy, pDest^.iSdst, pDest^.iSDParm, nResultCol - 1);
-    end
+      EmitScalarRow(nResultCol)
     else if pDest^.eDest = SRT_Discard then
     begin
       { SRT_Discard — `SELECT <expr-list>;` in a trigger body (codeTriggerProgram
@@ -36759,6 +36788,12 @@ begin
       if pHavingLoc <> nil then
         sqlite3ExprIfFalse(pParse, pHavingLoc, addrOutputRow + 1,
                            SQLITE_JUMPIFNULL);
+      { selectInnerLoop (select.c:1169..1176,1293..1301,8736). Skip
+        ordinary groups after HAVING and before evaluating the result.
+        A remaining DISTINCT must see the row first. A secondary sorter
+        applies OFFSET when it drains. }
+      if not needSortOB and ((p^.selFlags and SF_Distinct) = 0) then
+        codeOffset(v, p^.iOffset, addrOutputRow + 1);
       { Render result row (post-finalize so directMode=0; TK_AGG_COLUMN
         reads from accumulator-col regs, TK_AGG_FUNCTION from func regs). }
       nResultCol     := p^.pEList^.nExpr;
@@ -36798,19 +36833,8 @@ begin
         sqlite3VdbeChangeP5(v, OPFLAG_USESEEKRESULT);
         sqlite3ReleaseTempReg(pParse, rDistTmp);
       end;
-      { OFFSET — codeOffset (select.c:1170..1173, 1299..1301) inside
-        selectInnerLoop, reached from select.c:8736 via the GROUP BY
-        output subroutine.  When no secondary ORDER BY sorter is in play
-        (needSortOB=False — GROUP BY ordering satisfies ORDER BY, or no
-        ORDER BY), decrement p^.iOffset and Return from the output
-        subroutine without emitting when OFFSET still positive.  Target
-        is addrOutputRow+1 (the OP_Return after the IfPos iUseFlag gate),
-        mirroring iContinue passed as `addrOutputRow+1` at select.c:8738.
-        The needSortOB branch applies OFFSET post-sort in the drain
-        below.  Closes select4-10.5/10.6: DISTINCT->GROUP BY transformed
-        SELECT with LIMIT/OFFSET ignored OFFSET entirely. }
-      if (p^.iOffset > 0) and (not needSortOB) then
-        sqlite3VdbeAddOp3(v, OP_IfPos, p^.iOffset, addrOutputRow + 1, 1);
+      if not needSortOB and ((p^.selFlags and SF_Distinct) <> 0) then
+        codeOffset(v, p^.iOffset, addrOutputRow + 1);
       if needSortOB then
       begin
         { Push (orderKeys + resultCols) into the ORDER BY sorter.
@@ -36820,9 +36844,7 @@ begin
         regSortBaseOB := sqlite3GetTempRange(pParse,
                                              nOrderByOB + nResultCol);
         CodeSortKeys(regSortBaseOB, pDest^.iSdst);
-        for iOB := 0 to nResultCol - 1 do
-          sqlite3VdbeAddOp2(v, OP_Copy, pDest^.iSdst + iOB,
-                            regSortBaseOB + nOrderByOB + iOB);
+        CodeSortPayload(regSortBaseOB + nOrderByOB, nResultCol, OP_Copy);
         regSortRecOB := sqlite3GetTempReg(pParse);
         sqlite3VdbeAddOp3(v, OP_MakeRecord, regSortBaseOB,
                           nOrderByOB + nResultCol, regSortRecOB);
@@ -36833,6 +36855,8 @@ begin
       end
       else if pDest^.eDest = SRT_Output then
         sqlite3VdbeAddOp2(v, OP_ResultRow, pDest^.iSdst, nResultCol)
+      else if pDest^.eDest = SRT_Mem then
+        EmitScalarRow(nResultCol)
       else if pDest^.eDest = SRT_Coroutine then
       begin
         { 10.1.48.a — yield each grouped row to the consumer coroutine.
@@ -36961,6 +36985,7 @@ begin
                                          'USE TEMP B-TREE FOR %s',
                                          ['ORDER BY']),
                           P4_DYNAMIC);
+        PrepareScalarSortTail;
         iSortPTabOB    := pParse^.nTab; Inc(pParse^.nTab);
         regSortOutOB   := sqlite3GetTempReg(pParse);
         sqlite3VdbeAddOp3(v, OP_OpenPseudo, iSortPTabOB, regSortOutOB,
@@ -37002,22 +37027,6 @@ begin
           sqlite3ReleaseTempReg(pParse, r2);
           sqlite3ReleaseTempReg(pParse, r1);
         end
-        else if pDest^.eDest = SRT_Mem then
-        begin
-          { misc5-3.1 — scalar subquery (SRT_Mem) with GROUP BY + an
-            ORDER BY that references an aggregate not in the select list
-            (e.g. `(SELECT a FROM t GROUP BY a ORDER BY sum(b) DESC)`).
-            C selectInnerLoop SRT_Mem arm (select.c:1422..1436): the result
-            columns are already evaluated into regResult == iParm
-            (sqlite3CodeSubselect sets dest.iSdst = dest.iSDParm), so the
-            sorted first row sitting in pDest^.iSdst already is the answer.
-            When the drained register block differs from iSDParm, copy it
-            over.  The LIMIT 1 that sqlite3CodeSubselect attaches breaks the
-            drain after this first row (OP_DecrJumpZero below). }
-          if pDest^.iSdst <> pDest^.iSDParm then
-            sqlite3VdbeAddOp3(v, OP_Copy, pDest^.iSdst, pDest^.iSDParm,
-                              nResultCol - 1);
-        end
         else if pDest^.eDest = SRT_Set then
         begin
           { Sorter-drain disposal for SRT_Set (IN-RHS subselect with outer
@@ -37057,7 +37066,7 @@ begin
                                  pDest^.iSdst, iUF2);
           sqlite3ReleaseTempReg(pParse, r1);
         end
-        else
+        else if pDest^.eDest <> SRT_Mem then
           sqlite3VdbeAddOp2(v, OP_ResultRow, pDest^.iSdst, nResultCol);
         { LIMIT on sorter drain — generateSortTail (select.c:1740..1748).
           When LIMIT applies to the post-sort row stream, decrement after
@@ -37281,6 +37290,11 @@ begin
     sqlite3VdbeAddOp2(v, OP_Goto, 0, iBreakW);
     sqlite3VdbeResolveLabel(v, addrGosubW);
 
+    { As in selectInnerLoop (select.c:1169..1176,1293..1301), only
+      DISTINCT or a pending sort needs results for skipped rows. }
+    if (bSortW = 0) and (iTabTnct < 0) then
+      codeOffset(v, p^.iOffset, iContW);
+
     { Inner-loop subroutine: evaluate the row for the caller's destination.
       For window-function exprs sqlite3ExprCodeTarget returns the
       pre-populated regResult (no opcode emitted), so guard with OP_Copy
@@ -37305,6 +37319,8 @@ begin
       sqlite3VdbeAddOp4Int(v, OP_IdxInsert, iTabTnct, rDistTmp,
                            pDest^.iSdst, nResultCol);
       sqlite3ReleaseTempReg(pParse, rDistTmp);
+      if bSortW = 0 then
+        codeOffset(v, p^.iOffset, iContW);
     end;
 
     if bSortW <> 0 then
@@ -37312,9 +37328,7 @@ begin
       regSortBaseW := pParse^.nMem + 1;
       Inc(pParse^.nMem, sortNKeyW + nResultCol);
       CodeSortKeys(regSortBaseW, pDest^.iSdst);
-      for jj := 0 to nResultCol - 1 do
-        sqlite3VdbeAddOp2(v, OP_SCopy, pDest^.iSdst + jj,
-                          regSortBaseW + sortNKeyW + jj);
+      CodeSortPayload(regSortBaseW + sortNKeyW, nResultCol, OP_SCopy);
       Inc(pParse^.nMem); regSortRecW := pParse^.nMem;
       sqlite3VdbeAddOp3(v, OP_MakeRecord, regSortBaseW,
                         sortNKeyW + nResultCol, regSortRecW);
@@ -37334,43 +37348,17 @@ begin
         (select.c:1384..1407 / codegen.pas:35298): codeOffset skips the row
         before disposal, then MakeRecord with the affinity in dest.zAffSdst,
         IdxInsert into the set cursor, and DecrJumpZero for LIMIT. }
-      if p^.iOffset <> 0 then
-        codeOffset(v, p^.iOffset, iContW);
       r1 := sqlite3GetTempReg(pParse);
       sqlite3VdbeAddOp4(v, OP_MakeRecord, pDest^.iSdst, nResultCol, r1,
                         pDest^.zAffSdst, nResultCol);
       sqlite3VdbeAddOp4Int(v, OP_IdxInsert, pDest^.iSDParm, r1,
                            pDest^.iSdst, nResultCol);
       sqlite3ReleaseTempReg(pParse, r1);
-      if p^.iLimit <> 0 then
-        sqlite3VdbeAddOp2(v, OP_DecrJumpZero, p^.iLimit, iBreakW);
     end
     else if pDest^.eDest = SRT_Coroutine then
-    begin
-      { Windowed SELECT as the body of a FROM-subquery/view: the caller codes
-        it with eDest = SRT_Coroutine.  Yield each row to the consumer instead
-        of emitting ResultRow.  Mirrors selectInnerLoop's shared SRT_Coroutine
-        /SRT_Output case (select.c:1441..1451): OFFSET/LIMIT handling is the
-        same as SRT_Output, only the per-row dispatch differs (OP_Yield
-        pDest->iSDParm instead of OP_ResultRow). }
-      if p^.iOffset <> 0 then
-        codeOffset(v, p^.iOffset, iContW);
-      sqlite3VdbeAddOp1(v, OP_Yield, pDest^.iSDParm);
-      if p^.iLimit <> 0 then
-        sqlite3VdbeAddOp2(v, OP_DecrJumpZero, p^.iLimit, iBreakW);
-    end
+      sqlite3VdbeAddOp1(v, OP_Yield, pDest^.iSDParm)
     else if pDest^.eDest = SRT_Mem then
-    begin
-      { SRT_Mem (scalar/expr sub-SELECT, e.g. `SELECT (SELECT row_number()
-        OVER())`): the result columns are already coded into pDest^.iSdst
-        (= iSDParm for SRT_Mem) by the per-column loop above.  Mirrors
-        selectInnerLoop's SRT_Mem case (select.c:1428..1436) — no ResultRow;
-        the injected LIMIT 1 jumps out of the scan for us. }
-      if p^.iOffset <> 0 then
-        codeOffset(v, p^.iOffset, iContW);
-      if p^.iLimit <> 0 then
-        sqlite3VdbeAddOp2(v, OP_DecrJumpZero, p^.iLimit, iBreakW);
-    end
+      EmitScalarRow(nResultCol)
     else if (pDest^.eDest = SRT_Upfrom) or (pDest^.eDest = SRT_Table) then
     begin
       { rowvalue-30.1 — UPDATE…FROM whose synthesised FROM-driven SELECT
@@ -37383,8 +37371,6 @@ begin
         WITHOUT-ROWID PK key prefix of length iSDParm2; skip rows whose first
         col is NULL.  SRT_Table (VIEW / vtab target): MakeRecord + NewRowid +
         Insert(APPEND). }
-      if p^.iOffset <> 0 then
-        codeOffset(v, p^.iOffset, iContW);
       r1 := sqlite3GetTempReg(pParse);
       if pDest^.eDest = SRT_Upfrom then
       begin
@@ -37412,8 +37398,6 @@ begin
         sqlite3ReleaseTempReg(pParse, r2);
       end;
       sqlite3ReleaseTempReg(pParse, r1);
-      if p^.iLimit <> 0 then
-        sqlite3VdbeAddOp2(v, OP_DecrJumpZero, p^.iLimit, iBreakW);
     end
     else if pDest^.eDest = SRT_Exists then
     begin
@@ -37423,23 +37407,16 @@ begin
         selectInnerLoop's SRT_Exists arm (select.c:1412..1416): set the
         exists register, then break out of the scan (one row is enough).
         No ResultRow / result-column evaluation is needed. }
-      if p^.iOffset <> 0 then
-        codeOffset(v, p^.iOffset, iContW);
       sqlite3VdbeAddOp2(v, OP_Integer, 1, pDest^.iSDParm);
       sqlite3VdbeAddOp2(v, OP_Goto, 0, iBreakW);
     end
     else
-    begin
-      { OFFSET skip — jump to iContW (which OP_Returns to Step) without emitting
-        ResultRow.  Mirrors select.c codeOffset placement. }
-      if p^.iOffset <> 0 then
-        codeOffset(v, p^.iOffset, iContW);
       sqlite3VdbeAddOp2(v, OP_ResultRow, pDest^.iSdst, nResultCol);
-      { LIMIT — decrement counter, jump to iBreakW when it hits zero.  iBreakW
-        is *outside* the Gosub subroutine, so the Step coroutine never resumes. }
-      if p^.iLimit <> 0 then
-        sqlite3VdbeAddOp2(v, OP_DecrJumpZero, p^.iLimit, iBreakW);
-    end;
+
+    { select.c:1522. The sort tail handles its own LIMIT. EXISTS
+      already jumped to iBreakW on the first qualifying row. }
+    if (bSortW = 0) and (p^.iLimit <> 0) and (pDest^.eDest <> SRT_Exists) then
+      sqlite3VdbeAddOp2(v, OP_DecrJumpZero, p^.iLimit, iBreakW);
 
     sqlite3VdbeResolveLabel(v, iContW);
     sqlite3VdbeAddOp1(v, OP_Return, regGosubW);
@@ -37447,9 +37424,7 @@ begin
 
     if bSortW <> 0 then
     begin
-      { generateSortTail — drain the sorter, emit ResultRow per row.
-        OFFSET applies post-sort via OP_IfPos; LIMIT not supported here
-        (gated off above). }
+      PrepareScalarSortTail;
       { explainTempTable("ORDER BY") — generateSortTail entry
         (select.c:1702..1711).  This hand-rolled window-arm sorter never
         gets planner help (nOBSat is always 0 here), so it is always the
@@ -37507,14 +37482,7 @@ begin
         { Windowed coroutine subquery WITH outer ORDER BY: drain the sorter and
           yield each row.  Mirrors selectInnerLoop SRT_Coroutine (select.c:1448). }
         sqlite3VdbeAddOp1(v, OP_Yield, pDest^.iSDParm)
-      else if pDest^.eDest = SRT_Mem then
-        { generateSortTail SRT_Mem (select.c:1849..1852) — scalar subquery:
-          the result columns are already in pDest^.iSdst from the OP_Column
-          loop above and the injected LIMIT 1 terminates the drain below.
-          Emitting OP_ResultRow here instead leaked the subquery's rows into
-          the outer statement's result set (window1-33.2: [6 6 6 1] for
-          [6 1]). }
-      else
+      else if pDest^.eDest <> SRT_Mem then
         sqlite3VdbeAddOp2(v, OP_ResultRow, pDest^.iSdst, nResultCol);
       { LIMIT on sorter drain — generateSortTail (select.c:1740..1748).
         Decrement the LIMIT counter after each drained row; once it hits
@@ -38317,15 +38285,7 @@ begin
             sqlite3VdbeAddOp2(v, OP_Copy, r1, pDest^.iSdst + i);
         end;
         if pDest^.eDest = SRT_Mem then
-        begin
-          { SRT_Mem (scalar TK_SELECT subquery) — selectInnerLoop
-            select.c:1422..1435.  Move the single aggregate result row into
-            the caller's result register(s); the LIMIT clause terminates the
-            loop.  iSdst==iSDParm in the common case, so the copy is elided. }
-          if pDest^.iSdst <> pDest^.iSDParm then
-            sqlite3VdbeAddOp3(v, OP_Copy, pDest^.iSdst, pDest^.iSDParm,
-                              nResultCol - 1);
-        end
+          EmitScalarRow(nResultCol)
         else if pDest^.eDest = SRT_Output then
           sqlite3VdbeAddOp2(v, OP_ResultRow, pDest^.iSdst, nResultCol)
         else if pDest^.eDest = SRT_Coroutine then
@@ -39087,9 +39047,7 @@ begin
       begin
         { pushOntoSorter — copy iSdst payload after the keys, then
           MakeRecord + SorterInsert. }
-        for jj := 0 to nResultCol - 1 do
-          sqlite3VdbeAddOp2(v, OP_SCopy, pDest^.iSdst + jj,
-                            regSortBase + sortNKey + jj);
+        CodeSortPayload(regSortBase + sortNKey, nResultCol, OP_SCopy);
         Inc(pParse^.nMem); regSortRec := pParse^.nMem;
         sqlite3VdbeAddOp3(v, OP_MakeRecord, regSortBase,
                           sortNKey + nResultCol, regSortRec);
@@ -39140,10 +39098,7 @@ begin
 
       if bSort <> 0 then
       begin
-        { generateSortTail — drain sorter and emit ResultRow per row.
-          OFFSET applied post-sort via IfPos; LIMIT applied via
-          DecrJumpZero after ResultRow.  Mirrors select.c:1673
-          generateSortTail. }
+        PrepareScalarSortTail;
         Inc(pParse^.nMem); regSortOut := pParse^.nMem;
         iSortTab := pParse^.nTab; Inc(pParse^.nTab);
         sqlite3VdbeAddOp3(v, OP_OpenPseudo, iSortTab, regSortOut,
@@ -39768,9 +39723,7 @@ begin
         else
           sqlite3VdbeJumpHere(v, iSkipTopN);
       end;
-      if pDest^.eDest = SRT_Mem then
-        pDest^.iSDParm := pDest^.iSdst
-      else if pDest^.eDest = SRT_Set then
+      if pDest^.eDest = SRT_Set then
         pDest^.iSDParm2 := 0;  { no Bloom filter for sorted sets }
     end
     else if pDest^.eDest = SRT_Output then
@@ -39781,13 +39734,7 @@ begin
     end
     else if pDest^.eDest = SRT_Mem then
     begin
-      { selectInnerLoop:1422..1438 — scalar subquery disposal.  Result
-        registers were coded directly into iSdst (== iSDParm) above; no
-        further emit is needed here.  sqlite3CodeSubselect always installs
-        LIMIT 1, so the OP_DecrJumpZero below breaks the loop after the
-        first matching row.  Mirrors the "LIMIT clause will jump out of
-        the loop" comment in C. }
-      Assert(pDest^.iSdst = pDest^.iSDParm);
+      EmitScalarRow(nResultCol);
       if p^.iLimit <> 0 then
         sqlite3VdbeAddOp2(v, OP_DecrJumpZero, p^.iLimit, pWInfo^.iBreak);
     end
@@ -39950,16 +39897,7 @@ begin
     end;
     if addrSortBrk = 0 then
       addrSortBrk := sqlite3VdbeMakeLabel(pParse);
-    { generateSortTail (select.c:1734..1737) — for a scalar subquery
-      (SRT_Mem) with an OFFSET, re-initialise the destination register to
-      NULL before draining the sorter.  The inner-loop pushOntoSorter arm
-      already coded the candidate value into pDest^.iSdst while scanning, so
-      without this NULL reset an OFFSET that skips every sorted row would
-      still leave that stale scan value in the result register (the IfPos
-      below jumps over the Column readback).  subquery2-6.5: OFFSET 5 over a
-      one-row table must yield empty, not the row's value. }
-    if (pDest^.eDest = SRT_Mem) and (p^.iOffset <> 0) then
-      sqlite3VdbeAddOp2(v, OP_Null, 0, pDest^.iSdst);
+    PrepareScalarSortTail;
     if bUseSorter <> 0 then
     begin
       Inc(pParse^.nMem); regSortOut := pParse^.nMem;

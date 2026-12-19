@@ -274,6 +274,80 @@ begin
     'SELECT call_number(y),y FROM q ORDER BY 2 LIMIT 2 OFFSET 1',
     '1|2;2|3', 2);
 
+  { expr.c:3911..3926, select.c:1172,1299,1429..1434. DISTINCT stages
+    each candidate separately, including after a rewrite to GROUP BY. }
+  RcRunDdl(db, 'CREATE TABLE s(y)');
+  RcRunDdl(db, 'INSERT INTO s VALUES(1),(2),(2),(NULL),(NULL),(3)');
+  RjExpect(db, 'scalar DISTINCT rewritten to GROUP BY',
+    'SELECT (SELECT DISTINCT y FROM s WHERE y<=2 ORDER BY y DESC LIMIT 1 OFFSET 1)',
+    '1', failures);
+  RjExpect(db, 'duplicates consume no OFFSET',
+    'SELECT (SELECT DISTINCT y FROM s WHERE y IS NOT NULL LIMIT (SELECT 2) OFFSET 2)',
+    '3', failures);
+  RjExpect(db, 'DISTINCT after grouping counts only different results',
+    'SELECT (SELECT DISTINCT count(*) FROM s GROUP BY y LIMIT 1 OFFSET 1)',
+    '1', failures);
+  ExpectCalls('DISTINCT evaluates candidates before OFFSET',
+    'SELECT (SELECT DISTINCT call_number(y) FROM s LIMIT 1 OFFSET 1)', '2', 2);
+  ExpectCalls('plain GROUP BY skips expressions after HAVING',
+    'SELECT (SELECT call_number(y) FROM s GROUP BY y HAVING count(*)=1 LIMIT 1 OFFSET 1)',
+    '1', 1);
+  ExpectCalls('no surviving group leaves the scalar NULL',
+    'SELECT (SELECT call_number(max(y)) FROM s GROUP BY y LIMIT 1 OFFSET 99)',
+    'NULL', 0);
+  RjExpect(db, 'a skipped group cannot raise an overflow',
+    'SELECT (SELECT CASE WHEN y IS NULL THEN abs(-9223372036854775808) ELSE y END ' +
+    'FROM s GROUP BY y LIMIT 1 OFFSET 1)', '1', failures);
+  ExpectCalls('secondary sort uses the alias and clears skipped candidates',
+    'SELECT (SELECT call_number(y) AS k FROM s GROUP BY y ORDER BY k DESC LIMIT 1 OFFSET 99)',
+    'NULL', 4);
+  RjExpect(db, 'window DISTINCT returns only a surviving row',
+    'SELECT (SELECT DISTINCT rank() OVER (ORDER BY y) FROM s LIMIT 1 OFFSET 1), ' +
+    '(SELECT DISTINCT rank() OVER (ORDER BY y) FROM s ORDER BY 1 DESC LIMIT 1 OFFSET 1)',
+    '3|4', failures);
+  ExpectCalls('window OFFSET skips the result expression',
+    'SELECT (SELECT call_number(row_number() OVER ()) FROM s LIMIT 1 OFFSET 99)',
+    'NULL', 0);
+
+  { An ordered DISTINCT scan must count a leading NULL exactly once.
+    The cleared previous-row register is different from any data NULL. }
+  RcRunDdl(db, 'CREATE INDEX sy ON s(y)');
+  RjExpect(db, 'ordered DISTINCT keeps the first NULL',
+    'SELECT DISTINCT y FROM s INDEXED BY sy', 'NULL;1;2;3', failures);
+  RjExpect(db, 'ordered DISTINCT counts one NULL before OFFSET',
+    'SELECT (SELECT DISTINCT y FROM s INDEXED BY sy LIMIT 1 OFFSET 1)', '1', failures);
+  RjExpect(db, 'indexed GROUP BY cannot leak the last row',
+    'SELECT (SELECT y FROM s GROUP BY y LIMIT 1 OFFSET 99)', 'NULL', failures);
+  RcRunDdl(db, 'DELETE FROM saved');
+  RcRunDdl(db, 'DELETE FROM audit');
+  RjExpect(db, 'correlated DISTINCT returns a value then missing rows',
+    'INSERT INTO saved SELECT (SELECT DISTINCT y FROM s WHERE y>=o.a ' +
+    'ORDER BY y LIMIT 1 OFFSET 1) FROM t o WHERE o.a<=4 ORDER BY o.a RETURNING v',
+    '2;3;NULL;NULL', failures);
+  RjExpect(db, 'correlated GROUP BY resets the scalar for each row',
+    'INSERT INTO saved SELECT (SELECT sum(y) FROM s WHERE y>=o.a ' +
+    'GROUP BY y LIMIT 1 OFFSET 1) FROM t o WHERE o.a<=4 ORDER BY o.a RETURNING v',
+    '4;3;NULL;NULL', failures);
+  RjExpect(db, 'INSERT stores the surviving scalars',
+    'SELECT v FROM saved ORDER BY rowid', '2;3;NULL;NULL;4;3;NULL;NULL', failures);
+  RjExpect(db, 'trigger sees each scalar including NULL',
+    'SELECT v FROM audit ORDER BY rowid', '2;3;NULL;NULL;4;3;NULL;NULL', failures);
+  RcRunDdl(db, 'CREATE TABLE pair(a,b)');
+  RcRunDdl(db, 'INSERT INTO pair VALUES(0,0)');
+  RjExpect(db, 'UPDATE copies both DISTINCT columns',
+    'UPDATE pair SET (a,b)=(SELECT DISTINCT y,y*10 FROM s WHERE y IS NOT NULL ' +
+    'LIMIT 1 OFFSET 1) RETURNING a,b', '2|20', failures);
+  RjExpect(db, 'UPDATE clears both columns when the sort has no survivor',
+    'UPDATE pair SET (a,b)=(SELECT y,y*10 FROM s GROUP BY y ORDER BY 2 DESC ' +
+    'LIMIT 1 OFFSET 99) RETURNING a,b', 'NULL|NULL', failures);
+  RjExpect(db, 'moving a text result to the sorter leaves NULL behind',
+    'UPDATE pair SET (a,b)=(SELECT DISTINCT y,quote(y) FROM s NOT INDEXED ' +
+    'ORDER BY 1 LIMIT 1 OFFSET 99) RETURNING a,b', 'NULL|NULL', failures);
+  RcRunDdl(db, 'INSERT INTO pair VALUES(NULL,NULL),(1,2)');
+  RcRunDdl(db, 'CREATE INDEX pair_ab ON pair(a,b)');
+  RjExpect(db, 'ordered DISTINCT keeps one all-NULL pair',
+    'SELECT DISTINCT a,b FROM pair INDEXED BY pair_ab', 'NULL|NULL;1|2', failures);
+
   sqlite3_close(db);
 
   if failures = 0 then begin

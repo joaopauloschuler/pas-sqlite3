@@ -9938,6 +9938,7 @@ var
   rBd:     Double;        { OP_Add/Sub/Mul/Div/Rem: right operand real }
   opBd:    u8;            { OP_ShiftLeft/Right: opcode byte }
   uAd:     u64;           { OP_ShiftLeft/Right: unsigned intermediate }
+  nullFlag: u16;          { OP_Null: MEM_Null with optional MEM_Cleared }
   flags1d: u16;           { OP_Eq/.../Ge: saved pIn1 flags }
   flags3d: u16;           { OP_Eq/.../Ge: saved pIn3 flags }
   resd:    i32;           { OP_Eq/.../Ge: compare result }
@@ -10258,22 +10259,24 @@ begin
     OP_BeginSubrtn,
     OP_Null: begin
       n := pOp^.p3 - pOp^.p2;
-      pOut := @aMem[pOp^.p2];
-      pOut^.flags := MEM_Null;
-      if n > 0 then begin
-        i := 0;
-        while i < n do begin
-          Inc(i);
-          pDest := @aMem[pOp^.p2 + i];
-          pDest^.flags := MEM_Null;
-        end;
+      pOut := out2Prerelease(v, pOp);
+      nullFlag := MEM_Null;
+      if pOp^.p1 <> 0 then nullFlag := nullFlag or MEM_Cleared;
+      pOut^.flags := nullFlag;
+      pOut^.n := 0;
+      while n > 0 do begin
+        Inc(pOut);
+        sqlite3VdbeMemSetNull(pOut);
+        pOut^.flags := nullFlag;
+        pOut^.n := 0;
+        Dec(n);
       end;
     end;
 
     { ────── OP_SoftNull ────── (vdbe.c:1542) }
     OP_SoftNull: begin
       pOut := @aMem[pOp^.p1];
-      pOut^.flags := MEM_Null or MEM_Cleared;
+      pOut^.flags := (pOut^.flags and not u16(MEM_Undefined or MEM_AffMask)) or MEM_Null;
     end;
 
     { ────── OP_Blob ────── (vdbe.c:1556) }
@@ -10385,8 +10388,11 @@ begin
       pOut := @aMem[pOp^.p2];
       i := 0;
       while i < n do begin
+        { vdbe.c:1619..1632. Leave the source NULL and give the
+          destination its own copy of any ephemeral value. }
         sqlite3VdbeMemMove(pOut, pIn1);
-        pIn1^.flags := MEM_Undefined;
+        if (pOut^.flags and MEM_Ephem) <> 0 then
+          if sqlite3VdbeMemMakeWriteable(pOut) <> SQLITE_OK then goto no_mem;
         Inc(pIn1);
         Inc(pOut);
         Inc(i);
@@ -11742,8 +11748,10 @@ begin
       end else if ((flags1d or flags3d) and MEM_Null) <> 0 then begin
         { At least one NULL }
         if (pOp^.p5 and SQLITE_NULLEQ) <> 0 then begin
-          { NULLEQ: compare NULLs as equal }
-          if (flags1d and flags3d and MEM_Null) <> 0 then
+          { vdbe.c:2322..2329. Ordered DISTINCT marks its initial
+            previous value as cleared, so even a first NULL is new. }
+          if ((flags1d and flags3d and MEM_Null) <> 0)
+             and ((flags3d and MEM_Cleared) = 0) then
             resd := 0  { both NULL → equal }
           else if (flags3d and MEM_Null) <> 0 then
             resd := -1
