@@ -9026,6 +9026,30 @@ begin
   Result := Trunc(r * 134217728.0);
 end;
 
+{ resolve.c:1140..1161 — only the definition matched for this argument
+  count can supply a planner hint. Validate the original argument before
+  name resolution can replace it with an alias or report a child error. }
+procedure resolveLikelihood(pParse: PParse; pExpr: PExpr; pDef: PTFuncDef; nArg: i32);
+begin
+  if (pDef = nil) or ((pDef^.funcFlags and SQLITE_FUNC_UNLIKELY) = 0) then Exit;
+  ExprSetProperty(pExpr, EP_Unlikely);
+  if nArg = 2 then
+  begin
+    pExpr^.iTable := exprProbability(ExprListItems(pExpr^.x.pList)[1].pExpr);
+    if pExpr^.iTable < 0 then
+    begin
+      sqlite3ErrorMsgArgs(pParse,
+        'second argument to %s() must be a constant between 0.0 and 1.0',
+        [pExpr^.u.zToken]);
+      sqlite3RecordErrorOffsetOfExpr(pParse^.db, pExpr);
+    end;
+  end
+  else if pDef^.zName[0] = 'u' then
+    pExpr^.iTable := 8388608   { unlikely: 0.0625 * 2^27 }
+  else
+    pExpr^.iTable := 125829120; { likely: 0.9375 * 2^27 }
+end;
+
 { resolveNotValidNC — notValidImpl (resolve.c:907..925) keyed on a raw
   ncFlags value rather than a NameContext, for the lean walker
   (resolveExprAgainstSrcList) which carries ncFlags directly.  Raises
@@ -9227,26 +9251,7 @@ begin
     if pE^.x.pList <> nil then nArgU := pE^.x.pList^.nExpr else nArgU := 0;
     pDefU := sqlite3FindFunction(pParse^.db, pE^.u.zToken, nArgU,
                                  pParse^.db^.enc, 0);
-    if (pDefU <> nil) and ((pDefU^.funcFlags and SQLITE_FUNC_UNLIKELY) <> 0) then
-    begin
-      ExprSetProperty(pE, EP_Unlikely);
-      if nArgU = 2 then
-      begin
-        pE^.iTable := exprProbability(ExprListItems(pE^.x.pList)[1].pExpr);
-        if pE^.iTable < 0 then
-        begin
-          sqlite3ErrorMsg(pParse, sqlite3MPrintf(pParse^.db,
-            'second argument to %s() must be a constant between 0.0 and 1.0',
-            [pE^.u.zToken]));
-          sqlite3RecordErrorOffsetOfExpr(pParse^.db, pE);
-        end;
-      end
-      else
-        if pDefU^.zName[0] = 'u' then
-          pE^.iTable := 8388608
-        else
-          pE^.iTable := 125829120;
-    end;
+    resolveLikelihood(pParse, pE, pDefU, nArgU);
   end;
   { resolve.c:1195..1214 — function deterministic-context bookkeeping.  After
     a TK_FUNCTION resolves, mark EP_ConstFunc when the def is CONSTANT or
@@ -9709,7 +9714,7 @@ end;
   lookup for SELECT and standalone expressions. Only a failed lookup
   needs an arity-independent retry. A matching internal function is
   hidden from ordinary SQL even though it has the right arity. }
-function resolveFunctionName(pParse: PParse; pExpr: PExpr; nArg: i32): PTFuncDef;
+function resolveFunctionName(pParse: PParse; pExpr: PExpr; pDef: PTFuncDef): PTFuncDef;
 var
   db: PTsqlite3;
   zName, zMsg: PAnsiChar;
@@ -9718,7 +9723,7 @@ begin
   db := pParse^.db;
   zName := pExpr^.u.zToken;
   pOtherArity := nil;
-  Result := sqlite3FindFunction(db, zName, nArg, db^.enc, 0);
+  Result := pDef;
   if Result = nil then
     pOtherArity := sqlite3FindFunction(db, zName, -2, db^.enc, 0)
   else if ((Result^.funcFlags and SQLITE_FUNC_INTERNAL) <> 0)
@@ -9898,7 +9903,8 @@ begin
     if (pE^.u.zToken <> nil) and ExprUseXList(pE) then
     begin
       if pE^.x.pList <> nil then i := pE^.x.pList^.nExpr else i := 0;
-      pDef := resolveFunctionName(pParse, pE, i);
+      pDef := sqlite3FindFunction(pParse^.db, pE^.u.zToken, i, pParse^.db^.enc, 0);
+      pDef := resolveFunctionName(pParse, pE, pDef);
       if pParse^.nErr <> 0 then Exit;
       { resolve.c:1245..1257 — standalone expressions do not allow
         ordered or filtered aggregates, even in an unused branch. }
@@ -10595,10 +10601,10 @@ function searchWith(pWth: PWith; pItem: PSrcItem; ppContext: PPointer): PCte; fo
 function cannotBeFunction(pParse: PParse; pFrom: PSrcItem): i32; forward;
 
 { select.c:5996..6040,6369..6382. Expansion checks FROM sources before
-  resolveCompoundOrderBy tries each arm with errors suppressed. The Pascal
-  expander defers expression subqueries, so check their sources here without
-  binding columns to a particular compound arm. }
-function checkOrderBySources(pWalker: PWalker; pSel: PSelect): i32; cdecl;
+  name resolution. The Pascal expander defers expression subqueries, so
+  check their sources without binding columns when a resolution error
+  can suppress or abort the walk. }
+function checkExprSources(pWalker: PWalker; pSel: PSelect): i32; cdecl;
 var
   pPrs: PParse;
   pItem: PSrcItem;
@@ -10628,6 +10634,29 @@ begin
        and (cannotBeFunction(pPrs, pItem) <> 0) then Exit(WRC_Abort);
   end;
   Result := WRC_Continue;
+end;
+
+function checkExprListSources(pParse: PParse; pList: PExprList): i32;
+var
+  w: TWalker;
+  savedWith: PWith;
+  savedErr: i32;
+begin
+  { walker.c:141..151. The expansion walker also visits named WINDOW
+    definitions (window1-67.1). On abort its pop callbacks do not run. }
+  FillChar(w, SizeOf(w), 0);
+  w.pParse := pParse;
+  w.xExprCallback := @sqlite3ExprWalkNoop;
+  w.xSelectCallback := @checkExprSources;
+  w.xSelectCallback2 := @sqlite3SelectPopWith;
+  savedWith := pParse^.pWith;
+  { sqlite3WithPush skips a WITH clause on a pending error. Expansion
+    precedes function diagnostics, so expose only expansion errors here. }
+  savedErr := pParse^.nErr;
+  pParse^.nErr := 0;
+  Result := sqlite3WalkExprList(@w, pList);
+  Inc(pParse^.nErr, savedErr);
+  pParse^.pWith := savedWith;
 end;
 
 { resolve.c:1314..1353. OVER leaves a function as TK_FUNCTION. FILTER
@@ -10798,7 +10827,7 @@ var
   sSelectNC: TNameContext;  { Current arm, visible to subqueries }
   pInnerNC: PNameContext;  { Inner SELECTs traversed during pre-binding }
 
-  procedure ResolveExprList(pList: PExprList); forward;
+  procedure ResolveExprList(pList: PExprList; isFuncArg: i32 = 0); forward;
   procedure ResolveTabFuncArgs(pSrcL: PSrcList); forward;
 
   { 10.1.bug.131 — bare-TK_ID outer refs.  Mirrors lookupName's
@@ -11965,7 +11994,7 @@ var
     Result := True;
   end;
 
-  procedure ResolveExpr(pE: PExpr);
+  function ResolveExpr(pE: PExpr): i32;
   var
     pItem:  PSrcItem;
     base:   PSrcItem;
@@ -11976,7 +12005,7 @@ var
     nArg_:  i32;
     pInner: PSelect;
     bOuterID: Boolean;
-    nRefBefore: i32;
+    nRefBefore, nErrBefore: i32;
     savedAllow, isAggCall: i32;
     pFJMatch: PExprList;  { 9.4.divbug.89.013 — FULL JOIN coalesce gather (resolve.c:297) }
     pCompArm: PSelect;   { 9.4.divbug.75 — walks pInner^.pPrior chain }
@@ -12443,7 +12472,9 @@ var
     end;
 
   begin
+    Result := WRC_Continue;
     if pE = nil then Exit;
+    if pParse^.db^.mallocFailed <> 0 then Exit(WRC_Abort);
     { ResolveOuterIDs can bind a bare name before the intervening SELECTs
       have name contexts. Count that reference now, when each subquery
       can observe its nRef change (resolve.c:845..852,1382..1388,1929..1938).
@@ -12489,7 +12520,7 @@ var
       if pE^.op = TK_TRIGGER then
       begin
         AuthReadCol(pE);  { resolve.c:835..844 lookupname_end }
-        Exit;
+        Exit(WRC_Prune);
       end;
     end;
     { Handle TK_DOT (qualified col ref: table.column) in scope order.
@@ -12554,7 +12585,7 @@ var
                  and resolveReturningColumn(pLookup, pE)) then
           begin
             if pParse^.nErr = 0 then RecordReference(pLookup);
-            Exit;
+            Exit(WRC_Prune);
           end;
           pLookup := pLookup^.pNext;
         end;
@@ -12591,7 +12622,11 @@ var
     end;
     if pE^.op = TK_ID then
     begin
-      if ResolveBareName then Exit;
+      if ResolveBareName then
+      begin
+        if pE^.op <> TK_ID then Result := WRC_Prune;
+        Exit;
+      end;
       { 9.4.divbug.87.068 — port resolve.c:719..746.  Before erroring on an
         unresolved bare TK_ID, if it carries EP_DblQuoted *and* DQS-DML is
         enabled (sqlite3_db_config SQLITE_DBCONFIG_DQS_DML 1, default off in
@@ -12606,7 +12641,7 @@ var
           sqlite3VdbeAddDblquoteStr(pParse^.db, pParse^.pVdbe, pE^.u.zToken);
           pE^.op := TK_STRING;
           FillChar(pE^.y, SizeOf(pE^.y), 0);
-          Exit;
+          Exit(WRC_Prune);
         end;
       end;
       { Unresolved bare identifier — try TK_ID → TK_TRUEFALSE rewrite
@@ -12637,29 +12672,26 @@ var
           sqlite3RecordErrorOffsetOfExpr(pParse^.db, pE);
           pParse^.parseFlags := pParse^.parseFlags or $200; { resolve.c:797 checkSchema }
         end;
-      end;
+      end
+      else Result := WRC_Prune;
       Exit;
     end;
-    { resolve.c:1163..1176 — SQLITE_FUNCTION authorizer.  C's resolveExprStep
-      is the preorder xExprCallback (walker.c:69 runs it BEFORE descending into
-      children), so the auth check for the parent function fires before its
-      arguments.  Mirror that ordering here by running the check ahead of the
-      child-recursion below — otherwise coalesce(min(...)) would report
-      {min coalesce} instead of C's {coalesce min} (auth2-1.6).  Guarded by
-      0==IN_RENAME_OBJECT; sqlite3AuthCheck additionally no-ops while
-      db^.init.busy (schema parse), matching C.  Arg1=NULL, Arg2=pDef^.zName
-      (the canonical function name), Arg3=NULL — see resolve.c:1165. }
-    if (pE^.op = TK_FUNCTION) and (pParse^.db^.xAuth <> nil)
-       and (not InRenameObject(pParse)) and (pE^.u.zToken <> nil)
-       and ExprUseXList(pE) then
+    { resolve.c:1128..1176 — resolve the call before walking its arguments.
+      A definition found only by the arity-independent retry is used for
+      diagnostics, never for hints, authorization or aggregate ownership. }
+    isAggCall := 0;
+    pDef_ := nil;
+    if (pE^.op = TK_FUNCTION) and (pE^.u.zToken <> nil) and ExprUseXList(pE) then
     begin
+      Result := WRC_Prune;
       if pE^.x.pList <> nil then nArg_ := pE^.x.pList^.nExpr else nArg_ := 0;
       pDef_ := sqlite3FindFunction(pParse^.db, pE^.u.zToken, nArg_,
                                    pParse^.db^.enc, 0);
-      if pDef_ = nil then
-        pDef_ := sqlite3FindFunction(pParse^.db, pE^.u.zToken, -2,
-                                     pParse^.db^.enc, 0);
-      if pDef_ <> nil then
+      resolveLikelihood(pParse, pE, pDef_, nArg_);
+      { resolve.c:1163..1176 — authorize parent calls before their
+        arguments (auth2-1.6). DENY and IGNORE prune the walk. }
+      if (pDef_ <> nil) and (pParse^.db^.xAuth <> nil)
+         and not InRenameObject(pParse) then
       begin
         i := sqlite3AuthCheck(pParse, SQLITE_FUNCTION_AUTH, nil,
                               pDef_^.zName, nil);
@@ -12667,43 +12699,20 @@ var
         begin
           if i = SQLITE_DENY then
           begin
-            sqlite3ErrorMsg(pParse, sqlite3MPrintf(pParse^.db,
-              'not authorized to use function: %s', [pDef_^.zName]));
-            { resolve.c:1170 pNC->nNcErr++ — mark resolution error. }
+            sqlite3ErrorMsgArgs(pParse,
+              'not authorized to use function: %s', [pE^.u.zToken]);
             sqlite3RecordErrorOffsetOfExpr(pParse^.db, pE);
           end;
-          { resolve.c:1172 — SQLITE_IGNORE (or DENY) rewrites the call to a
-            NULL literal and prunes the walk (no descent into args). }
           pE^.op := TK_NULL;
           Exit;
         end;
       end;
-    end;
-    { resolve.c:1178..1193 — if the resolved function may call
-      sqlite3_value_subtype() (SQLITE_SUBTYPE), or the function expression
-      itself already carries EP_SubtArg, stamp EP_SubtArg on every argument
-      expression.  This prevents where.c / sqlite3IndexedExprLookup from
-      replacing a subexpression with a value read from an index on the same
-      expression — the index value would not carry the correct subtype
-      (https://sqlite.org/forum/forumpost/68d284c86b082c3e).  Because this
-      resolver is preorder (parent before children), the flag propagates
-      transitively to grandchildren as their own functions are resolved.
-      Without this, indexexpr3-1.5/1.6 replaced json_extract() (a SUBTYPE
-      arg to json_insert) with the i2 covering-index column → one fewer
-      OP_Function than the oracle. }
-    if (pE^.op = TK_FUNCTION) and (pE^.u.zToken <> nil)
-       and ExprUseXList(pE) then
-    begin
-      if pE^.x.pList <> nil then nArg_ := pE^.x.pList^.nExpr else nArg_ := 0;
-      pDef_ := sqlite3FindFunction(pParse^.db, pE^.u.zToken, nArg_,
-                                   pParse^.db^.enc, 0);
-      if pDef_ = nil then
-        pDef_ := sqlite3FindFunction(pParse^.db, pE^.u.zToken, -2,
-                                     pParse^.db^.enc, 0);
+      { resolve.c:1178..1193 — propagate subtype requirements before
+        resolving nested functions. This prevents index substitution
+        from losing an argument's subtype (indexexpr3-1.5/1.6). }
       if (pDef_ <> nil)
          and (((pDef_^.funcFlags and SQLITE_SUBTYPE) <> 0)
-              or ExprHasProperty(pE, EP_SubtArg))
-         and (pE^.x.pList <> nil) then
+              or ExprHasProperty(pE, EP_SubtArg)) then
         for i := 0 to nArg_ - 1 do
           ExprSetProperty(ExprListItems(pE^.x.pList)[i].pExpr, EP_SubtArg);
       { resolve.c:1195..1201 — stamp EP_ConstFunc on TK_FUNCTION whose
@@ -12715,43 +12724,21 @@ var
          and ((pDef_^.funcFlags
                and (SQLITE_FUNC_CONSTANT or SQLITE_FUNC_SLOCHNG)) <> 0) then
         ExprSetProperty(pE, EP_ConstFunc);
-    end;
-    { resolve.c:1226..1231 — trusted-schema enforcement in the SELECT
-      resolver.  When the resolved function carries SQLITE_FUNC_DIRECT
-      (SQLITE_DIRECTONLY) or SQLITE_FUNC_UNSAFE (i.e. NOT registered
-      SQLITE_INNOCUOUS), run sqlite3ExprFunctionUsable, which raises
-      "unsafe use of fN()" if the call carries EP_FromDDL (set by the
-      DbFixer on view / trigger bodies in non-TEMP schemas) and
-      SQLITE_DBCONFIG_TRUSTED_SCHEMA is off (or the function is DIRECTONLY).
-      A top-level SELECT never has EP_FromDDL set, so the check is a no-op
-      there.  Gated by 0==IN_RENAME_OBJECT, matching C. }
-    isAggCall := 0;
-    pDef_ := nil;
-    if (pE^.op = TK_FUNCTION) and (pE^.u.zToken <> nil)
-       and ExprUseXList(pE) and (not InRenameObject(pParse)) then
-    begin
-      if pE^.x.pList <> nil then nArg_ := pE^.x.pList^.nExpr else nArg_ := 0;
-      pDef_ := sqlite3FindFunction(pParse^.db, pE^.u.zToken, nArg_,
-                                   pParse^.db^.enc, 0);
-      if pDef_ = nil then
-        pDef_ := sqlite3FindFunction(pParse^.db, pE^.u.zToken, -2,
-                                     pParse^.db^.enc, 0)
-      { resolve.c:1130..1141 — a fallback with a different argument
-        count supplies diagnostics only (select1-3.9). }
-      else if Assigned(pDef_^.xFinalize) then
-        isAggCall := 1;
-      if (pDef_ <> nil)
-         and ((pDef_^.funcFlags
-               and (SQLITE_FUNC_DIRECT or SQLITE_FUNC_UNSAFE)) <> 0) then
+      { resolve.c:1215..1231 — apply trusted-schema checks to an exact
+        match, before scalar FILTER and ORDER BY diagnostics. }
+      if (pDef_ <> nil) and not InRenameObject(pParse)
+         and ((pDef_^.funcFlags and (SQLITE_FUNC_DIRECT or SQLITE_FUNC_UNSAFE)) <> 0) then
         sqlite3ExprFunctionUsable(pParse, pE, pDef_);
+      pDef_ := resolveFunctionName(pParse, pE, pDef_);
     end;
     { resolve.c:1234..1260,1306..1334 — a disallowed aggregate still
       resolves its arguments, but skips its ORDER BY and FILTER. An
       invalid alias in the arguments can supply the final diagnostic. }
     pWin_ := nil;
     if exprIsWindowFunc(pE) then pWin_ := pE^.y.pWin;
-    if pDef_ <> nil then
+    if (pDef_ <> nil) and not InRenameObject(pParse) then
     begin
+      if Assigned(pDef_^.xFinalize) then isAggCall := 1;
       if (not Assigned(pDef_^.xValue)) and (pWin_ <> nil) then
       begin
         sqlite3ErrorMsg(pParse, sqlite3MPrintf(pParse^.db,
@@ -12784,6 +12771,12 @@ var
     begin
       if (pE^.op = TK_FUNCTION) and ExprUseXList(pE) then
       begin
+        { A call error can stop the argument walk before a subquery.
+          A missing FROM table takes precedence during expansion. }
+        if (pParse^.nErr <> 0) and ExprHasProperty(pE, EP_Subquery)
+           and ((sSelectNC.ncFlags and NC_NoSelect) = 0)
+           and (checkExprListSources(pParse, pE^.x.pList) = WRC_Abort) then
+          Exit(WRC_Abort);
         savedAllow := sSelectNC.ncFlags and (NC_AllowAgg or NC_AllowWin);
         if isAggCall <> 0 then
         begin
@@ -12791,7 +12784,7 @@ var
           if pWin_ = nil then
             sSelectNC.ncFlags := sSelectNC.ncFlags and not NC_AllowAgg;
         end;
-        ResolveExprList(pE^.x.pList);
+        ResolveExprList(pE^.x.pList, 1);
         if isAggCall <> 0 then
         begin
           ResolveExpr(pE^.pLeft);
@@ -12803,6 +12796,9 @@ var
       end
       else
       begin
+        { resolve.c:1365..1391,1457 — a subquery has its own callback.
+          Ordinary operators abort before visiting children on error. }
+        if (pParse^.nErr <> 0) and not ExprUseXSelect(pE) then Exit(WRC_Abort);
         ResolveExpr(pE^.pLeft);
         ResolveExpr(pE^.pRight);
         if ExprUseXList(pE) then ResolveExprList(pE^.x.pList);
@@ -12848,17 +12844,19 @@ var
             pCompArm := pCompArm^.pPrior;
           end;
         end;
-        { resolve.c:1917..1937 — FROM subqueries inherit the outer
-          context, without visibility of the current arm's results. }
+        { Like checkExprListSources, expand with the WITH stack active
+          even if the enclosing function already reported an error. }
+        nErrBefore := pParse^.nErr;
+        pParse^.nErr := 0;
         sqlite3SelectExpand(pParse, pInner, @sSelectNC);
-        { misc5-6.2 — if expand surfaced a missing-table error (e.g. inner
-          `FROM logs_base` against a nonexistent table), stop here so the
-          "no such table" message is preserved.  Without this gate the
-          downstream resolver passes and the enclosing select's later
-          LIMIT walk can call sqlite3ErrorMsg,
-          which unconditionally frees+replaces pParse^.zErrMsg, clobbering
-          the original error (memory: feedback_select1_6_8c). }
-        if pParse^.nErr > 0 then Exit;
+        Inc(pParse^.nErr, nErrBefore);
+        { misc5-6.2 — preserve a new expansion error. resolve.c:1917..1937
+          also stops on a pending error after resolving a FROM subquery,
+          before walking the result expressions. }
+        if (pParse^.nErr > nErrBefore) or (pParse^.db^.mallocFailed <> 0) then Exit;
+        if (nErrBefore <> 0) and (pInner^.pSrc <> nil) then
+          for i := 0 to pInner^.pSrc^.nSrc - 1 do
+            if SrcItemIsSubquery(SrcListItems(pInner^.pSrc)[i].fg) then Exit;
         { Check bare references in every arm of a compound SELECT. }
         if p^.pSrc <> nil then
         begin
@@ -12964,85 +12962,44 @@ var
         end;
       end;
     end;
-    { Phase 6.9-bis 11g.2.f sub-progress 30 — stamp EP_Unlikely on
-      TK_FUNCTION nodes whose registered definition carries SQLITE_FUNC_UNLIKELY.
-      Mirrors resolve.c:1140..1142: when sqlite3FindFunction returns a pDef
-      with SQLITE_FUNC_UNLIKELY set, ExprSetProperty(pExpr, EP_Unlikely) is
-      called.  Without this, sqlite3ExprSkipCollateAndLikely cannot detect the
-      wrapper and whereexpr.c strips only the probability hint but not the
-      function call itself — leading to OP_Function + extra ops in the WHERE
-      residual instead of the direct comparison that C emits. }
-    if pE^.op = TK_FUNCTION then
+    if (pE^.op = TK_FUNCTION) and (pDef_ <> nil) and not InRenameObject(pParse) then
     begin
-      if (pE^.u.zToken <> nil) and ExprUseXList(pE) then
+      { resolve.c:1314..1325. Resolve the window in its SELECT's
+        name context, while enclosing WITH scopes are still visible.
+        WindowUpdate first copies a named window's expression lists.
+        Correlated subqueries can revisit a resolved window. }
+      if (pWin_ <> nil) and (pParse^.nErr = 0) then
       begin
-        if pE^.x.pList <> nil then nArg_ := pE^.x.pList^.nExpr else nArg_ := 0;
-        pDef_ := resolveFunctionName(pParse, pE, nArg_);
-        if (pDef_ <> nil) and ((pDef_^.funcFlags and SQLITE_FUNC_UNLIKELY) <> 0) then
+        if pWin_^.pWFunc = nil then
         begin
-          ExprSetProperty(pE, EP_Unlikely);
-          if nArg_ = 2 then
-          begin
-            { resolve.c:1142..1149 — the second argument to likelihood() must
-              be a constant float between 0.0 and 1.0; exprProbability returns
-              the 2^27-scaled truth probability or -1 on rejection. }
-            pE^.iTable := exprProbability(ExprListItems(pE^.x.pList)[1].pExpr);
-            if pE^.iTable < 0 then
-            begin
-              sqlite3ErrorMsg(pParse, sqlite3MPrintf(pParse^.db,
-                'second argument to %s() must be a constant between 0.0 and 1.0',
-                [pE^.u.zToken]));
-              sqlite3RecordErrorOffsetOfExpr(pParse^.db, pE);
-            end;
-          end
-          else
-            { resolve.c:1159..1160 TUNING: unlikely() probability is 0.0625
-              (8388608 = 0.0625*2^27); likely() is 0.9375 (125829120). }
-            if pDef_^.zName[0] = 'u' then
-              pE^.iTable := 8388608
-            else
-              pE^.iTable := 125829120;
+          sqlite3WindowUpdate(pParse, p^.pWinDefn, pWin_, pDef_);
+          iCol := sSelectNC.ncFlags and NC_AllowWin;
+          sSelectNC.ncFlags := sSelectNC.ncFlags and not NC_AllowWin;
+          if pParse^.nErr = 0 then ResolveExprList(pWin_^.pPartition);
+          if pParse^.nErr = 0 then ResolveExprList(pWin_^.pOrderBy);
+          sSelectNC.ncFlags := sSelectNC.ncFlags or iCol;
         end;
-        if (pDef_ <> nil) and (not InRenameObject(pParse)) then
+        sqlite3WindowLink(p, pWin_);
+        sSelectNC.ncFlags := sSelectNC.ncFlags or NC_HasWin;
+      end
+      else if Assigned(pDef_^.xFinalize) and (pParse^.nErr = 0) then
+      begin
+        { resolve.c:1330..1352 — resolve the owner before the result
+          can be copied by resolveAlias. Its depth walker adjusts
+          direct aggregates only and skips nested SELECTs. }
+        pE^.op := TK_AGG_FUNCTION;
+        pE^.op2 := 0;
+        pLookup := @sSelectNC;
+        while (pLookup <> nil)
+           and (sqlite3ReferencesSrcList(pParse, pE, pLookup^.pSrcList) = 0) do
         begin
-          { resolve.c:1314..1325. Resolve the window in its SELECT's
-            name context, while enclosing WITH scopes are still visible.
-            WindowUpdate first copies a named window's expression lists.
-            Correlated subqueries can revisit a resolved window. }
-          if (pWin_ <> nil) and (pParse^.nErr = 0) then
-          begin
-            if pWin_^.pWFunc = nil then
-            begin
-              sqlite3WindowUpdate(pParse, p^.pWinDefn, pWin_, pDef_);
-              iCol := sSelectNC.ncFlags and NC_AllowWin;
-              sSelectNC.ncFlags := sSelectNC.ncFlags and not NC_AllowWin;
-              if pParse^.nErr = 0 then ResolveExprList(pWin_^.pPartition);
-              if pParse^.nErr = 0 then ResolveExprList(pWin_^.pOrderBy);
-              sSelectNC.ncFlags := sSelectNC.ncFlags or iCol;
-            end;
-            sqlite3WindowLink(p, pWin_);
-            sSelectNC.ncFlags := sSelectNC.ncFlags or NC_HasWin;
-          end
-          else if Assigned(pDef_^.xFinalize) and (pParse^.nErr = 0) then
-          begin
-            { resolve.c:1330..1352 — resolve the owner before the result
-              can be copied by resolveAlias. Its depth walker adjusts
-              direct aggregates only and skips nested SELECTs. }
-            pE^.op := TK_AGG_FUNCTION;
-            pE^.op2 := 0;
-            pLookup := @sSelectNC;
-            while (pLookup <> nil)
-               and (sqlite3ReferencesSrcList(pParse, pE, pLookup^.pSrcList) = 0) do
-            begin
-              Inc(pE^.op2, 1 + pLookup^.nNestedSelect);
-              pLookup := pLookup^.pNext;
-            end;
-            if pLookup <> nil then
-            begin
-              Inc(pE^.op2, pLookup^.nNestedSelect);
-              pLookup^.ncFlags := pLookup^.ncFlags or NC_HasAgg;
-            end;
-          end;
+          Inc(pE^.op2, 1 + pLookup^.nNestedSelect);
+          pLookup := pLookup^.pNext;
+        end;
+        if pLookup <> nil then
+        begin
+          Inc(pE^.op2, pLookup^.nNestedSelect);
+          pLookup^.ncFlags := pLookup^.ncFlags or NC_HasAgg;
         end;
       end;
     end;
@@ -13051,35 +13008,34 @@ var
   { resolve.c:2191..2229 — keep the aggregate and window flags of each
     expression separate, including aggregates bound here from within a
     scalar subquery. }
-  procedure ResolveListExpr(pExpr: PExpr);
+  function ResolveListExpr(pExpr: PExpr): i32;
   var
     savedHasAgg: i32;
   begin
-    if pExpr = nil then Exit;
+    if pExpr = nil then Exit(WRC_Continue);
     savedHasAgg := sSelectNC.ncFlags and (NC_HasAgg or NC_HasWin);
     sSelectNC.ncFlags := sSelectNC.ncFlags and not (NC_HasAgg or NC_HasWin);
-    ResolveExpr(pExpr);
+    Result := ResolveExpr(pExpr);
     ExprSetProperty(pExpr, u32(sSelectNC.ncFlags and (NC_HasAgg or NC_HasWin)));
     sSelectNC.ncFlags := sSelectNC.ncFlags or savedHasAgg;
   end;
 
-  procedure ResolveExprList(pList: PExprList);
+  procedure ResolveExprList(pList: PExprList; isFuncArg: i32);
   var
     items: PExprListItem;
-    i: i32;
+    i, rc: i32;
   begin
     if pList = nil then Exit;
     items := ExprListItems(pList);
     for i := 0 to pList^.nExpr - 1 do
     begin
       if items[i].u.x.iOrderByCol <> 0 then Continue;
-      ResolveListExpr(items[i].pExpr);
-      { Mirror resolve.c:1457 — `return pParse->nErr ? WRC_Abort : ...`.
-        Stop on first error so that subsequent siblings cannot overwrite
-        db^.errByteOffset and shift the CLI caret marker off the failing
-        token (e.g. the second `bit_count(0)` in
-        `SELECT bit_count(7), bit_count(0)`). }
-      if pParse^.nErr > 0 then Break;
+      rc := ResolveListExpr(items[i].pExpr);
+      { resolve.c:1105,1306,1361,1457 and walker.c:106..114 — function
+        arguments form a single walk. A resolved name or nested call
+        returns WRC_Prune and allows the next argument to be visited.
+        Separate result expressions always stop on the first error. }
+      if (pParse^.nErr <> 0) and ((isFuncArg = 0) or (rc <> WRC_Prune)) then Break;
     end;
   end;
 
@@ -13222,8 +13178,6 @@ var
     pELItems: PExprListItem;
     i, j:     i32;
     iCol:     i32;
-    w: TWalker;
-    pOrderWith: PWith;
     pE, pDup, pNew: PExpr;
 
     { resolve.c:1514..1549,2160 — resolve a term in the candidate arm
@@ -13275,16 +13229,7 @@ var
     if pOrderBy = nil then Exit;
     if p^.pEList = nil then Exit;
     pItems := ExprListItems(pOrderBy);
-    { walker.c:141..151. The expansion walker also visits named WINDOW
-      definitions (window1-67.1). On abort its pop callbacks do not run. }
-    FillChar(w, SizeOf(w), 0);
-    w.pParse := pParse;
-    w.xExprCallback := @sqlite3ExprWalkNoop;
-    w.xSelectCallback := @checkOrderBySources;
-    w.xSelectCallback2 := @sqlite3SelectPopWith;
-    pOrderWith := pParse^.pWith;
-    sqlite3WalkExprList(@w, pOrderBy);
-    pParse^.pWith := pOrderWith;
+    checkExprListSources(pParse, pOrderBy);
     if pParse^.nErr <> 0 then Exit;
     { resolve.c:1606..1608 — clear the per-term done flag (fg.done, eBits bit 2
       = $04).  Under PARSE_MODE_RENAME iOrderByCol is left untouched, so done

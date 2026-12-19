@@ -148,6 +148,53 @@ begin
   sqlite3_finalize(stmt);
 end;
 
+procedure TestLikelihood(db: PTsqlite3);
+const
+  badProbability = 'second argument to likelihood() must be a constant between 0.0 and 1.0';
+var
+  stmt: Pointer;
+  rc: i32;
+
+  procedure CheckError(const sql, expected: AnsiString; offset: i32);
+  begin
+    rc := sqlite3_prepare_v2(db, PAnsiChar(sql), -1, @stmt, nil);
+    Expect((rc = SQLITE_ERROR) and (AnsiString(sqlite3_errmsg(db)) = expected),
+      sql + ' -> ' + expected);
+    ExpectEq(sqlite3_error_offset(db), offset, sql + ' error offset');
+    sqlite3_finalize(stmt);
+  end;
+
+begin
+  { altertab.test 21.1–2. A failed trial in a compound ORDER BY discards
+    both the function diagnostic and its offset. }
+  CheckError('SELECT likelihood(NULL, (d, (SELECT c)))', badProbability, 7);
+  CheckError('SELECT NULL INTERSECT SELECT NULL ORDER BY likelihood(NULL, (d, (SELECT c)))',
+    '1st ORDER BY term does not match any column in the result set', -1);
+  { resolve.c:1130..1149,1306. Check the original probability before an
+    alias can become a literal. The first argument still gets a lookup. }
+  CheckError('SELECT 0.5 AS p WHERE likelihood(1,p)', badProbability, 22);
+  CheckError('SELECT likelihood(missing, invalid)', 'no such column: missing', 18);
+  CheckError('SELECT likelihood(abs(0), missing)', 'no such column: missing', 26);
+  CheckError('SELECT likelihood((SELECT missing), invalid)', 'no such column: missing', 26);
+  CheckError('SELECT likelihood(1, (SELECT x FROM missing))', 'no such table: missing', -1);
+  CheckError('SELECT likelihood(1, (WITH q(x) AS (SELECT 1) SELECT x FROM q))', badProbability, 7);
+  CheckError('SELECT likelihood((WITH q(x) AS (SELECT 1) SELECT x FROM q), invalid)', badProbability, 7);
+  CheckError('SELECT likely(1, missing)', 'wrong number of arguments to function likely()', 7);
+  CheckError('SELECT likelihood(1, missing, 0)',
+    'wrong number of arguments to function likelihood()', 7);
+  CheckError('SELECT abs(1, missing) OVER ()', 'abs() may not be used as a window function', 7);
+  CheckError('SELECT count(1, missing)', 'wrong number of arguments to function count()', 7);
+
+  ExpectEq(sqlite3_create_function(db, 'likelihood', 2, SQLITE_UTF8, nil,
+    @LastArg, nil, nil), SQLITE_OK, 'override likelihood');
+  CheckError('SELECT likelihood(1, missing)', 'no such column: missing', 21);
+  rc := sqlite3_prepare_v2(db, 'SELECT likelihood(1, 42)', -1, @stmt, nil);
+  if rc = SQLITE_OK then rc := sqlite3_step(stmt);
+  Expect((rc = SQLITE_ROW) and (sqlite3_column_int(stmt, 0) = 42),
+    'user-defined likelihood returns its second argument');
+  sqlite3_finalize(stmt);
+end;
+
 {$ifndef SQLITE_UNTESTABLE}
 procedure TestInternalAffinity(db: PTsqlite3);
 const
@@ -239,6 +286,7 @@ begin
   ExpectEq(rc, SQLITE_MISUSE, 'T3 create_function bad nArg');
 
   TestFunctionArgs(db);
+  TestLikelihood(db);
 {$ifndef SQLITE_UNTESTABLE}
   TestInternalAffinity(db);
 {$endif}
