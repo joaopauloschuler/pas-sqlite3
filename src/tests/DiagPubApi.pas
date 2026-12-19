@@ -26,6 +26,7 @@ uses
   passqlite3vtab,
   passqlite3main,
   TestRowJoinCommon,
+  TestVectorCommon,
   csqlite3;
 
 var
@@ -175,6 +176,71 @@ begin
         and (cur64 > 0) and (cur64 < cur));
   Check('integrity after SCHEMA_USED', RjCollectRows(conn, 'PRAGMA integrity_check') = 'ok');
   Check('schema status close', sqlite3_close(conn) = SQLITE_OK);
+end;
+
+{ Adapt ../sqlite3/test/schema3.test 1.*.9 and 1.*.15. Client 2 caches
+  the old schema before each DDL on client 1. Only a changed cookie
+  warrants a retry at prepare.c:802,866. }
+procedure SchemaReloadTest;
+var
+  db: array[1..2] of PTsqlite3;
+  ref: array[1..2] of Pcsq_db;
+  path, refPath: AnsiString;
+  i: i32;
+
+  procedure Run(client: i32; const sql: AnsiString; expect: i32 = SQLITE_OK);
+  var
+    rc, refRc: i32;
+    rows, refRows: AnsiString;
+    msg: PAnsiChar;
+  begin
+    rows := '';
+    refRows := '';
+    rc := sqlite3_exec(db[client], PAnsiChar(sql), @PasRowCb, @rows, nil);
+    refRc := csq_exec(ref[client], PAnsiChar(sql), @CRowCb, @refRows, msg);
+    Check('schema client ' + IntToStr(client) + ' ' + sql,
+          (refRc = expect) and (rc = refRc) and (rows = refRows)
+          and (AnsiString(sqlite3_errmsg(db[client])) = csq_errmsg(ref[client]))
+          and (sqlite3_changes(db[client]) = csq_changes(ref[client])));
+    csq_free(msg);
+  end;
+
+begin
+  path := GetTempFileName('', 'pas-schema-' + IntToStr(GetProcessID));
+  refPath := GetTempFileName('', 'c-schema-' + IntToStr(GetProcessID));
+  FillChar(db, SizeOf(db), 0);
+  FillChar(ref, SizeOf(ref), 0);
+  try
+    for i := 1 to 2 do
+      if (sqlite3_open(PAnsiChar(path), @db[i]) <> SQLITE_OK)
+         or (csq_open(PAnsiChar(refPath), ref[i]) <> SQLITE_OK) then begin
+        Check('open schema client ' + IntToStr(i), False);
+        Exit;
+      end;
+    Run(1, 'CREATE TABLE t(a,b,c); INSERT INTO t VALUES(2,3,4)');
+    Run(2, 'SELECT * FROM t; BEGIN');
+    Run(1, 'ALTER TABLE t ADD COLUMN d');
+    Run(2, 'UPDATE t SET d=c');
+    Run(2, 'UPDATE t SET missing=c', SQLITE_ERROR);
+    Run(2, 'COMMIT');
+    Run(1, 'CREATE INDEX i4 ON t(a)');
+    Run(2, 'SELECT * FROM t INDEXED BY i4 ORDER BY a');
+    Run(2, 'SELECT * FROM t INDEXED BY absent', SQLITE_ERROR);
+    Run(1, 'CREATE INDEX i5 ON t(b)');
+    Run(2, 'UPDATE t INDEXED BY i5 SET a=b');
+    Run(1, 'CREATE INDEX i6 ON t(c)');
+    Run(2, 'DELETE FROM t INDEXED BY i6 WHERE a=3');
+    Run(1, 'DROP TABLE t');
+    Run(2, 'CREATE TABLE t(x)');
+    Run(2, 'CREATE TABLE t(x)', SQLITE_ERROR);
+  finally
+    for i := 1 to 2 do begin
+      sqlite3_close(db[i]);
+      csq_close(ref[i]);
+    end;
+    DeleteFile(path);
+    DeleteFile(refPath);
+  end;
 end;
 
 procedure StatementDestructor(p: Pointer); cdecl;
@@ -1344,6 +1410,7 @@ begin
   Check('clientdata destrs fired on close', destrFires = 3);
 
   SchemaStatusTest;
+  SchemaReloadTest;
   StatementStatusTest;
 
   { sqlite3_open16 — UTF-16NATIVE filename. }

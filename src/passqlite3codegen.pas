@@ -9694,7 +9694,7 @@ begin
           PAnsiChar('no such column: '
                     + AnsiString(zTab) + '.' + AnsiString(zCol)));
         sqlite3RecordErrorOffsetOfExpr(pParse^.db, pE);
-        pParse^.parseFlags := pParse^.parseFlags or $200; { resolve.c:797 checkSchema }
+        pParse^.parseFlags := pParse^.parseFlags or PARSEFLAG_CheckSchema;
       end;
       Exit;
     end;
@@ -9848,7 +9848,7 @@ begin
           sqlite3ErrorMsg(pParse,
             PAnsiChar('no such column: ' + AnsiString(pE^.u.zToken)));
         sqlite3RecordErrorOffsetOfExpr(pParse^.db, pE);
-        pParse^.parseFlags := pParse^.parseFlags or $200; { resolve.c:797 checkSchema }
+        pParse^.parseFlags := pParse^.parseFlags or PARSEFLAG_CheckSchema;
       end;
     end;
     Exit;
@@ -9877,7 +9877,7 @@ begin
                   + AnsiString(pE^.pRight^.pLeft^.u.zToken) + '.'
                   + AnsiString(pE^.pRight^.pRight^.u.zToken)));
       sqlite3RecordErrorOffsetOfExpr(pParse^.db, pE);
-      pParse^.parseFlags := pParse^.parseFlags or $200; { resolve.c:797 checkSchema }
+      pParse^.parseFlags := pParse^.parseFlags or PARSEFLAG_CheckSchema;
       Exit;
     end;
     if (pE^.pLeft <> nil) and (pE^.pLeft^.op = TK_ID)
@@ -9890,7 +9890,7 @@ begin
                   + AnsiString(pE^.pLeft^.u.zToken) + '.'
                   + AnsiString(pE^.pRight^.u.zToken)));
       sqlite3RecordErrorOffsetOfExpr(pParse^.db, pE);
-      pParse^.parseFlags := pParse^.parseFlags or $200; { resolve.c:797 checkSchema }
+      pParse^.parseFlags := pParse^.parseFlags or PARSEFLAG_CheckSchema;
     end;
     Exit;
   end;
@@ -12180,7 +12180,7 @@ var
         sqlite3ErrorMsg(pParse, PAnsiChar('ambiguous column name: '
                         + AnsiString(zTab) + '.' + AnsiString(zCol)));
         sqlite3RecordErrorOffsetOfExpr(pParse^.db, pE);
-        pParse^.parseFlags := pParse^.parseFlags or $200; { checkSchema }
+        pParse^.parseFlags := pParse^.parseFlags or PARSEFLAG_CheckSchema;
         Exit(True);
       end;
       pE^.op := TK_COLUMN;
@@ -12305,7 +12305,7 @@ var
         sqlite3ErrorMsg(pParse,
           PAnsiChar('ambiguous column name: ' + AnsiString(pE^.u.zToken)));
         sqlite3RecordErrorOffsetOfExpr(pParse^.db, pE);
-        pParse^.parseFlags := pParse^.parseFlags or $200; { resolve.c:797 checkSchema }
+        pParse^.parseFlags := pParse^.parseFlags or PARSEFLAG_CheckSchema;
         Exit(True);
       end;
       if cnt = 1 then
@@ -12406,7 +12406,7 @@ var
             sqlite3ErrorMsg(pParse,
               PAnsiChar('ambiguous column name: ' + AnsiString(pE^.u.zToken)));
             sqlite3RecordErrorOffsetOfExpr(pParse^.db, pE);
-            pParse^.parseFlags := pParse^.parseFlags or $200; { resolve.c:797 checkSchema }
+            pParse^.parseFlags := pParse^.parseFlags or PARSEFLAG_CheckSchema;
             Exit(True);
           end;
           pItem := pRowidMatch;
@@ -12643,7 +12643,7 @@ var
                       + AnsiString(pE^.pLeft^.u.zToken) + '.'
                       + AnsiString(pE^.pRight^.u.zToken)));
         sqlite3RecordErrorOffsetOfExpr(pParse^.db, pE);
-        pParse^.parseFlags := pParse^.parseFlags or $200; { resolve.c:797 checkSchema }
+        pParse^.parseFlags := pParse^.parseFlags or PARSEFLAG_CheckSchema;
       end;
       Exit;
     end;
@@ -12697,7 +12697,7 @@ var
           { resolve.c:796 — record the offending token offset so the CLI
             caret marker can anchor under the column name. }
           sqlite3RecordErrorOffsetOfExpr(pParse^.db, pE);
-          pParse^.parseFlags := pParse^.parseFlags or $200; { resolve.c:797 checkSchema }
+          pParse^.parseFlags := pParse^.parseFlags or PARSEFLAG_CheckSchema;
         end;
       end
       else Result := WRC_Prune;
@@ -40437,7 +40437,7 @@ begin
     end else begin
       sqlite3CodeVerifyNamedSchema(pParse, zDb);
     end;
-    pParse^.parseFlags := pParse^.parseFlags or $200; { checkSchema bit }
+    pParse^.parseFlags := pParse^.parseFlags or PARSEFLAG_CheckSchema;
     goto drop_trigger_cleanup;
   end;
   sqlite3DropTriggerPtr(pParse, pTrg);
@@ -44598,7 +44598,7 @@ begin
         sqlite3ErrorMsg(pParse, sqlite3MPrintf(db,
           'table %S has no column named %s',
           [@SrcListItems(pTabList)[0], pIdItems[i].zName]));
-        pParse^.parseFlags := pParse^.parseFlags or $200; { checkSchema bit }
+        pParse^.parseFlags := pParse^.parseFlags or PARSEFLAG_CheckSchema;
         goto insert_cleanup;
       end;
     end;
@@ -46760,7 +46760,7 @@ begin
     if (flags and LOCATE_NOERR) <> 0 then begin
       Result := nil; Exit;
     end;
-    pParse^.parseFlags := pParse^.parseFlags or $200; { checkSchema bit }
+    pParse^.parseFlags := pParse^.parseFlags or PARSEFLAG_CheckSchema;
     if (flags and LOCATE_VIEW) <> 0 then
       zMsg := 'no such view'
     else
@@ -49927,7 +49927,7 @@ begin
       sqlite3CodeVerifyNamedSchema(pParse, pItem^.u4.zDatabase);
       sqlite3ForceNotReadOnly(pParse);
     end;
-    pParse^.parseFlags := pParse^.parseFlags or $200; { checkSchema bit }
+    pParse^.parseFlags := pParse^.parseFlags or PARSEFLAG_CheckSchema;
     goto exit_drop_index;
   end;
   if (pIndex^.idxFlags and $03) <> SQLITE_IDXTYPE_APPDEF then begin

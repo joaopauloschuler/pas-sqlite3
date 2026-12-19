@@ -1220,6 +1220,7 @@ var
   pSchm: passqlite3util.PSchema;
 begin
   db := pParse^.db;
+  Assert((pParse^.parseFlags and PARSEFLAG_CheckSchema) <> 0);
   Assert(sqlite3_mutex_held(db^.mutex) <> 0);
   for iDb := 0 to db^.nDb - 1 do
   begin
@@ -1329,11 +1330,11 @@ begin
 
   if db^.mallocFailed <> 0 then begin
     sParse.rc := SQLITE_NOMEM;
-    sParse.parseFlags := sParse.parseFlags and (not u32($200)); { clear checkSchema }
+    sParse.parseFlags := sParse.parseFlags and (not PARSEFLAG_CheckSchema);
   end;
 
   if (sParse.rc <> SQLITE_OK) and (sParse.rc <> SQLITE_DONE) then begin
-    if ((sParse.parseFlags and $200) <> 0) and (db^.init.busy = 0) then
+    if ((sParse.parseFlags and PARSEFLAG_CheckSchema) <> 0) and (db^.init.busy = 0) then
       schemaIsValid(@sParse);
     if sParse.pVdbe <> nil then
       sqlite3VdbeFinalize(sParse.pVdbe);
