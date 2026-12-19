@@ -46344,6 +46344,30 @@ begin
   end;
 end;
 
+{ insert.c:953..958,1139..1156. The INSERT shortcuts run before SELECT
+  resolution links OVER expressions into pWin or sets SF_Aggregate.
+  Keep either kind of call in its SELECT. A bare FILTER belongs to the
+  ordinary aggregate check. }
+function insertExprNeedsSelect(pWalker: PWalker; pExpr: PExpr): i32; cdecl;
+begin
+  if exprIsWindowFunc(pExpr) then Exit(WRC_Abort);
+  Result := exprNodeHasAggFunc(pWalker, pExpr);
+end;
+
+function isScalarInsertRow(pParse: PParse; pRow: PSelect): Boolean;
+var
+  w: TWalker;
+begin
+  if (pRow^.pWhere <> nil) or (pRow^.pGroupBy <> nil)
+     or (pRow^.pHaving <> nil) or (pRow^.pOrderBy <> nil)
+     or (pRow^.pLimit <> nil) or (pRow^.pWin <> nil) then Exit(False);
+  FillChar(w, SizeOf(w), 0);
+  w.pParse := pParse;
+  w.xExprCallback := @insertExprNeedsSelect;
+  { A nested SELECT resolves its own windows and aggregates. }
+  Result := sqlite3WalkExprList(@w, pRow^.pEList) <> WRC_Abort;
+end;
+
 { sqlite3Insert — port of insert.c:894 (structural skeleton).
 
   This step (Phase 6.9-bis step 11c) lays down the C-shaped prologue of
@@ -46506,16 +46530,7 @@ begin
      and (pSelect^.pWith = nil)
      and (pSelect^.pPrior = nil)
      and ((pSelect^.pSrc = nil) or (pSelect^.pSrc^.nSrc = 0))
-     and (pSelect^.pWhere = nil)
-     and (pSelect^.pGroupBy = nil)
-     and (pSelect^.pHaving = nil)
-     and (pSelect^.pOrderBy = nil)
-     and (pSelect^.pLimit = nil)
-     and (pSelect^.pWin = nil)
-     { SF_Aggregate is set later, during SELECT preparation. Keep the
-       SELECT wrapper so aggregates get their own accumulator and final
-       value in the coroutine (insert.c:953,1139..1156). }
-     and (not selectListHasAggregate(pParse, pSelect)) then
+     and isScalarInsertRow(pParse, pSelect) then
   begin
     { This bare no-FROM SELECT strip is a port-local optimization with no C
       equivalent (C keeps pSelect non-null for `INSERT...SELECT <exprs>`).
@@ -46712,10 +46727,7 @@ begin
         the coroutine.  Reject the rows-chain so we fall through to that arm. }
       { Each UNION ALL arm must emit exactly one unfiltered scalar row
         before we can treat its result list as a VALUES row. }
-      if (pTmp^.pOrderBy <> nil) or (pTmp^.pLimit <> nil)
-         or (pTmp^.pWhere <> nil) or (pTmp^.pGroupBy <> nil)
-         or (pTmp^.pHaving <> nil)
-         or selectListHasAggregate(pParse, pTmp) then
+      if not isScalarInsertRow(pParse, pTmp) then
         begin rowsOk := False; Break; end;
       Inc(nRows);
       pTmp := pTmp^.pPrior;

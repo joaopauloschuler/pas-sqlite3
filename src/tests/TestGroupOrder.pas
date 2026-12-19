@@ -595,6 +595,38 @@ begin
            'SELECT * FROM (VALUES(sum(1 ORDER BY 1) FILTER(WHERE 1)),(max(2) OVER ()))',
            '1;2', failures);
 
+  { 9.4.divbug.97.f — insert.c:953..958,1139..1156. Each no-FROM
+    SELECT must retain its windows until the SELECT is resolved. }
+  RjRunDdl(db, 'DELETE FROM saved');
+  RjRunDdl(db, 'DELETE FROM audit');
+  RjExpect(db, 'T133 single window SELECT without FROM',
+           'INSERT INTO dst SELECT max(6) OVER () RETURNING v', '6', failures);
+  RjExpect(db, 'T134 inline window in the first arm',
+           'INSERT INTO saved SELECT max(1) OVER () UNION ALL SELECT 2 RETURNING v',
+           '1;2', failures);
+  RjExpect(db, 'T135 named window inside a scalar call in the middle arm',
+           'INSERT INTO saved SELECT 3 UNION ALL SELECT abs(max(-4) OVER w) ' +
+           'WINDOW w AS (ORDER BY 1) UNION ALL SELECT 5 RETURNING v',
+           '3;4;5', failures);
+  RjExpect(db, 'T136 each arm evaluates its own window',
+           'INSERT INTO saved SELECT count(*) FILTER(WHERE 0) OVER () UNION ALL ' +
+           'SELECT row_number() OVER w WINDOW w AS () RETURNING v', '0;1', failures);
+  RjRunDdl(db, 'CREATE TABLE pair_insert(a,b)');
+  RjExpect(db, 'T137 window follows a scalar subquery in a later column',
+           'INSERT INTO pair_insert(b,a) SELECT (SELECT 7),2 + row_number() OVER () ' +
+           'RETURNING a,b', '3|7', failures);
+  ExpectError('T138 missing window in the last arm prevents the whole insert',
+              'INSERT INTO saved SELECT 8 UNION ALL SELECT max(9) OVER missing',
+              'no such window: missing');
+  ExpectError('T139 single-row VALUES still rejects a window',
+              'INSERT INTO saved VALUES(max(8) OVER ())',
+              'misuse of window function max()');
+  RjRunDdl(db, 'INSERT INTO saved VALUES(7),(max(8) OVER ())');
+  RjExpect(db, 'T140 accepted SELECT and multi-row VALUES writes reach the table',
+           'SELECT v FROM saved ORDER BY rowid', '1;2;3;4;5;0;1;7;8', failures);
+  RjExpect(db, 'T141 trigger observes exactly the accepted rows in order',
+           'SELECT v FROM audit ORDER BY rowid', '1;2;3;4;5;0;1;7;8', failures);
+
   sqlite3_close(db);
 
   if failures = 0 then begin
