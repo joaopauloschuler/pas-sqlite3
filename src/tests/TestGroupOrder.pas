@@ -434,6 +434,43 @@ begin
               'SELECT (SELECT sum(g.val) AS s FROM dst HAVING (SELECT s)>2) FROM g',
               'HAVING clause on a non-aggregate query');
 
+  { resolve.c:674..683,1292..1334 — aggregate arguments, ORDER BY and
+    FILTER all use the alias owner's NC_AllowAgg and NC_AllowWin. }
+  RjRunDdl(db, 'DELETE FROM saved');
+  RjRunDdl(db, 'DELETE FROM audit');
+  ExpectError('T91 an aggregate FILTER cannot read an aggregate alias',
+              'INSERT INTO saved SELECT count(*) AS s FROM g ' +
+              'ORDER BY sum(val) FILTER(WHERE s=2)', 'misuse of aliased aggregate s');
+  ExpectError('T92 short-circuiting WHERE cannot hide an invalid FILTER',
+              'INSERT INTO saved SELECT count(*) AS s FROM g ' +
+              'WHERE 1 OR sum(val) FILTER(WHERE s=2)', 'misuse of aliased aggregate s');
+  RjRunDdl(db, 'INSERT INTO saved SELECT max(val) FILTER(WHERE grp=''a'') AS s ' +
+               'FROM g WHERE 1 OR sum(s)');
+  RjExpect(db, 'T93 invalid aggregate arguments cannot insert or fire a trigger',
+           'SELECT (SELECT count(*) FROM saved), (SELECT count(*) FROM audit)',
+           '0|0', failures);
+  ExpectError('T94 aggregate ORDER BY has the same alias restrictions',
+              'SELECT count(*) AS s FROM g ORDER BY sum(val ORDER BY s)',
+              'misuse of aliased aggregate s');
+  ExpectError('T95 alias owner remains inside an aggregate across a subquery',
+              'SELECT (SELECT sum(g.val) FROM dst) AS s FROM g HAVING sum((SELECT s))',
+              'misuse of aliased aggregate s');
+  ExpectError('T96 invalid aggregate still resolves its argument',
+              'SELECT sum(sum(val)) OVER () AS s FROM g WHERE (SELECT 1 WHERE sum(s))',
+              'misuse of aliased window function s');
+  ExpectError('T97 invalid aggregate skips its FILTER',
+              'SELECT sum(sum(val)) OVER () AS s FROM g ' +
+              'WHERE (SELECT 1 WHERE sum(val) FILTER(WHERE s=2))',
+              'misuse of aggregate function sum()');
+  RjExpect(db, 'T98 a window FILTER can read an aggregate alias',
+           'SELECT count(*) AS s FROM g ORDER BY sum(val) FILTER(WHERE s>0) OVER ()',
+           '5', failures);
+
+  ExpectError('T99 aggregate ORDER BY rejects a window alias containing a sum',
+              'INSERT INTO saved SELECT sum(sum(val)) OVER () AS s FROM g ' +
+              'GROUP BY grp ORDER BY sum(val ORDER BY s)',
+              'misuse of aliased aggregate s');
+
   sqlite3_close(db);
 
   if failures = 0 then begin

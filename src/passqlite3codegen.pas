@@ -3112,14 +3112,6 @@ var
   gVtabOverloadFunction: TVtabOverloadFunctionFn;
   gVtabFindFunctionOp: TVtabFindFunctionOpFn;
   gVtabCallConnect: TVtabCallConnectFn;
-  { filter1-2.2/2.3 — unit-level NC_AllowAgg|NC_AllowWin tracker for
-    sqlite3ResolveSelectNames / ResolveExpr.  Mirrors the relevant bits of
-    resolve.c's NameContext.ncFlags so the misuse arm in the TK_FUNCTION
-    resolution path can distinguish "aggregate" vs "window" misuse inside a
-    FILTER subtree.  Saved/restored across each top-level invocation of
-    sqlite3ResolveSelectNames so recursive sub-SELECT resolution is isolated. }
-  gNcAllowAggWin: i32;
-
   { with1-23.1 — eCode-equivalent for selId renumbering.  Set (>0) while
     expanding a COPIED view body (sqlite3SelectExpand's view-body prep at
     ~34060), mirroring C's Walker.eCode (select.c:5976).  When >0,
@@ -11062,7 +11054,7 @@ var
       if ColumnInSrcList(pInnerSrc, pW^.u.zToken, pInItem, iInCol) then Exit;
       if ColumnInSrcList(pOuterSrc, pW^.u.zToken, pOutItem, iOutCol) then
       begin Result := True; Exit; end;
-      { A rowid match is checked after expansion by ResolveOuterName. }
+      { A rowid match is checked after expansion by ResolveBareName. }
       Exit;
     end;
     if pW^.op = TK_DOT then Exit;
@@ -11255,7 +11247,7 @@ var
         Exit;
       end;
       { An unexpanded local table may supply rowid. Leave pseudo-column
-        lookup for ResolveOuterName, after local name resolution. }
+        lookup for ResolveBareName, after local name resolution. }
       Exit;
     end;
     if pW^.op = TK_DOT then Exit;
@@ -11319,8 +11311,6 @@ var
       end;
     end;
   end;
-
-  function ExprIsOrContainsAggregate(pX: PExpr): i32; forward;
 
   { resolve.c:845..853 — count references in every intervening context.
     FROM subqueries can reference an enclosing SELECT or a DML row. }
@@ -11946,6 +11936,7 @@ var
     pInner: PSelect;
     bOuterID: Boolean;
     nRefBefore: i32;
+    savedAllow, isAggCall: i32;
     pFJMatch: PExprList;  { 9.4.divbug.89.013 — FULL JOIN coalesce gather (resolve.c:297) }
     pCompArm: PSelect;   { 9.4.divbug.75 — walks pInner^.pPrior chain }
     zDb: PAnsiChar;        { 9.4.divbug.87.058 — 3-part qualifier `db.tab.col` }
@@ -12339,18 +12330,19 @@ var
       end;
     end;
 
-    { resolve.c:393..700 — continue bare name lookup in the enclosing
-      contexts after exhausting the current SELECT. }
-    function ResolveOuterName: Boolean;
+    { resolve.c:393..700 — check the columns and then the visible result
+      aliases of each SELECT. Check permissions in the context that owns
+      the alias, even when lookup began in a subquery. }
+    function ResolveBareName: Boolean;
     var
       pNC: PNameContext;
       pItem: PExprListItem;
       iCol, nSub: i32;
     begin
       Result := False;
-      pNC := pOuterNC;
-      nSub := 1;
-      while (pNC <> nil) and (pNC^.pWinSelect <> nil) do
+      pNC := @sSelectNC;
+      nSub := 0;
+      while (pNC <> nil) and ((pNC = @sSelectNC) or (pNC^.pWinSelect <> nil)) do
       begin
         if FindBareColumn(pNC^.pSrcList) then
         begin
@@ -12363,7 +12355,15 @@ var
           if iCol > 0 then
           begin
             pItem := @ExprListItems(pNC^.uNC.pEList)[iCol - 1];
-            if ExprIsOrContainsAggregate(pItem^.pExpr) = 2 then
+            if ((pNC^.ncFlags and NC_AllowAgg) = 0)
+               and ExprHasProperty(pItem^.pExpr, EP_Agg) then
+            begin
+              sqlite3ErrorMsg(pParse, PAnsiChar('misuse of aliased aggregate '
+                                              + AnsiString(pItem^.zEName)));
+              Exit(True);
+            end;
+            if ExprHasProperty(pItem^.pExpr, EP_Win)
+               and (((pNC^.ncFlags and NC_AllowWin) = 0) or (nSub <> 0)) then
             begin
               sqlite3ErrorMsg(pParse, PAnsiChar('misuse of aliased window function '
                                               + AnsiString(pItem^.zEName)));
@@ -12382,6 +12382,7 @@ var
         Inc(nSub);
       end;
       if pNC = nil then Exit;
+      if pNC = @sSelectNC then Exit(True);
       if pNC^.pWinSelect = nil then
       begin
         if (pNC^.ncFlags and NC_UBaseReg) <> 0 then
@@ -12549,7 +12550,7 @@ var
     end;
     if pE^.op = TK_ID then
     begin
-      if FindBareColumn(p^.pSrc) or ResolveOuterName then Exit;
+      if ResolveBareName then Exit;
       { 9.4.divbug.87.068 — port resolve.c:719..746.  Before erroring on an
         unresolved bare TK_ID, if it carries EP_DblQuoted *and* DQS-DML is
         enabled (sqlite3_db_config SQLITE_DBCONFIG_DQS_DML 1, default off in
@@ -12683,6 +12684,8 @@ var
       SQLITE_DBCONFIG_TRUSTED_SCHEMA is off (or the function is DIRECTONLY).
       A top-level SELECT never has EP_FromDDL set, so the check is a no-op
       there.  Gated by 0==IN_RENAME_OBJECT, matching C. }
+    isAggCall := 0;
+    pDef_ := nil;
     if (pE^.op = TK_FUNCTION) and (pE^.u.zToken <> nil)
        and ExprUseXList(pE) and (not InRenameObject(pParse)) then
     begin
@@ -12691,63 +12694,80 @@ var
                                    pParse^.db^.enc, 0);
       if pDef_ = nil then
         pDef_ := sqlite3FindFunction(pParse^.db, pE^.u.zToken, -2,
-                                     pParse^.db^.enc, 0);
+                                     pParse^.db^.enc, 0)
+      { resolve.c:1130..1141 — a fallback with a different argument
+        count supplies diagnostics only (select1-3.9). }
+      else if Assigned(pDef_^.xFinalize) then
+        isAggCall := 1;
       if (pDef_ <> nil)
          and ((pDef_^.funcFlags
                and (SQLITE_FUNC_DIRECT or SQLITE_FUNC_UNSAFE)) <> 0) then
         sqlite3ExprFunctionUsable(pParse, pE, pDef_);
     end;
-    { walker.c:71 — only descend into pLeft / pRight when the Expr is a full
-      allocation.  Reduced (EP_TokenOnly) or leaf (EP_Leaf) nodes do not
-      have pLeft / pRight fields physically present; reading them walks past
-      the end of the allocation and (in PARSE_MODE_RENAME, where renamed
-      schema is re-parsed via reduced-Expr allocations for views/triggers)
-      surfaces as an EAccessViolation when the resolver chases a bogus
-      pLeft into unmapped memory. }
+    { resolve.c:1234..1260,1306..1334 — a disallowed aggregate still
+      resolves its arguments, but skips its ORDER BY and FILTER. An
+      invalid alias in the arguments can supply the final diagnostic. }
+    pWin_ := nil;
+    if exprIsWindowFunc(pE) then pWin_ := pE^.y.pWin;
+    if pDef_ <> nil then
+    begin
+      if (not Assigned(pDef_^.xValue)) and (pWin_ <> nil) then
+      begin
+        sqlite3ErrorMsg(pParse, sqlite3MPrintf(pParse^.db,
+          '%s() may not be used as a window function', [pE^.u.zToken]));
+        sqlite3RecordErrorOffsetOfExpr(pParse^.db, pE);
+      end
+      else if (isAggCall <> 0) and
+         (((sSelectNC.ncFlags and NC_AllowAgg) = 0)
+          or (((pDef_^.funcFlags and SQLITE_FUNC_WINDOW) <> 0) and (pWin_ = nil))
+          or ((pWin_ <> nil) and ((sSelectNC.ncFlags and NC_AllowWin) = 0))) then
+      begin
+        if ((pDef_^.funcFlags and SQLITE_FUNC_WINDOW) <> 0) or (pWin_ <> nil) then
+          sqlite3ErrorMsg(pParse, sqlite3MPrintf(pParse^.db,
+            'misuse of window function %s()', [pE^.u.zToken]))
+        else
+          sqlite3ErrorMsg(pParse, sqlite3MPrintf(pParse^.db,
+            'misuse of aggregate function %s()', [pE^.u.zToken]));
+        sqlite3RecordErrorOffsetOfExpr(pParse^.db, pE);
+        isAggCall := 0;
+      end;
+    end
+    else if (pE^.op = TK_FUNCTION) and InRenameObject(pParse)
+            and not ExprHasProperty(pE, EP_TokenOnly or EP_Leaf)
+            and (ExprHasProperty(pE, EP_WinFunc) or (pE^.pLeft <> nil)) then
+      isAggCall := 1;
+    { resolve.c:1292..1334 — an ordinary aggregate clears NC_AllowAgg
+      for its arguments, ORDER BY and FILTER. A window clears only
+      NC_AllowWin. A nested SELECT gets its own flags. }
     if not ExprHasProperty(pE, EP_TokenOnly or EP_Leaf) then
     begin
-      ResolveExpr(pE^.pLeft);
-      ResolveExpr(pE^.pRight);
-    end;
-    { resolve.c:1334 — walk pE^.y.pWin^.pFilter inside the TK_AGG_FUNCTION arm.
-      Without this, column refs inside a FILTER (WHERE …) clause stay as TK_ID
-      and never become TK_COLUMN, so the FILTER predicate cannot fire at
-      runtime.  Phase 6.10 step 17(e) sub-task (1).
-
-      filter1-2.2/2.3 — resolve.c:1292..1300,1323,1334. FILTER on an
-      ordinary aggregate forbids nested aggregates and windows. FILTER
-      on a window keeps NC_AllowAgg, just like its other arguments. }
-    if ExprHasProperty(pE, EP_WinFunc) and (pE^.y.pWin <> nil)
-       and (pE^.y.pWin^.pFilter <> nil) then
-    begin
-      if (pE^.op = TK_FUNCTION) and (pE^.u.zToken <> nil) and ExprUseXList(pE) then
+      if (pE^.op = TK_FUNCTION) and ExprUseXList(pE) then
       begin
-        if pE^.x.pList <> nil then nArg_ := pE^.x.pList^.nExpr else nArg_ := 0;
-        pDef_ := sqlite3FindFunction(pParse^.db, pE^.u.zToken, nArg_,
-                                     pParse^.db^.enc, 0);
-        if pDef_ = nil then
-          pDef_ := sqlite3FindFunction(pParse^.db, pE^.u.zToken, -2,
-                                       pParse^.db^.enc, 0);
+        savedAllow := sSelectNC.ncFlags and (NC_AllowAgg or NC_AllowWin);
+        if isAggCall <> 0 then
+        begin
+          sSelectNC.ncFlags := sSelectNC.ncFlags and not NC_AllowWin;
+          if pWin_ = nil then
+            sSelectNC.ncFlags := sSelectNC.ncFlags and not NC_AllowAgg;
+        end;
+        ResolveExprList(pE^.x.pList);
+        if isAggCall <> 0 then
+        begin
+          ResolveExpr(pE^.pLeft);
+          if ExprHasProperty(pE, EP_WinFunc) and (pE^.y.pWin <> nil) then
+            ResolveExpr(pE^.y.pWin^.pFilter);
+        end;
+        sSelectNC.ncFlags := sSelectNC.ncFlags or savedAllow;
+        if pParse^.nErr <> 0 then Exit;
       end
       else
-        pDef_ := nil;
-      if (pDef_ <> nil) and Assigned(pDef_^.xFinalize) then
       begin
-        iCol := gNcAllowAggWin;
-        gNcAllowAggWin := gNcAllowAggWin and not NC_AllowWin;
-        if not exprIsWindowFunc(pE) then
-          gNcAllowAggWin := gNcAllowAggWin and not NC_AllowAgg;
-        ResolveExpr(pE^.y.pWin^.pFilter);
-        gNcAllowAggWin := iCol;
-      end
-      else
-        ResolveExpr(pE^.y.pWin^.pFilter);
-    end;
-    if not ExprHasProperty(pE, EP_TokenOnly or EP_Leaf) then
-    begin
-      if (pE^.flags and EP_xIsSelect) = 0 then
-        ResolveExprList(pE^.x.pList)
-      else if (pE^.x.pSelect <> nil) and ((sSelectNC.ncFlags and NC_NoSelect) = 0) then
+        ResolveExpr(pE^.pLeft);
+        ResolveExpr(pE^.pRight);
+        if ExprUseXList(pE) then ResolveExprList(pE^.x.pList);
+      end;
+      if ((pE^.flags and EP_xIsSelect) <> 0) and (pE^.x.pSelect <> nil)
+         and ((sSelectNC.ncFlags and NC_NoSelect) = 0) then
       begin
         { Mirror resolve.c:1378 — flag the Parse so sqlite3Select can
           consider the EXISTS-to-JOIN optimisation. }
@@ -12942,56 +12962,8 @@ var
             else
               pE^.iTable := 125829120;
         end;
-        { resolve.c:1234..1244 (0==IN_RENAME_OBJECT, #ifndef
-          SQLITE_OMIT_WINDOWFUNC) — post-resolve validation of a function
-          call.  pWin mirrors resolve.c:1123
-            Window *pWin = (IsWindowFunc(pExpr) ? pExpr->y.pWin : 0);
-          where IsWindowFunc(p) is EP_WinFunc set AND eFrmType<>TK_FILTER
-          (sqliteInt.h:3205).  When the resolved aggregate FuncDef has no
-          xValue callback (i.e. it was registered with step+finalize only,
-          via sqlite3_create_function rather than _window_function) and the
-          call carries an OVER/window clause, it "may not be used as a window
-          function".  Without this arm a user step-only aggregate used with
-          OVER silently runs and returns NULLs (window5-3.0). }
         if (pDef_ <> nil) and (not InRenameObject(pParse)) then
         begin
-          pWin_ := nil;
-          if ExprHasProperty(pE, EP_WinFunc) and (pE^.y.pWin <> nil)
-             and (pE^.y.pWin^.eFrmType <> TK_FILTER) then
-            pWin_ := pE^.y.pWin;
-          if (not Assigned(pDef_^.xValue)) and (pWin_ <> nil) then
-          begin
-            sqlite3ErrorMsg(pParse, sqlite3MPrintf(pParse^.db,
-              '%s() may not be used as a window function', [pE^.u.zToken]));
-            sqlite3RecordErrorOffsetOfExpr(pParse^.db, pE);
-          end
-          else
-          { resolve.c:1245..1259 — misuse arm.  Order mirrors C exactly:
-              (is_agg && NC_AllowAgg==0)
-              || (is_agg && SQLITE_FUNC_WINDOW && !pWin)
-              || (is_agg && pWin && NC_AllowWin==0)
-            When `pDef->funcFlags & SQLITE_FUNC_WINDOW` OR `pWin` is set,
-            the diagnostic says "window function"; otherwise "aggregate
-            function".  Without this arm, an aggregate-inside-aggregate-FILTER
-            or window-inside-aggregate-FILTER misuse silently passed resolve
-            then triggered the late codegen arm with the wrong wording
-            ("misuse of aggregate: NAME()" instead of "misuse of aggregate
-            function NAME()" / "misuse of window function NAME()").
-            filter1-2.2/2.3. }
-          if Assigned(pDef_^.xFinalize)
-             and ( ((gNcAllowAggWin and NC_AllowAgg) = 0)
-                or (((pDef_^.funcFlags and SQLITE_FUNC_WINDOW) <> 0) and (pWin_ = nil))
-                or ((pWin_ <> nil) and ((gNcAllowAggWin and NC_AllowWin) = 0)) ) then
-          begin
-            if ((pDef_^.funcFlags and SQLITE_FUNC_WINDOW) <> 0) or (pWin_ <> nil) then
-              sqlite3ErrorMsg(pParse, sqlite3MPrintf(pParse^.db,
-                'misuse of window function %s()', [pE^.u.zToken]))
-            else
-              sqlite3ErrorMsg(pParse, sqlite3MPrintf(pParse^.db,
-                'misuse of aggregate function %s()', [pE^.u.zToken]));
-            sqlite3RecordErrorOffsetOfExpr(pParse^.db, pE);
-          end
-          else
           { resolve.c:1280..1286 — FILTER may not be used with a non-aggregate
             function.  Fires when is_agg=0 (pDef^.xFinalize nil) and the
             parser attached a FILTER clause (EP_WinFunc set).  Required for
@@ -13015,13 +12987,14 @@ var
             if pWin_^.pWFunc = nil then
             begin
               sqlite3WindowUpdate(pParse, p^.pWinDefn, pWin_, pDef_);
-              iCol := gNcAllowAggWin;
-              gNcAllowAggWin := gNcAllowAggWin and not NC_AllowWin;
+              iCol := sSelectNC.ncFlags and NC_AllowWin;
+              sSelectNC.ncFlags := sSelectNC.ncFlags and not NC_AllowWin;
               if pParse^.nErr = 0 then ResolveExprList(pWin_^.pPartition);
               if pParse^.nErr = 0 then ResolveExprList(pWin_^.pOrderBy);
-              gNcAllowAggWin := iCol;
+              sSelectNC.ncFlags := sSelectNC.ncFlags or iCol;
             end;
             sqlite3WindowLink(p, pWin_);
+            sSelectNC.ncFlags := sSelectNC.ncFlags or NC_HasWin;
           end
           else if Assigned(pDef_^.xFinalize) and (pParse^.nErr = 0) then
           begin
@@ -13064,7 +13037,7 @@ var
   procedure ResolveExprList(pList: PExprList);
   var
     items: PExprListItem;
-    i:     i32;
+    i, savedHasAgg: i32;
   begin
     if pList = nil then Exit;
     items := ExprListItems(pList);
@@ -13077,7 +13050,15 @@ var
         alias not present in pSrcList) is unnecessary and would error
         out.  Mirrors resolve.c:1798..1818 short-circuit. }
       if items[i].u.x.iOrderByCol <> 0 then Continue;
+      { resolve.c:2191..2229 — aggregate and window permissions are
+        checked against the individual result expression, including
+        aggregates bound here from within a scalar subquery. }
+      if items[i].pExpr = nil then Continue;
+      savedHasAgg := sSelectNC.ncFlags and (NC_HasAgg or NC_HasWin);
+      sSelectNC.ncFlags := sSelectNC.ncFlags and not (NC_HasAgg or NC_HasWin);
       ResolveExpr(items[i].pExpr);
+      ExprSetProperty(items[i].pExpr, u32(sSelectNC.ncFlags and (NC_HasAgg or NC_HasWin)));
+      sSelectNC.ncFlags := sSelectNC.ncFlags or savedHasAgg;
       { Mirror resolve.c:1457 — `return pParse->nErr ? WRC_Abort : ...`.
         Stop on first error so that subsequent siblings cannot overwrite
         db^.errByteOffset and shift the CLI caret marker off the failing
@@ -13133,24 +13114,8 @@ var
     end;
   end;
 
-  { resolve.c:1797..1806 — alias-arm tagging for ORDER BY terms.  Walks
-    pOrderBy and, for each bare-TK_ID term, sets u.x.iOrderByCol when an
-    AS-name match is found in p^.pEList.  In C, GROUP BY skips this step
-    because lookupName's NC_UEList fallback handles it; the Pas port
-    invokes this for GROUP BY too because its simplified ResolveExpr
-    lacks the NC_UEList fallback.
-
-    9.4.divbug.87.063 — for GROUP BY (forGroupBy=True) we must still
-    honour C's resolve.c:1797 "skip alias arm" by NOT pre-tagging when
-    the bare TK_ID also matches a column in the FROM clause.  Ticket
-    [1c69be2dafc28] (resolver01-5.1): `SELECT count(*), substr(m,2,1)
-    AS m FROM t5 GROUP BY m` must group by input t5.m (3 distinct
-    values) rather than the alias substr(m,2,1) (2 distinct).  The
-    alias-tag path is kept as a fallback for the case where no input
-    column matches (resolver01-5.3 `GROUP BY mx`). }
-  function ColumnInFromClause(zName: PAnsiChar): Boolean; forward;
-  procedure ResolveAliasInHaving(pE: PExpr); forward;
-
+  { resolve.c:1797..1818 — an ORDER BY alias takes priority over an
+    input column. GROUP BY uses ordinary name lookup. }
   procedure ResolveAliasOrderByCol(pList: PExprList; forGroupBy: Boolean);
   var
     i, iCol: i32;
@@ -13165,18 +13130,12 @@ var
         Clear it before the alias, integer and expression passes. A window
         rewrite moves GROUP BY to a subquery with a different result list. }
       items[i].u.x.iOrderByCol := 0;
+      if forGroupBy then Continue;
       pE2 := sqlite3ExprSkipCollateAndLikely(items[i].pExpr);
       if pE2 = nil then Continue;
-      if forGroupBy and (pE2^.op = TK_ID) and (pE2^.u.zToken <> nil)
-         and ColumnInFromClause(pE2^.u.zToken) then
-        Continue;
       iCol := ResolveAsName(p^.pEList, pE2);
       if iCol > 0 then
-        items[i].u.x.iOrderByCol := u16(iCol)
-      else
-        { resolve.c:658..698 — expressions such as GROUP BY z+0 and
-          ORDER BY +z can contain aliases below the root. }
-        ResolveAliasInHaving(items[i].pExpr);
+        items[i].u.x.iOrderByCol := u16(iCol);
     end;
   end;
 
@@ -13468,292 +13427,6 @@ var
       end;
   end;
 
-  { resolve.c:619..658 — a visible rowid takes precedence over an alias
-    just like a declared column. }
-  function ColumnInFromClause(zName: PAnsiChar): Boolean;
-  var
-    pMatch: PSrcItem;
-    iCol: i32;
-  begin
-    if (zName = nil) or (zName^ = #0) then Exit(False);
-    Result := ColumnInSrcList(p^.pSrc, zName, pMatch, iCol)
-           or ((sqlite3IsRowid(zName) <> 0) and SrcListHasVisibleRowid(p^.pSrc));
-  end;
-
-  { 9.4.divbug.70.c — ExprIsOrContainsAggregate is consulted by the alias
-    arm below when descending into the args of an aggregate function call
-    inside HAVING (resolve.c:670..683 aliased-aggregate misuse detection);
-    ResolveOuterName uses it for window1-43.x. }
-  function IsAggregateFunctionCall(pX: PExpr): Boolean;
-  var
-    pDef: PTFuncDef;
-    n:    i32;
-  begin
-    Result := False;
-    if pX = nil then Exit;
-    if (pX^.op <> TK_FUNCTION) or (pX^.u.zToken = nil) then Exit;
-    if not ExprUseXList(pX) then Exit;
-    if pX^.x.pList <> nil then n := pX^.x.pList^.nExpr else n := 0;
-    pDef := sqlite3FindFunction(pParse^.db, pX^.u.zToken, n,
-                                pParse^.db^.enc, 0);
-    if (pDef = nil) and (n <> 0) then
-      pDef := sqlite3FindFunction(pParse^.db, pX^.u.zToken, -1,
-                                  pParse^.db^.enc, 0);
-    Result := (pDef <> nil) and Assigned(pDef^.xFinalize);
-  end;
-
-  procedure ResolveAliasInHavingEx(pE: PExpr; inAgg: Boolean); forward;
-
-  procedure ResolveAliasInHavingList(pList: PExprList; inAgg: Boolean);
-  var
-    i:     i32;
-    items: PExprListItem;
-  begin
-    if pList = nil then Exit;
-    items := ExprListItems(pList);
-    for i := 0 to pList^.nExpr - 1 do
-      ResolveAliasInHavingEx(items[i].pExpr, inAgg);
-  end;
-
-  procedure ResolveAliasInHavingEx(pE: PExpr; inAgg: Boolean);
-  var
-    iCol:    i32;
-    items:   PExprListItem;
-    pOrig:   PExpr;
-    zAs:     PAnsiChar;
-    aggKind: i32;
-    childAgg: Boolean;
-  begin
-    if pE = nil then Exit;
-    if pE^.op = TK_DOT then Exit;
-    if (pE^.op = TK_ID)
-       and ((pE^.flags and EP_IntValue) = 0)
-       and (pE^.u.zToken <> nil) and (pE^.u.zToken^ <> #0) then
-    begin
-      if ColumnInFromClause(pE^.u.zToken) then Exit;
-      iCol := ResolveAsName(p^.pEList, pE);
-      if iCol > 0 then
-      begin
-        if inAgg then
-        begin
-          items := ExprListItems(p^.pEList);
-          pOrig := items[iCol - 1].pExpr;
-          zAs := items[iCol - 1].zEName;
-          aggKind := ExprIsOrContainsAggregate(pOrig);
-          if aggKind = 1 then
-          begin
-            sqlite3ErrorMsg(pParse,
-              PAnsiChar('misuse of aliased aggregate ' + AnsiString(zAs)));
-            Exit;
-          end;
-          if aggKind = 2 then
-          begin
-            sqlite3ErrorMsg(pParse,
-              PAnsiChar('misuse of aliased window function ' + AnsiString(zAs)));
-            Exit;
-          end;
-        end;
-        resolveAlias(pParse, p^.pEList, iCol - 1, pE, 0);
-      end;
-      Exit;
-    end;
-    ResolveAliasInHavingEx(pE^.pLeft, inAgg);
-    ResolveAliasInHavingEx(pE^.pRight, inAgg);
-    if not ExprHasProperty(pE, EP_TokenOnly or EP_Leaf) then
-    begin
-      if not ExprHasProperty(pE, EP_xIsSelect) then
-      begin
-        { 9.4.divbug.70.c — set inAgg when descending into the args of an
-          aggregate function call (resolve.c clears NC_AllowAgg in that
-          context, so aliased aggregates trip the misuse arm). }
-        childAgg := inAgg or IsAggregateFunctionCall(pE);
-        ResolveAliasInHavingList(pE^.x.pList, childAgg);
-      end;
-      { Subselects: skip — they have their own pEList scope; avoid
-        accidentally rebinding a correlated alias reference. }
-      if ExprHasProperty(pE, EP_WinFunc) and (pE^.y.pWin <> nil)
-         and (pE^.y.pWin^.pFilter <> nil) then
-        ResolveAliasInHavingEx(pE^.y.pWin^.pFilter, inAgg);
-    end;
-  end;
-
-  { resolve.c:658..698 — substitute resolved result aliases in HAVING
-    and in expressions inside GROUP BY and ORDER BY. }
-  procedure ResolveAliasInHaving(pE: PExpr);
-  begin
-    ResolveAliasInHavingEx(pE, False);
-  end;
-
-  { ResolveAliasInWhere — mirrors ResolveAliasInHaving for the
-    name-context that applies to WHERE.  resolve.c:1948..1989 resolves
-    WHERE with NC_AllowAgg still set (for an aggregate query) but
-    NC_AllowWin cleared (line 1954).  Per the alias arm at
-    resolve.c:674..683, an alias to an aggregate is therefore EXPANDED in
-    WHERE (resolveAlias) rather than rejected; the resulting aggregate
-    node carries no AggInfo so the codegen TK_AGG_FUNCTION misuse arm
-    (expr.c:5320) reports "misuse of aggregate: NAME()" (tkt3508-1.1).
-    An alias to a *window* function, by contrast, stays illegal because
-    NC_AllowWin==0 → "misuse of aliased window function" (resolve.c:681). }
-  procedure ResolveAliasInWhere(pE: PExpr); forward;
-
-  procedure ResolveAliasInWhereList(pList: PExprList);
-  var
-    i:     i32;
-    items: PExprListItem;
-  begin
-    if pList = nil then Exit;
-    items := ExprListItems(pList);
-    for i := 0 to pList^.nExpr - 1 do
-      ResolveAliasInWhere(items[i].pExpr);
-  end;
-
-  function ExprIsOrContainsAggregate(pX: PExpr): i32;
-    { Returns 1 if pX (or any descendant) is an aggregate function call,
-      2 for a window function, else 0. FILTER without OVER is an
-      ordinary aggregate even though it also carries EP_WinFunc. }
-  var
-    sub:  i32;
-    items: PExprListItem;
-    i:    i32;
-  begin
-    Result := 0;
-    if pX = nil then Exit;
-    if exprIsWindowFunc(pX) then Exit(2);
-    if (pX^.op = TK_AGG_FUNCTION) or isOrdinaryAggregate(pParse, pX) then Exit(1);
-    if not ExprHasProperty(pX, EP_TokenOnly or EP_Leaf) then
-    begin
-      sub := ExprIsOrContainsAggregate(pX^.pLeft);
-      if sub <> 0 then begin Result := sub; Exit; end;
-      sub := ExprIsOrContainsAggregate(pX^.pRight);
-      if sub <> 0 then begin Result := sub; Exit; end;
-      if not ExprHasProperty(pX, EP_xIsSelect) and (pX^.x.pList <> nil) then
-      begin
-        items := ExprListItems(pX^.x.pList);
-        for i := 0 to pX^.x.pList^.nExpr - 1 do
-        begin
-          sub := ExprIsOrContainsAggregate(items[i].pExpr);
-          if sub <> 0 then begin Result := sub; Exit; end;
-        end;
-      end;
-    end;
-  end;
-
-  procedure ResolveAliasInWhere(pE: PExpr);
-  var
-    iCol:    i32;
-    items:   PExprListItem;
-    pOrig:   PExpr;
-    zAs:     PAnsiChar;
-    aggKind: i32;
-  begin
-    if pE = nil then Exit;
-    if pE^.op = TK_DOT then Exit;
-    if (pE^.op = TK_ID)
-       and ((pE^.flags and EP_IntValue) = 0)
-       and (pE^.u.zToken <> nil) and (pE^.u.zToken^ <> #0) then
-    begin
-      if ColumnInFromClause(pE^.u.zToken) then Exit;
-      iCol := ResolveAsName(p^.pEList, pE);
-      if iCol > 0 then
-      begin
-        items := ExprListItems(p^.pEList);
-        pOrig := items[iCol - 1].pExpr;
-        zAs := items[iCol - 1].zEName;
-        aggKind := ExprIsOrContainsAggregate(pOrig);
-        { resolve.c:678..683 — NC_AllowWin is cleared for WHERE, so an
-          aliased *window* function is rejected here.  NC_AllowAgg is
-          still set, so an aliased aggregate is NOT rejected: fall through
-          to resolveAlias and let codegen's misuse-of-aggregate arm fire. }
-        if aggKind = 2 then
-        begin
-          sqlite3ErrorMsg(pParse,
-            PAnsiChar('misuse of aliased window function ' + AnsiString(zAs)));
-          Exit;
-        end;
-        resolveAlias(pParse, p^.pEList, iCol - 1, pE, 0);
-      end;
-      Exit;
-    end;
-    ResolveAliasInWhere(pE^.pLeft);
-    ResolveAliasInWhere(pE^.pRight);
-    if not ExprHasProperty(pE, EP_TokenOnly or EP_Leaf) then
-    begin
-      if not ExprHasProperty(pE, EP_xIsSelect) then
-        ResolveAliasInWhereList(pE^.x.pList);
-      if ExprHasProperty(pE, EP_WinFunc) and (pE^.y.pWin <> nil)
-         and (pE^.y.pWin^.pFilter <> nil) then
-        ResolveAliasInWhere(pE^.y.pWin^.pFilter);
-    end;
-  end;
-
-  { 9.4.divbug.70.c — port of resolve.c:1245..1265 misuse detection for
-    aggregates nested inside aggregate-function argument lists.  C clears
-    NC_AllowAgg before resolving an aggregate's args; the pas resolver
-    skips that, so we re-walk the resolved tree and complain if any
-    aggregate function call has another aggregate (or window) call inside
-    its argument list.  Mirrors the "misuse of aggregate function NAME()"
-    text emitted at resolve.c:1262. }
-  procedure CheckNestedAggInList(pList: PExprList); forward;
-
-  procedure CheckNestedAggInExpr(pX: PExpr; inAgg: Boolean);
-  var
-    childAgg: Boolean;
-    j:        i32;
-    items:    PExprListItem;
-  begin
-    if pX = nil then Exit;
-    if pParse^.nErr > 0 then Exit;
-    if (pX^.op = TK_AGG_FUNCTION) or IsAggregateFunctionCall(pX) then
-    begin
-      if inAgg and (pX^.u.zToken <> nil)
-         and ((pX^.flags and EP_IntValue) = 0) then
-      begin
-        sqlite3ErrorMsg(pParse, sqlite3MPrintf(pParse^.db,
-          'misuse of aggregate function %s()', [pX^.u.zToken]));
-        Exit;
-      end;
-      { resolve.c:1292..1300 — entering an aggregate's argument list clears
-        NC_AllowWin and, only when this is NOT a window function (pWin=0),
-        NC_AllowAgg.  A window function (sum(...) OVER ()) keeps NC_AllowAgg
-        set for its args, so aggregates ARE legal inside a window function's
-        arguments (window4-11.5/11.7/11.8: `sum(min(t)) OVER ()`).  This
-        checker only flags nested AGGREGATES, so a window-function node must
-        leave the inAgg restriction unchanged rather than asserting it. }
-      if ((pX^.flags and EP_WinFunc) <> 0) and (pX^.y.pWin <> nil)
-         and (pX^.y.pWin^.eFrmType <> TK_FILTER) then
-        childAgg := inAgg
-      else
-        childAgg := True;
-    end
-    else
-      childAgg := inAgg;
-    if not ExprHasProperty(pX, EP_TokenOnly or EP_Leaf) then
-    begin
-      CheckNestedAggInExpr(pX^.pLeft,  childAgg);
-      CheckNestedAggInExpr(pX^.pRight, childAgg);
-      if not ExprHasProperty(pX, EP_xIsSelect) and (pX^.x.pList <> nil) then
-      begin
-        items := ExprListItems(pX^.x.pList);
-        for j := 0 to pX^.x.pList^.nExpr - 1 do
-          CheckNestedAggInExpr(items[j].pExpr, childAgg);
-      end;
-    end;
-  end;
-
-  procedure CheckNestedAggInList(pList: PExprList);
-  var
-    i:     i32;
-    items: PExprListItem;
-  begin
-    if pList = nil then Exit;
-    items := ExprListItems(pList);
-    for i := 0 to pList^.nExpr - 1 do
-    begin
-      if pParse^.nErr > 0 then Exit;
-      CheckNestedAggInExpr(items[i].pExpr, False);
-    end;
-  end;
-
 var
   pTopSel:    PSelect;
   pSavedWith: PWith;
@@ -13763,21 +13436,11 @@ var
   i_:         i32;          { 9.4.divbug.30 — ORDER BY alias walk index }
   items_:     PExprListItem; { 9.4.divbug.30 — ORDER BY alias walk items }
   pWinDef:    PWindow;       { altertab3-1.x — IN_RENAME_OBJECT window-def resolve }
-  savedNcAllowAggWin: i32;   { filter1-2.2/2.3 — save/restore for nested calls
-                               on the unit-level gNcAllowAggWin (resolve.c:1948
-                               re-inits sNC.ncFlags per Select; we save/restore
-                               around each top-level invocation so recursive
-                               sub-SELECT resolution is isolated). }
   sNCLimit:   TNameContext;  { resolve.c:1885 — empty NameContext for LIMIT/OFFSET }
 begin
   if (pParse = nil) or (p = nil) then Exit;
   if pParse^.db^.mallocFailed <> 0 then Exit;
-  { resolve.c:1948 sNC.ncFlags = NC_AllowAgg|NC_AllowWin; both flags default
-    set at top-level SELECT resolution.  Cleared in C when descending into an
-    aggregate function's FILTER subtree (resolve.c:1297 with !pWin). }
   pInnerNC := nil;
-  savedNcAllowAggWin := gNcAllowAggWin;
-  gNcAllowAggWin := NC_AllowAgg or NC_AllowWin;
   { In C, selectExpander visits expression subqueries before the WITH
     stack is popped. This resolver expands them lazily in ResolveExpr.
     Reuse the chain linked by sqlite3SelectExpand for that traversal. }
@@ -13804,7 +13467,9 @@ begin
   sSelectNC.pSrcList := p^.pSrc;
   sSelectNC.pWinSelect := p;
   sSelectNC.pNext := pOuterNC;
+  sSelectNC.ncFlags := NC_AllowAgg or NC_AllowWin;
   ResolveExprList(p^.pEList);
+  sSelectNC.ncFlags := sSelectNC.ncFlags and not NC_AllowWin;
   { resolve.c:1953..1966 — check NC_HasAgg after the result list,
     including any subqueries that bind an aggregate to this SELECT.
     Later clauses cannot change the number of result rows. }
@@ -13812,14 +13477,6 @@ begin
     p^.selFlags := p^.selFlags or SF_Aggregate;
   sSelectNC.uNC.pEList := p^.pEList;
   sSelectNC.ncFlags := sSelectNC.ncFlags or NC_UEList;
-  { 9.4.divbug.70.c — port of resolve.c:1261..1265 nested-aggregate detection.
-    `SELECT SUM(min(f1))…` clears NC_AllowAgg when descending into SUM's args;
-    if min is then detected as aggregate, resolve.c emits
-    "misuse of aggregate function NAME()".  The pas resolver does not track
-    NC_AllowAgg, so re-scan pEList / pHaving / pOrderBy here for any aggregate
-    function call that contains a nested aggregate in its argument list. }
-  if pParse^.nErr = 0 then
-    CheckNestedAggInList(p^.pEList);
   { resolve.c:1956..1985. Decide before resolving HAVING, WHERE or ORDER BY.
     An aggregate only in one of these clauses cannot qualify the SELECT. }
   if pParse^.nErr <> 0 then Break;
@@ -13859,21 +13516,13 @@ begin
     (see also the analogous walker pas-port at codegen.pas:9736). }
   if p^.pSrc <> nil then
     ResolveTabFuncArgs(p^.pSrc);
-  { resolve.c:1987..1989 — NC_UEList is in effect when resolving WHERE,
-    so a bare TK_ID that does not match a FROM column may bind to a
-    result-set alias.  This port lacks the NC_UEList fallback in its
-    simplified ResolveExpr; reuse the HAVING alias-rewriter, which walks
-    the tree pre-resolution and swaps any alias-matching TK_ID for the
-    underlying pEList expression. }
-  if p^.pWhere <> nil then
-    ResolveAliasInWhere(p^.pWhere);
   if pParse^.nErr = 0 then
   begin
     { resolve.c:1961..1966,1987..1989 — only aggregate queries allow
       aggregate calls in WHERE through name resolution. }
-    if not isAgg then gNcAllowAggWin := gNcAllowAggWin and not NC_AllowAgg;
+    if not isAgg then sSelectNC.ncFlags := sSelectNC.ncFlags and not NC_AllowAgg;
     ResolveExpr(p^.pWhere);
-    gNcAllowAggWin := gNcAllowAggWin or NC_AllowAgg;
+    sSelectNC.ncFlags := sSelectNC.ncFlags or NC_AllowAgg;
   end;
   { resolve.c:1022..1062 / 1987 — apply NOT NULL strength reduction to
     pWhere now that columns are bound (so sqlite3ExprCanBeNull can consult
@@ -13893,13 +13542,7 @@ begin
     through resolution and SIGSEGVs in whereRangeVectorLen. }
   if (pParse^.nErr = 0) and (p^.pWhere <> nil) then
     checkRowValueMisuse(pParse, p^.pWhere);
-  { Pas-port deviation from resolve.c:1797 (which skips alias-tagging for
-    GROUP BY because lookupName's NC_UEList fallback handles it during
-    sqlite3ResolveExprNames).  This port lacks the NC_UEList fallback in
-    its simplified ResolveExpr, so a bare TK_ID alias in GROUP BY would
-    otherwise hit "no such column: <alias>".  Pre-tag aliases via the
-    same iOrderByCol mechanism used for ORDER BY; sqlite3ResolveOrderGroupBy
-    below rewrites the term into a copy of the matching result-set expr. }
+  { A bare GROUP BY alias is considered only after input columns. }
   if p^.pGroupBy <> nil then
     ResolveAliasOrderByCol(p^.pGroupBy, True);
   { resolve.c:1954/2049/1248..1257 — GROUP BY is resolved with NC_AllowWin
@@ -13914,13 +13557,8 @@ begin
     window1-3.3. }
   if (pParse^.nErr = 0) and (p^.pHaving <> nil) then
     reportWindowMisuse(pParse, p^.pHaving);
-  if (pParse^.nErr = 0) and (p^.pHaving <> nil) then
-    ResolveAliasInHaving(p^.pHaving);
-  { 9.4.divbug.70.c — skip ResolveExpr when ResolveAliasInHaving already
-    raised "misuse of aliased aggregate <m>", otherwise a stale TK_ID
-    left in place would trigger "no such column: m" and overwrite it. }
-  if pParse^.nErr = 0 then
-    ResolveExpr    (p^.pHaving);
+  if pParse^.nErr = 0 then ResolveExpr(p^.pHaving);
+  sSelectNC.ncFlags := sSelectNC.ncFlags or NC_AllowWin;
 
   { resolve.c:2040..2045 — the ORDER BY clause is resolved only AFTER the
     result set (resolve.c:1953).  In C, if result-set resolution detects an
@@ -13970,21 +13608,14 @@ begin
     ResolveIntegerOrderByCol(p^.pGroupBy, 'GROUP');
     ResolveStructuralOrderByCol(p^.pGroupBy);
     sqlite3ResolveOrderGroupBy(pParse, p, p^.pGroupBy, 'GROUP');
-    { resolve.c:2051..2066 — after resolving the GROUP BY clause, make sure
-      it does not contain aggregate functions.  An ordinal GROUP BY term that
-      points at an aggregate result-set column (e.g. `GROUP BY 2` over
-      `SELECT id, max(v) ...`) is rewritten by sqlite3ResolveOrderGroupBy into
-      an alias copy of that result-set expression, which carries the aggregate
-      call; C detects this via EP_Agg and rejects it here.  This port does not
-      stamp EP_Agg on the top expression the way C does, so reuse
-      ExprIsOrContainsAggregate (the port's aggregate detector) instead.
-      C returns WRC_Abort; we set the error and break out of the per-arm loop. }
+    { resolve.c:2051..2066 — a GROUP BY term may now be a copy of
+      a result expression. Check the aggregate flag after substitution. }
     if pParse^.nErr = 0 then
     begin
       items_ := ExprListItems(p^.pGroupBy);
       for i_ := 0 to p^.pGroupBy^.nExpr - 1 do
       begin
-        if ExprIsOrContainsAggregate(items_[i_].pExpr) = 1 then
+        if ExprHasProperty(items_[i_].pExpr, EP_Agg) then
         begin
           sqlite3ErrorMsg(pParse,
             'aggregate functions are not allowed in the GROUP BY clause');
@@ -14074,11 +13705,6 @@ begin
   end;
   p := pTopSel;
   pParse^.pWith := pSavedWith;
-  { filter1-2.2/2.3 — restore the unit-level NC_AllowAgg/NC_AllowWin tracker
-    so that an outer (caller's) sqlite3ResolveSelectNames invocation sees
-    its own previously-saved flag state.  The local 'savedNcAllowAggWin' was
-    snapshotted at the head of begin (before we set it to the default). }
-  gNcAllowAggWin := savedNcAllowAggWin;
 end;
 
 { resolve.c:1226..1231 — DDL self-reference trusted-schema enforcement.
@@ -76335,9 +75961,6 @@ end;
 {$ENDIF}
 
 initialization
-  { filter1-2.2/2.3 — sentinel-default the resolver NC_AllowAgg|NC_AllowWin
-    tracker (sqlite3ResolveSelectNames sets it before each top-level walk). }
-  gNcAllowAggWin := NC_AllowAgg or NC_AllowWin;
   { Wire the schema-cleanup hooks declared by passqlite3vdbe.  The opcode
     handlers there (OP_DropTable, OP_DropIndex, OP_DropTrigger, OP_Destroy
     autovacuum follow-on) call through these to reach the real ports
