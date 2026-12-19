@@ -2058,6 +2058,12 @@ var
 var
   sqlite3_search_count: i32 = 0;
 
+{$IFDEF SQLITE_TEST}
+{ vdbe.c:116,5372 — index probes counted by the OP_FkIfZero tests. }
+var
+  sqlite3_found_count: i32 = 0;
+{$ENDIF}
+
 { vdbe.c:68 — test-only countdown: when >0, decremented once per VDBE opcode
   step (vdbe.c:961..971, #ifdef SQLITE_TEST) and, when it reaches 0, fires
   sqlite3_interrupt(db).  Tcl-linked as `sqlite_interrupt_count` (test1.c:9376)
@@ -9726,6 +9732,7 @@ label
   open_cursor_set_hints,
   next_tail,
   seek_not_found,
+  op_notfound_body,
   notExistsWithKey,
   op_column_restart,
   op_column_read_header,
@@ -10616,12 +10623,21 @@ begin
       goto seek_not_found;
     end;
 
-    { ────── OP_Found / OP_NotFound / OP_NoConflict / OP_IfNoHope ────── (vdbe.c:5363) }
+    { ────── OP_IfNoHope ────── (vdbe.c:5348..5361) }
+    OP_IfNoHope: begin
+      pCur := v^.apCsr[pOp^.p1];
+      if pCur^.seekHit < pOp^.p4.i then goto op_notfound_body;
+    end;
+
+    { ────── OP_Found / OP_NotFound / OP_NoConflict ────── (vdbe.c:5362) }
     OP_NoConflict,
     OP_NotFound,
-    OP_IfNoHope,
     OP_Found: begin
       pCur := v^.apCsr[pOp^.p1];
+      op_notfound_body:
+      {$IFDEF SQLITE_TEST}
+      if pOp^.opcode <> OP_NoConflict then Inc(sqlite3_found_count);
+      {$ENDIF}
       rSeek.aMem   := @aMem[pOp^.p3];
       rSeek.nField := pOp^.p4.i;
       if rSeek.nField > 0 then begin
