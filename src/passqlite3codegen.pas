@@ -29689,22 +29689,6 @@ begin
           zName := pX^.zEName;
       end else
         zName := pX^.zEName;
-      { In C, sqlite3ColumnsFromExprList runs during selectExpander BEFORE the
-        subquery's pEList is name-resolved, so a synthesised USING leading term
-        (added by expandStar under SF_NestedFrom as a bare TK_ID with
-        zEName "..<col>" / eEName=ENAME_TAB; select.c:6192..6200) is still a
-        TK_ID and C derives the column name "<col>" from its token (select.c:
-        2279..2281).  This port resolves that bare TK_ID into a coalesce()
-        TK_FUNCTION (for a RIGHT/FULL join) before this routine runs, so the
-        op is neither TK_COLUMN nor TK_ID and the fallback above grabbed the
-        raw zEName "..<col>" — which then fails the parent expandStar's USING
-        omission (sqlite3IdListIndex looks up "<col>", not "..<col>") and
-        duplicates the join key column.  Recover the bare "<col>" name from
-        the unambiguous "..%s" USING-term marker so the column name matches C. }
-      if (zName <> nil) and (zName = pX^.zEName)
-         and ((pX^.fg.eBits and $03) = ENAME_TAB)
-         and (zName[0] = '.') and (zName[1] = '.') then
-        zName := zName + 2;
     end;
     if (zName <> nil) and (sqlite3IsTrueOrFalse(zName) = 0) then
       zName := sqlite3DbStrDup(db, zName)
@@ -30032,17 +30016,15 @@ end;
 { sqlite3SelectExpand and sqlite3SelectAddTypeInfo forward-declared earlier
   (before sqlite3ResolveSelectNames) so nested procs can reference them. }
 
-{ sqlite3SelectPrep — prepare a SELECT before code generation }
-procedure sqlite3SelectPrep(pParse: PParse; p: PSelect;
+{ select.c:6463..6467. FROM subqueries and CTEs must derive column names
+  after wildcard expansion and before TK_ID becomes TK_COLUMN. }
+procedure finishSelectPrep(pParse: PParse; p: PSelect;
   pOuterNC: PNameContext);
 var
   pArm: PSelect;
 begin
-  if pParse^.db^.mallocFailed <> 0 then Exit;
-  if p = nil then Exit;
+  if (pParse^.nErr <> 0) or (pParse^.db^.mallocFailed <> 0) then Exit;
   if (p^.selFlags and SF_HasTypeInfo) <> 0 then Exit;
-  sqlite3SelectExpand(pParse, p, pOuterNC);
-  if pParse^.nErr <> 0 then Exit;
   { resolve.c:2069..2074 — every arm of a compound SELECT (including a
     multi-row VALUES, which is a compound of SF_Values arms) must have the
     same number of result columns.  C checks this in resolveSelectStep, so
@@ -30079,6 +30061,16 @@ begin
   sqlite3ResolveSelectNames(pParse, p, pOuterNC);
   if pParse^.nErr <> 0 then Exit;
   sqlite3SelectAddTypeInfo(pParse, p);
+end;
+
+procedure sqlite3SelectPrep(pParse: PParse; p: PSelect;
+  pOuterNC: PNameContext);
+begin
+  if pParse^.db^.mallocFailed <> 0 then Exit;
+  if p = nil then Exit;
+  if (p^.selFlags and SF_HasTypeInfo) <> 0 then Exit;
+  sqlite3SelectExpand(pParse, p, pOuterNC);
+  finishSelectPrep(pParse, p, pOuterNC);
 end;
 
 { sqlite3SelectExpand (internal walker-based expand pass).
@@ -31382,22 +31374,9 @@ begin
     pRecTerm := pRecTerm^.pPrior;
   end;
 
-  { Recurse into the CTE's SELECT to resolve its FROM/expressions before
-    we read its result-set column names.  Set pCt^.zCteErr first so a
-    self-reference inside the CTE body trips the zCteErr arm above on
-    re-entry instead of looping forever (select.c:5793..5840).
-
-    For SF_Recursive with explicit `r(col,...)` column list — populate
-    pTab^.aCol from pCt^.pCols BEFORE prep'ing the compound, so the
-    recursive arm's column references (e.g. `n` in `SELECT n+1 FROM r`)
-    resolve via the now-populated pTab^.aCol attached on the recursive
-    SrcItem.  Mirrors the C order in select.c:5793..5839: walk setup
-    term, set columns, walk whole compound.  In Pas we collapse that
-    to: set columns up-front (when explicit), then a single SelectPrep
-    of the whole compound.  When pCt^.pCols is nil (no explicit list)
-    we fall back to the prior single-pass path; that case still fails
-    for recursive CTEs but the explicit-column form covers the common
-    `WITH RECURSIVE r(...) AS (...)` shape. }
+  { select.c:5793..5840. A recursive arm needs its column names before
+    expanding the whole compound. Use the explicit list or expand just
+    the setup terms to infer those names. }
   if ((pSel^.selFlags and SF_Recursive) <> 0) and (pTab^.nCol = 0) then
   begin
     if pCt^.pCols <> nil then
@@ -31444,28 +31423,10 @@ begin
     CTEs visible where this CTE was DEFINED, then restore the use-site With. }
   pSavedWith := pParse^.pWith;
   pParse^.pWith := PWith(pWthC);
-  { select.c:5794..5841 — set zCteErr so a recursive self-reference inside the
-    body trips the zCteErr arm above, then prep the body in its DEFINITION
-    scope.  C runs withExpand's column-count check during EXPANSION, before
-    resolveSelectStep's own pNext-gated arity check; this port preps (expand +
-    resolve) in one shot, so to keep the C error ORDER we pass bSkipArityCheck
-    to suppress resolveSelectStep's "SELECTs ... do not have the same number of
-    result columns" while prepping a CTE body — the authoritative
-    "table %s has %d values for %d columns" check below fires instead
-    (with1-5.6.4).
-
-    C performs withExpand's column-count check during EXPANSION, before the
-    separate resolve pass runs resolveSelectStep's own pNext-gated arity check.
-    This port preps (expand+resolve) in one shot, so to preserve the C error
-    ORDER for the common case we do an EARLY column-count check here against
-    the leftmost arm's UNEXPANDED result list whenever the CTE declares an
-    explicit column list AND that leftmost arm contains no "*" to expand (so
-    its expr count is already final).  This catches e.g.
-    `i(x) AS (SELECT 1,2 UNION ALL SELECT 1)` (2 vs 1) ahead of resolve,
-    reporting "table i has 2 values for 1 columns" instead of the wrong-num
-    message.  Cases whose leftmost arm has a "*" (count not yet final) fall
-    through to the post-prep check below, exactly as before. }
-  if pCt^.pCols <> nil then
+  { Only the recursive path still resolves the entire compound in one
+    pass. Check an explicit width early there. Other CTEs must look up
+    their FROM sources before checking the width (select.c:5810..5831). }
+  if ((pSel^.selFlags and SF_Recursive) <> 0) and (pCt^.pCols <> nil) then
   begin
     pLeft := pSel;
     while pLeft^.pPrior <> nil do pLeft := pLeft^.pPrior;
@@ -31498,33 +31459,13 @@ begin
       Exit;
     end;
   end;
-  { select.c:5796..5839 — C walks the CTE body in TWO phases.
-      Phase 1 (zCteErr = "circular reference: %s"):
-        - SF_Recursive body: walk ONLY the setup/anchor term chain
-          (pRecTerm and its pPrior), leaving the recursive arms unexpanded.
-          A self-reference inside a SETUP term (e.g. the anchor's subquery,
-          with1-7.6) trips "circular reference" here.
-        - non-recursive body: walk the FULL compound.  A self-reference
-          reached this way (with1-7.4) trips "circular reference" here.
-      Phase 2 (bMayRecursive only): re-set zCteErr to
-        "multiple recursive references: %s"  (SF_Recursive) or
-        "recursive reference in a subquery: %s"  (else), then walk the FULL
-        compound.  This expands the recursive arms; an EXTRA, unmarked
-        self-reference there (with1-7.5) trips the phase-2 message.
-    C's two walks are EXPAND-only (selectExpander); name resolution happens
-    later.  So this port maps each C walk to sqlite3SelectExpand (idempotent
-    via SF_Expanded) and runs ONE sqlite3SelectPrep afterwards for resolution.
-    selectExpander follows pPrior only, so expanding pRecTerm reaches exactly
-    the setup terms; the recursive arms (linked via pNext) stay unexpanded
-    until the phase-2 full-compound expand. }
   if (pSel^.selFlags and SF_Recursive) = 0 then
   begin
-    { Non-recursive body (select.c:5810..5814 else-branch): a single full prep
-      with zCteErr="circular reference" matches the original behaviour and
-      catches an in-subquery self-reference as "circular reference"
-      (with1-7.4). }
-    sqlite3SelectPrep(pParse, pSel, pOuterNC);
-    if pParse^.nErr <> 0 then
+    { select.c:5810..5831. Infer names from the expanded leftmost
+      result list while its original identifier tokens are still intact. }
+    if (pSel^.selFlags and SF_HasTypeInfo) = 0 then
+      sqlite3SelectExpand(pParse, pSel, pOuterNC);
+    if (pParse^.nErr <> 0) or (db^.mallocFailed <> 0) then
     begin
       pParse^.pWith := pSavedWith;
       pCt^.zCteErr := nil;
@@ -31562,9 +31503,6 @@ begin
       wrong-width anchor whose expand also raised "no tables specified"
       (with1-13.3) is overridden by the more specific column-count message. }
   end;
-  pParse^.pWith := pSavedWith;
-  pCt^.zCteErr := nil;
-
   { Walk to leftmost SELECT for the result-set column list (select.c:5818). }
   pLeft := pSel;
   while pLeft^.pPrior <> nil do pLeft := pLeft^.pPrior;
@@ -31580,18 +31518,17 @@ begin
         sqlite3ErrorMsg(pParse, zMsg);
         sqlite3DbFree(db, zMsg);
       end;
-      Result := 2;
-      Exit;
     end;
     pEList := pCt^.pCols;
   end;
-  { Any prep error not converted into the more specific column-count message
-    above is authoritative; bail now (select.c:5806..5814). }
-  if pParse^.nErr <> 0 then begin Result := 2; Exit; end;
-  { sqlite3ColumnsFromExprList (select.c:5831).  Skip if columns were already
-    populated up-front for the recursive arm. }
-  if pTab^.nCol = 0 then
+  { select.c:5831. Recursive arms already have their column list. }
+  if (pParse^.nErr = 0) and (pTab^.nCol = 0) then
     sqlite3ColumnsFromExprList(pParse, pEList, @pTab^.nCol, @pTab^.aCol);
+  if (pSel^.selFlags and SF_Recursive) = 0 then
+    finishSelectPrep(pParse, pSel, pOuterNC);
+  pParse^.pWith := pSavedWith;
+  pCt^.zCteErr := nil;
+  if pParse^.nErr <> 0 then begin Result := 2; Exit; end;
   Result := 1;
 end;
 
@@ -31876,14 +31813,8 @@ begin
         prepare a SELECT. A RETURNING or UPSERT register has no outer
         cursor for fromSubqueryIsCorrelated to detect. }
       if pOuterNC <> nil then nRef := pOuterNC^.nRef else nRef := 0;
-      { Subquery FROM-item arm — when SrcItem is flagged as a subquery,
-        recursively prepare the inner SELECT then materialise a Table*
-        from its result columns via sqlite3ExpandSubquery.  Mirrors the
-        selectExpander subquery branch (select.c around 6000); without
-        this, outer column refs into a `(SELECT …)` FROM-source fail to
-        resolve.  Phase 6.13(b) piece 2.  Must run before the
-        zName/pSubq skips below since this is the ONE arm that actually
-        wants to handle subquery items. }
+      { select.c:6006..6017. Expand a FROM subquery and build its
+        transient table before resolving its result expressions. }
       if SrcItemIsSubquery(pItem^.fg) and (pItem^.u4.pSubq <> nil) then
       begin
         { Mirror C selectExpander cursor-assignment order (build.c:4926..4940
@@ -31899,6 +31830,7 @@ begin
         pSubSel := pItem^.u4.pSubq^.pSelect;
         if pSubSel <> nil then
         begin
+          if db^.mallocFailed <> 0 then Exit;
           { resolve.c:1921..1925 — authorize the FROM-subquery body under
             the subquery/view name so SQLITE_READ callbacks fired during the
             body's resolution carry pItem->zName as their 6th-arg context
@@ -31908,33 +31840,24 @@ begin
           zSavedAuthCtx := pParse^.zAuthContext;
           if pItem^.zName <> nil then
             pParse^.zAuthContext := pItem^.zName;
-          { resolve.c:1898..1908 / 2021..2028 — converted compound ORDER BY
-            move.  When the parent SELECT was rewritten by
-            convertCompoundSelectToSubquery into `SELECT * FROM (compound)
-            ORDER BY .. COLLATE ..` (SF_Converted), the ORDER BY must be
-            resolved as part of the compound sub-query (so its terms can
-            match the compound arms' result columns through
-            resolveCompoundOrderBy).  C moves pOrderBy DOWN onto the
-            sub-query in resolveSelectStep, resolves, then moves it back
-            (now as integer column numbers) onto the parent.
-
-            This port resolves the FROM sub-query here inside the expander,
-            so the move is staged around the sub-query's resolution: the
-            ORDER BY stays OFF the compound during its EXPAND (so the
-            recursive convertCompoundSelectToSubquery pass, which keys on
-            pOrderBy<>0, does not wrap the compound a second time), is moved
-            DOWN before its name-resolution, then moved BACK afterwards.
-            The parent's own ORDER BY resolution (later, in
-            sqlite3ResolveSelectNames) then converts the integer terms into
-            copies of the parent result-set columns. }
-          if ((pSelect^.selFlags and SF_Converted) <> 0)
-             and (pSelect^.pOrderBy <> nil)
-             and (pSubSel^.pPrior <> nil)
-             and (pSubSel^.pOrderBy = nil)
-             and ((pSubSel^.selFlags and SF_HasTypeInfo) = 0) then
-          begin
+          if (pSubSel^.selFlags and SF_HasTypeInfo) = 0 then
             sqlite3SelectExpand(pParse, pSubSel, pOuterNC);
-            if pParse^.nErr = 0 then
+          if (pParse^.nErr <> 0) or (db^.mallocFailed <> 0)
+             or ((pItem^.pSTab = nil) and
+                 (sqlite3ExpandSubquery(pParse, pItem) <> SQLITE_OK)) then
+          begin
+            pParse^.zAuthContext := zSavedAuthCtx;
+            Exit;
+          end;
+          if (pSubSel^.selFlags and SF_HasTypeInfo) = 0 then
+          begin
+            { resolve.c:1898..1908,2021..2028. Move ORDER BY onto the
+              converted compound only during resolution, after expansion
+              has finished converting compound SELECTs. }
+            if ((pSelect^.selFlags and SF_Converted) <> 0)
+               and (pSelect^.pOrderBy <> nil)
+               and (pSubSel^.pPrior <> nil)
+               and (pSubSel^.pOrderBy = nil) then
             begin
               pSubSel^.pOrderBy := pSelect^.pOrderBy;
               pSelect^.pOrderBy := nil;
@@ -31943,10 +31866,9 @@ begin
               pSubSel^.pOrderBy := nil;
               if pParse^.nErr = 0 then
                 sqlite3SelectAddTypeInfo(pParse, pSubSel);
-            end;
-          end
-          else
-            sqlite3SelectPrep(pParse, pSubSel, pOuterNC);
+            end else
+              finishSelectPrep(pParse, pSubSel, pOuterNC);
+          end;
           pParse^.zAuthContext := zSavedAuthCtx;
           if pParse^.nErr <> 0 then Exit;
           { References pre-bound to outer cursors may already be resolved. }
@@ -31955,10 +31877,7 @@ begin
              or fromSubqueryIsCorrelated(pSubSel) then
             pItem^.fg.fgBits := pItem^.fg.fgBits or SRCITEM_FG_IS_CORRELATED;
         end;
-        if pItem^.pSTab = nil then
-        begin
-          if sqlite3ExpandSubquery(pParse, pItem) <> SQLITE_OK then Exit;
-        end;
+        if pItem^.pSTab = nil then Exit;
         pItem^.colUsed := 0;
         Continue;
       end;
