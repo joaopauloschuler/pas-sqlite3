@@ -1692,6 +1692,7 @@ type
   TSetP4KeyInfoFn    = procedure(pParse: PParse; pIdx: PIndex);
   TResetOneSchemaFn  = procedure(db: PTsqlite3; iDb: i32);
   TResetAllSchemasFn = procedure(db: PTsqlite3);
+  TErrorToParserFn   = function(db: PTsqlite3; errCode: i32): i32;
   TDisplayP4Fn       = function(db: Psqlite3; pOp: PVdbeOp): PAnsiChar;
   TAnalysisLoadFn    = function(db: PTsqlite3; iDb: i32): i32;
   TBlobOpenFn        = function(db: PTsqlite3; zDb, zTable, zColumn: PAnsiChar;
@@ -1727,6 +1728,7 @@ var
   gSetP4KeyInfo:           TSetP4KeyInfoFn;
   gResetOneSchema:         TResetOneSchemaFn;
   gResetAllSchemas:        TResetAllSchemasFn;
+  gErrorToParser:          TErrorToParserFn;  { TParse lives in codegen. }
   gDisplayP4:              TDisplayP4Fn;
   gAnalysisLoad:           TAnalysisLoadFn;
   gBlobOpenImpl:           TBlobOpenFn;
@@ -15937,6 +15939,9 @@ begin
         xDel(Pointer(z));
     end;
     sqlite3VdbeMemSetNull(pMem);
+    { vdbemem.c:1323. Report the error to the active parser, if any. }
+    if Assigned(gErrorToParser) then
+      Exit(gErrorToParser(pMem^.db, SQLITE_TOOBIG));
     Result := SQLITE_TOOBIG; Exit;
   end;
   if TxDelProc(xDel) = TxDelProc(SQLITE_TRANSIENT) then begin
@@ -16005,6 +16010,9 @@ begin
         xDel(Pointer(z));
     end;
     sqlite3VdbeMemSetNull(pMem);
+    { vdbemem.c:1409. Column-name generation ignores the return code. }
+    if Assigned(gErrorToParser) then
+      Exit(gErrorToParser(pMem^.db, SQLITE_TOOBIG));
     Result := SQLITE_TOOBIG; Exit;
   end;
   if TxDelProc(xDel) = TxDelProc(SQLITE_TRANSIENT) then begin

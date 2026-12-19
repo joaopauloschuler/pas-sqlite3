@@ -196,6 +196,68 @@ begin
     sqlite3_result_int(ctx, cur);
 end;
 
+{ vdbemem.c:1323,1409 and select.c:2173–2200. A column name can
+  exceed the length limit even when the value fits. }
+procedure PrepareLengthTest(conn: PTsqlite3; ref: Pcsq_db);
+const
+  limit = 1000;
+var
+  oldLimit, oldRefLimit: i32;
+  name, expr, blob, ddl: AnsiString;
+  err: PAnsiChar;
+
+  procedure Probe(const title, sql: AnsiString; prepLimit: i32 = limit);
+  var
+    stmt: PVdbe;
+    oracle: Pcsq_stmt;
+    tail: PAnsiChar;
+    rc, refRc: i32;
+  begin
+    sqlite3_limit(conn, SQLITE_LIMIT_LENGTH, prepLimit);
+    csq_limit(ref, SQLITE_LIMIT_LENGTH, prepLimit);
+    rc := sqlite3_prepare_v2(conn, PAnsiChar(sql), -1, @stmt, nil);
+    refRc := csq_prepare_v2(ref, PAnsiChar(sql), -1, oracle, tail);
+    Check('prepare ' + title, (rc = refRc) and ((stmt = nil) = (oracle = nil))
+          and (sqlite3_errcode(conn) = csq_errcode(ref))
+          and (AnsiString(sqlite3_errmsg(conn)) = csq_errmsg(ref)));
+    if (stmt <> nil) and (oracle <> nil) then begin
+      sqlite3_limit(conn, SQLITE_LIMIT_LENGTH, limit);
+      csq_limit(ref, SQLITE_LIMIT_LENGTH, limit);
+      Check(title + ' name and row',
+            (AnsiString(sqlite3_column_name(stmt, 0)) = csq_column_name(oracle, 0))
+            and (sqlite3_step(stmt) = SQLITE_ROW) and (csq_step(oracle) = SQLITE_ROW)
+            and (AnsiString(sqlite3_column_text(stmt, 0)) = csq_column_text(oracle, 0)));
+    end;
+    sqlite3_finalize(stmt);
+    csq_finalize(oracle);
+  end;
+
+begin
+  name := StringOfChar('n', limit);
+  expr := 'typeof(x''' + StringOfChar('F', limit + 2) + ''')';
+  blob := 'x''' + StringOfChar('F', 2 * (limit + 1)) + '''';
+  ddl := 'CREATE TABLE len(k, b DEFAULT ' + blob + ')';
+  err := nil;
+  Check('prepare length setup', (sqlite3_exec(conn, PAnsiChar(ddl), nil, nil, nil) = SQLITE_OK)
+        and (csq_exec(ref, PAnsiChar(ddl), nil, nil, err) = SQLITE_OK));
+  csq_free(err);
+  oldLimit := sqlite3_limit(conn, SQLITE_LIMIT_LENGTH, -1);
+  oldRefLimit := csq_limit(ref, SQLITE_LIMIT_LENGTH, -1);
+  Probe('generated name too long', 'SELECT ' + expr);
+  Probe('short alias', 'SELECT ' + expr + ' AS n');
+  Probe('alias at limit', 'SELECT 1 AS ' + name);
+  Probe('alias over limit', 'SELECT 1 AS ' + name + 'n');
+  Probe('nested alias', 'SELECT (SELECT 1 AS ' + name + 'n) AS n');
+  Probe('oversized blob with alias', 'SELECT typeof(' + blob + ') AS n');
+  Probe('blob before lowering limit', 'SELECT typeof(' + blob + ')', oldLimit);
+  Probe('oversized blob default', 'SELECT b FROM len');
+  Probe('RETURNING name too long', 'INSERT INTO len VALUES(1,2) RETURNING ' + expr);
+  Probe('row count after failed RETURNING', 'SELECT count(*) FROM len');
+  Probe('short RETURNING alias', 'INSERT INTO len VALUES(1,2) RETURNING ' + expr + ' AS n');
+  sqlite3_limit(conn, SQLITE_LIMIT_LENGTH, oldLimit);
+  csq_limit(ref, SQLITE_LIMIT_LENGTH, oldRefLimit);
+end;
+
 { vdbe.c:1556,8955,8991. Rebinding the scalar arm must clear the old
   filter bits. The IN index alone would still give the right rows. }
 procedure BloomStatusTest(conn: PTsqlite3; ref: Pcsq_db);
@@ -260,6 +322,7 @@ var
 begin
   Check('statement status open', sqlite3_open(':memory:', @conn) = SQLITE_OK);
   Check('statement status C open', csq_open(':memory:', ref) = SQLITE_OK);
+  PrepareLengthTest(conn, ref);
   BloomStatusTest(conn, ref);
   Check('register live_value', sqlite3_create_function(conn, 'live_value', 1,
         SQLITE_UTF8, nil, @LiveValue, nil, nil) = SQLITE_OK);

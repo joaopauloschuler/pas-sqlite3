@@ -73563,6 +73563,7 @@ initialization
   passqlite3vdbe.gSetP4KeyInfo           := passqlite3vdbe.TSetP4KeyInfoFn(@setP4KeyInfoTrampoline);
   passqlite3vdbe.gResetOneSchema         := @sqlite3ResetOneSchema;
   passqlite3vdbe.gResetAllSchemas        := @sqlite3ResetAllSchemasOfConnection;
+  passqlite3vdbe.gErrorToParser          := @sqlite3ErrorToParser;
   passqlite3vdbe.gDisplayP4              := passqlite3vdbe.TDisplayP4Fn(@displayP4Trampoline);
   passqlite3vdbe.gAnalysisLoad           := @analysisLoadTrampoline;
   passqlite3vdbe.gBlobOpenImpl           := @vdbeBlobOpenImpl;
