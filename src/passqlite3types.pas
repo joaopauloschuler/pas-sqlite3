@@ -279,9 +279,6 @@ const
   SQLITE_MAX_COMPOUND_SELECT     = 500;
   SQLITE_MAX_VDBE_OP             = 250000000;
   SQLITE_MAX_FUNCTION_ARG        = 1000;
-  { The connection limit still differs from sqlite3CreateFunc's
-    registration limit.  Keep aHardLimit and ctime in sync. }
-  SQLITE_MAX_FUNCTION_ARG_LIMIT  = 127;
   SQLITE_MAX_WORKER_THREADS      = 8;
   SQLITE_DEFAULT_WORKER_THREADS  = 0;
   SQLITE_MAX_FILE_FORMAT         = 4;

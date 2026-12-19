@@ -85,6 +85,31 @@ begin
   csq_free(csq_str_finish(cP));
 end;
 
+procedure TestCapacity;
+var
+  p: PSqlite3Str;
+  capacity: i32;
+begin
+  p := sqlite3_str_new(nil);
+  p^.mxAlloc := 100;
+  sqlite3_str_appendchar(p, 99, 'a');
+  capacity := sqlite3DbMallocSize(nil, p^.zText);
+  Check('accumulator tracks usable allocation size',
+        (capacity >= 100) and (p^.nAlloc = u32(capacity)),
+        IntToStr(p^.nAlloc), IntToStr(capacity));
+  { Like group_concat, use existing storage up to the length limit.
+    Allocators that provide exactly 100 bytes leave no room for a NUL. }
+  sqlite3_str_append(p, 'x', 1);
+  if capacity > 100 then
+    Check('last byte fits in existing storage',
+          (sqlite3_str_errcode(p) = SQLITE_OK) and (sqlite3_str_length(p) = 100),
+          IntToStr(sqlite3_str_length(p)), '100')
+  else
+    Check('growth past the limit fails', sqlite3_str_errcode(p) = SQLITE_TOOBIG,
+          IntToStr(sqlite3_str_errcode(p)), IntToStr(SQLITE_TOOBIG));
+  sqlite3_str_free(p);
+end;
+
 procedure TestTruncate;
 var
   pasP: PSqlite3Str;
@@ -180,6 +205,7 @@ end;
 begin
   TestBasic;
   TestLength;
+  TestCapacity;
   TestTruncate;
   TestReset;
   TestEmptyValue;

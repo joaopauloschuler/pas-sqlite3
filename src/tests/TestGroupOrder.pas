@@ -49,33 +49,28 @@ var
   db: PTsqlite3;
   failures: i32 = 0;
 
-{ ExpectError: prepare or step must fail (rc <> OK and <> ROW/DONE). }
-procedure ExpectError(const label_, sql: AnsiString);
+{ Invalid queries must fail during preparation, before any write. }
+procedure ExpectError(const label_, sql, want: AnsiString);
 var
   pStmt: PVdbe;
   pTail: PAnsiChar;
   rcs: i32;
-  errored: Boolean;
+  msg: AnsiString;
 begin
   pStmt := nil;
   pTail := nil;
-  errored := False;
   rcs := sqlite3_prepare_v2(db, PAnsiChar(sql), -1, @pStmt, @pTail);
-  if rcs <> SQLITE_OK then errored := True;
-  if pStmt <> nil then begin
-    repeat
-      rcs := sqlite3_step(pStmt);
-      if (rcs <> SQLITE_ROW) and (rcs <> SQLITE_DONE) then errored := True;
-    until (rcs <> SQLITE_ROW);
-    sqlite3_finalize(pStmt);
-  end;
-  if errored then
-    WriteLn('PASS  ', label_, ' (rejected as expected)')
+  msg := AnsiString(sqlite3_errmsg(db));
+  if (rcs = SQLITE_ERROR) and (pStmt = nil) and (msg = want) then
+    WriteLn('PASS  ', label_, ' -> ', msg)
   else begin
-    WriteLn('FAIL  ', label_, ' (expected error, statement succeeded)');
+    WriteLn('FAIL  ', label_, ' (prepare rc=', rcs, ')');
     WriteLn('      sql:  ', sql);
+    WriteLn('      want: ', want);
+    WriteLn('      got:  ', msg);
     Inc(failures);
   end;
+  if pStmt <> nil then sqlite3_finalize(pStmt);
 end;
 
 begin
@@ -130,7 +125,279 @@ begin
 
   { --- bug.74: HAVING on non-aggregate must error --- }
   ExpectError('T10 HAVING on non-aggregate, no GROUP BY',
-              'SELECT grp FROM g HAVING grp = ''a''');
+              'SELECT grp FROM g HAVING grp = ''a''',
+              'HAVING clause on a non-aggregate query');
+
+  { 9.4.divbug.97.d — without FROM, WHERE filters the implicit input
+    row and HAVING filters the finalized aggregate result. }
+  RjExpect(db, 'T11 HAVING accepts the aggregate row',
+           'SELECT count(*) HAVING count(*)=1', '1', failures);
+  RjExpect(db, 'T12 false HAVING rejects the row',
+           'SELECT count(*) HAVING count(*)=0', '', failures);
+  RjExpect(db, 'T13 NULL HAVING rejects the row',
+           'SELECT count(*) HAVING NULL', '', failures);
+  RjExpect(db, 'T14 HAVING reads the alias after WHERE rejects the input',
+           'SELECT count(*) AS z WHERE 0 HAVING z=0', '0', failures);
+  RjExpect(db, 'T15 aggregate used only in HAVING',
+           'SELECT sum(3) HAVING count(*)=1 LIMIT 1', '3', failures);
+  RjExpect(db, 'T16 LIMIT 0 suppresses the aggregate row',
+           'SELECT count(*) HAVING 1 LIMIT 0', '', failures);
+  RjExpect(db, 'T17 OFFSET skips the aggregate row',
+           'SELECT count(*) HAVING 1 LIMIT 1 OFFSET 1', '', failures);
+  RjExpect(db, 'T18 scalar subqueries with and without a result',
+           'SELECT (SELECT count(*) AS z HAVING z=1), ' +
+           '(SELECT count(*) HAVING count(*)=0)', '1|NULL', failures);
+  RjExpect(db, 'T19 EXISTS tests the filtered aggregate row',
+           'SELECT EXISTS(SELECT count(*) HAVING 1), ' +
+           'EXISTS(SELECT count(*) HAVING NULL)', '1|0', failures);
+  RjRunDdl(db, 'CREATE TABLE dst(v)');
+  RjRunDdl(db, 'INSERT INTO dst SELECT count(*) HAVING count(*)=1');
+  RjExpect(db, 'T20 INSERT receives the aggregate row',
+           'SELECT count(*),sum(v) FROM dst', '1|1', failures);
+  RjRunDdl(db, 'DELETE FROM dst');
+  RjRunDdl(db, 'INSERT INTO dst SELECT count(*)');
+  RjExpect(db, 'T21 bare aggregate INSERT keeps its SELECT',
+           'SELECT v FROM dst', '1', failures);
+  RjRunDdl(db, 'DELETE FROM dst');
+  RjRunDdl(db, 'INSERT INTO dst SELECT 2 UNION ALL SELECT sum(3)+1');
+  RjExpect(db, 'T22 INSERT recognizes an aggregate in a UNION ALL arm',
+           'SELECT v FROM dst ORDER BY v', '2;4', failures);
+  RjRunDdl(db, 'DELETE FROM dst');
+  RjRunDdl(db, 'INSERT INTO dst SELECT count(*) UNION ALL SELECT sum(7) HAVING 0');
+  RjExpect(db, 'T23 INSERT honors HAVING in a UNION ALL arm',
+           'SELECT v FROM dst', '1', failures);
+  RjRunDdl(db, 'DELETE FROM dst');
+  RjRunDdl(db, 'INSERT INTO dst SELECT 2 UNION ALL SELECT 1 WHERE 0');
+  RjExpect(db, 'T24 INSERT honors WHERE in a UNION ALL arm',
+           'SELECT v FROM dst', '2', failures);
+
+  { window1-68.0. An ordinary aggregate in the final ORDER BY requires
+    GROUP BY or an aggregate in the result list. }
+  RjRunDdl(db, 'DELETE FROM dst');
+  ExpectError('T25 window sum with aggregate ORDER BY',
+              'INSERT INTO dst SELECT sum(val) OVER () FROM g ORDER BY count(val)',
+              'misuse of aggregate: count()');
+  ExpectError('T26 row_number with aggregate ORDER BY',
+              'INSERT INTO dst SELECT row_number() OVER () FROM g ORDER BY sum(val)',
+              'misuse of aggregate: sum()');
+  RjExpect(db, 'T27 rejected window inserts leave dst empty',
+           'SELECT count(*) FROM dst', '0', failures);
+  ExpectError('T28 aggregate in window used only in ORDER BY',
+              'SELECT row_number() OVER () FROM g ORDER BY count(val) OVER (ORDER BY sum(val))',
+              'misuse of aggregate: sum()');
+  RjExpect(db, 'T29 window in ORDER BY',
+           'SELECT sum(val) OVER () FROM g ORDER BY count(val) OVER ()',
+           '133;133;133;133;133', failures);
+  RjExpect(db, 'T30 aggregate in the result window specification',
+           'SELECT row_number() OVER (ORDER BY sum(val)) FROM g ORDER BY count(*)',
+           '1', failures);
+  RjExpect(db, 'T31 window and ordinary aggregate',
+           'SELECT row_number() OVER (),sum(val) FROM g ORDER BY count(*)',
+           '1|133', failures);
+  RjExpect(db, 'T32 grouped window with aggregate ORDER BY',
+           'SELECT row_number() OVER (ORDER BY grp) FROM g GROUP BY grp ORDER BY sum(val) DESC',
+           '3;2;1', failures);
+  RjExpect(db, 'T33 scalar subquery before an ordinary aggregate',
+           'SELECT (SELECT 1),sum(val) FROM g', '1|133', failures);
+  ExpectError('T34 HAVING alone cannot make an aggregate query',
+              'SELECT 1 HAVING count(*)', 'HAVING clause on a non-aggregate query');
+  ExpectError('T35 window alone cannot qualify HAVING',
+              'SELECT sum(val) OVER () FROM g HAVING count(*)',
+              'HAVING clause on a non-aggregate query');
+  { window1-75.1. The inner count refers to the outer query. }
+  ExpectError('T36 aggregate argument with an outer aggregate',
+              'SELECT count((SELECT count(g.val) ORDER BY sum(0) OVER (PARTITION BY 0))) FROM g',
+              'misuse of aggregate: count()');
+  ExpectError('T37 FILTER without OVER is an ordinary aggregate',
+              'SELECT row_number() OVER () FROM g ORDER BY sum(val) FILTER (WHERE val>1)',
+              'misuse of aggregate: sum()');
+  RjExpect(db, 'T38 ORDER BY subquery has its own aggregate scope',
+           'SELECT sum(val) OVER () FROM g ORDER BY (SELECT count(*) FROM g)',
+           '133;133;133;133;133', failures);
+
+  { window1-63.3. A reference in either arm can bind the aggregate.
+    A nearer source in any arm takes precedence over the outer one. }
+  RjExpect(db, 'T39 outer column in first arm of an aggregate argument',
+           'SELECT (SELECT sum((SELECT val AS c UNION SELECT 1234 ORDER BY c))) FROM g',
+           '133', failures);
+  RjExpect(db, 'T40 outer column in last arm of an aggregate argument',
+           'SELECT (SELECT sum((SELECT 1234 AS c UNION SELECT val ORDER BY c))) FROM g',
+           '133', failures);
+  RjRunDdl(db, 'INSERT INTO dst VALUES (3),(5)');
+  RjExpect(db, 'T41 local aggregate with a correlated arm',
+           'SELECT (SELECT sum((SELECT val UNION SELECT v)) FROM g) FROM dst ORDER BY v',
+           '12;18', failures);
+  RjExpect(db, 'T42 aggregate belongs to the intermediate SELECT',
+           'SELECT (SELECT (SELECT sum((SELECT v UNION SELECT val))) FROM g) FROM dst ORDER BY v',
+           '12;18', failures);
+
+  { window1-67.1/2. Table lookup precedes compound ORDER BY matching. }
+  ExpectError('T43 missing source in a named window',
+              'SELECT grp FROM g UNION SELECT val FROM g ORDER BY ' +
+              '(SELECT row_number() OVER w WINDOW w AS (ORDER BY (SELECT 1 FROM missing)))',
+              'no such table: missing');
+  ExpectError('T44 named window sees the local CTE',
+              'SELECT grp FROM g UNION SELECT val FROM g ORDER BY ' +
+              '(WITH t AS (SELECT 1) SELECT row_number() OVER w ' +
+              'WINDOW w AS (ORDER BY (SELECT 1 FROM t)))',
+              '1st ORDER BY term does not match any column in the result set');
+  ExpectError('T45 CTE scope ends before the next ORDER BY term',
+              'SELECT grp FROM g UNION SELECT val FROM g ORDER BY ' +
+              '(WITH t AS (SELECT 1) SELECT 1 FROM t), (SELECT 1 FROM t)',
+              'no such table: t');
+
+  { select.c:2377..2398 — a compound column's affinity controls how
+    the comparisons inside sum() convert the right-hand operands. }
+  RjRunDdl(db, 'CREATE TABLE q(i INTEGER, r REAL, s TEXT)');
+  RjRunDdl(db, 'INSERT INTO q VALUES (1,2.0,''3'')');
+  RjExpect(db, 'T46 numeric columns and text concatenation retain affinity',
+           'SELECT sum(x=''01''),sum(y=3) FROM ' +
+           '(SELECT i x,s y FROM q UNION SELECT r,s||s FROM q)',
+           '1|1', failures);
+  RjExpect(db, 'T47 unary minus and a numeric scalar subquery',
+           'SELECT sum(x=''01''),sum(y=''01'') FROM ' +
+           '(SELECT i x,i y FROM q UNION SELECT -2,(SELECT r FROM q))',
+           '1|1', failures);
+  RjExpect(db, 'T48 CASE considers all result branches and ignores the condition',
+           'SELECT sum(x=''01''),sum(y=''01'') FROM ' +
+           '(SELECT i x,i y FROM q UNION SELECT CASE WHEN s THEN 3 ELSE r END,' +
+           ' CASE WHEN i THEN r ELSE s END FROM q)',
+           '1|0', failures);
+  RjExpect(db, 'T49 BLOB cast and unknown function result discard numeric affinity',
+           'SELECT sum(x=''01''),sum(y=''01'') FROM ' +
+           '(SELECT i x,i y FROM q UNION SELECT CAST(2 AS BLOB),abs(r) FROM q)',
+           '0|0', failures);
+
+  { selectA-5.1..5.3 — a qualified ORDER BY term may match a later
+    arm. Different terms in the same list can match different arms. }
+  RjRunDdl(db, 'CREATE TABLE t8(a,b)');
+  RjRunDdl(db, 'CREATE TABLE t9(c,d)');
+  RjRunDdl(db, 'INSERT INTO t8 VALUES(3,''a''),(1,''b''),(2,''b''),(5,''a'')');
+  RjRunDdl(db, 'INSERT INTO t9 VALUES(1,''b''),(3,''a''),(4,''a'')');
+  RjExpect(db, 'T50 INTERSECT matches the right source',
+           'SELECT a,b FROM t8 INTERSECT SELECT c,d FROM t9 ORDER BY t9.c',
+           '1|b;3|a', failures);
+  RjExpect(db, 'T51 UNION preserves COLLATE and resolves each term separately',
+           'SELECT a,b FROM t8 UNION SELECT c,d FROM t9 ' +
+           'ORDER BY t9.d COLLATE NOCASE,t8.a DESC',
+           '5|a;4|a;3|a;2|b;1|b', failures);
+  RjExpect(db, 'T52 EXCEPT uses the expanded right result set',
+           'SELECT a,b FROM t8 EXCEPT SELECT * FROM t9 ORDER BY t9.d,c COLLATE NOCASE',
+           '5|a;2|b', failures);
+  RjExpect(db, 'T53 Reused aliases can refer to different output positions',
+           'SELECT a,b FROM t8 z UNION SELECT d,c FROM t9 z ORDER BY z.c,z.a',
+           'b|1;a|3;a|4;3|a;5|a;1|b;2|b', failures);
+  ExpectError('T54 A qualifier and column from different arms cannot match',
+              'SELECT a,b FROM t8 UNION SELECT c,d FROM t9 ORDER BY t9.c,t9.a',
+              '2nd ORDER BY term does not match any column in the result set');
+
+  { 9.4.divbug.17.a — sqlite3ReferencesSrcList (expr.c:7106..7212).
+    The argument's own cursors are local, but its correlated columns
+    determine which enclosing SELECT collects the aggregate. }
+  RjExpect(db, 'T55 scalar argument with its own FROM reads the outer column',
+           'SELECT (SELECT sum((SELECT g.val FROM dst))) FROM g',
+           '133', failures);
+  RjExpect(db, 'T56 reused alias binds each column at its nearest source',
+           'SELECT (SELECT sum((SELECT z.val+z.v FROM dst z)) FROM dst z) FROM g z',
+           '148', failures);
+  RjExpect(db, 'T57 a local table shadows the outer table',
+           'SELECT (SELECT sum((SELECT g.val FROM g)) FROM dst) FROM g',
+           '2;2;2;2;2', failures);
+  RjExpect(db, 'T58 a nearer reference in a different arm takes precedence',
+           'SELECT (SELECT (SELECT sum((SELECT d.v FROM dst UNION ' +
+           'SELECT g.val FROM dst ORDER BY 1))) FROM dst d) FROM g',
+           '2;4;8;8;8', failures);
+  RjExpect(db, 'T59 aggregate ORDER BY references the outer SELECT',
+           'SELECT (SELECT sum(1 ORDER BY (SELECT g.val FROM dst)) FROM dst) FROM g',
+           '5', failures);
+  RjExpect(db, 'T60 FILTER references an intermediate SELECT',
+           'SELECT (SELECT (SELECT sum(1) FILTER(WHERE ' +
+           '(SELECT g.val>d.v FROM dst))) FROM dst d) FROM g',
+           'NULL;NULL;2;2;2', failures);
+  ExpectError('T61 two nested aggregates belong to the same SELECT',
+              'SELECT (SELECT max((SELECT sum((SELECT g.val FROM dst)))) FROM dst) FROM g',
+              'misuse of aggregate: sum()');
+  RjRunDdl(db, 'CREATE TABLE saved(v)');
+  RjRunDdl(db, 'INSERT INTO saved SELECT (SELECT sum((SELECT g.val AS c ' +
+               'UNION SELECT v FROM dst ORDER BY c)) FROM dst) FROM g ORDER BY 1');
+  RjExpect(db, 'T62 INSERT receives one result from the compound argument',
+           'SELECT v FROM saved', '12', failures);
+  RjExpect(db, 'T63 aggregate to the left of IN stays in the enclosing SELECT',
+           'SELECT (SELECT sum((SELECT g.val FROM dst)) IN (SELECT 133)) FROM g',
+           '1', failures);
+
+  { resolve.c:1953..1966 — a correlated aggregate in a result expression
+    makes g aggregate. The same expression in WHERE or ORDER BY cannot
+    change the number of rows. EXISTS skips its result expression. }
+  RjRunDdl(db, 'DELETE FROM saved');
+  RjRunDdl(db, 'INSERT INTO saved SELECT val FROM g WHERE ' +
+               'EXISTS(SELECT sum((SELECT g.val FROM dst)))');
+  RjExpect(db, 'T64 WHERE EXISTS preserves each inserted row',
+           'SELECT v FROM saved ORDER BY rowid', '1;2;10;20;100', failures);
+  RjExpect(db, 'T65 nested EXISTS in ORDER BY preserves each row',
+           'SELECT val FROM g ORDER BY ' +
+           '(SELECT EXISTS(SELECT sum((SELECT g.val FROM dst)))),val',
+           '1;2;10;20;100', failures);
+  RjExpect(db, 'T66 EXISTS in the result list establishes aggregate scope',
+           'SELECT EXISTS(SELECT sum((SELECT g.val FROM dst))) FROM g',
+           '1', failures);
+  ExpectError('T67 evaluated scalar in WHERE lacks an accumulator',
+              'SELECT val FROM g WHERE (SELECT sum((SELECT g.val FROM dst)))',
+              'misuse of aggregate: sum()');
+  ExpectError('T68 evaluated scalar in ORDER BY lacks an accumulator',
+              'SELECT val FROM g ORDER BY (SELECT sum((SELECT g.val FROM dst))),val',
+              'misuse of aggregate: sum()');
+  RjExpect(db, 'T69 GROUP BY supplies the accumulator for HAVING',
+           'SELECT grp,count(*) FROM g GROUP BY grp ' +
+           'HAVING (SELECT sum((SELECT g.val FROM dst)))>10 ORDER BY grp',
+           'b|2;c|1', failures);
+
+  { select.c:1202,8736 — EXISTS needs a surviving group, but never
+    reads its result expressions, even when they refer to an outer row. }
+  RjExpect(db, 'T70 grouped EXISTS skips a failing result expression',
+           'SELECT EXISTS(SELECT abs(-9223372036854775808) FROM dst GROUP BY v)',
+           '1', failures);
+  RjExpect(db, 'T71 grouped EXISTS in ORDER BY still checks HAVING',
+           'SELECT val FROM g ORDER BY EXISTS(SELECT sum((SELECT g.val FROM dst)) ' +
+           'FROM dst GROUP BY v HAVING max(v)=g.val+1),val',
+           '1;10;20;100;2', failures);
+  RjRunDdl(db, 'DELETE FROM saved');
+  RjRunDdl(db, 'INSERT INTO saved SELECT val FROM g WHERE EXISTS(' +
+               'SELECT sum((SELECT g.val FROM dst)) FROM dst WHERE v=g.val+1 GROUP BY v)');
+  RjExpect(db, 'T72 grouped EXISTS inserts only the matching row',
+           'SELECT v FROM saved', '2', failures);
+
+  { window.c:797..805,1018..1044,1085..1086 — the rewritten SELECT
+    resolves HAVING before it inherits the original aggregate flag. }
+  RjRunDdl(db, 'DELETE FROM saved');
+  ExpectError('T73 aggregate in a named window cannot qualify HAVING',
+              'INSERT INTO saved SELECT row_number() OVER w FROM g ' +
+              'HAVING count(*)>0 WINDOW w AS (ORDER BY sum(val))',
+              'HAVING clause on a non-aggregate query');
+  ExpectError('T74 aggregate in a window argument cannot qualify HAVING',
+              'INSERT INTO saved SELECT sum(sum(val)) OVER () FROM g HAVING count(*)>0',
+              'HAVING clause on a non-aggregate query');
+  ExpectError('T75 a copied scalar subquery cannot qualify HAVING again',
+              'INSERT INTO saved SELECT sum((SELECT sum(g.val) FROM dst)) OVER () ' +
+              'FROM g HAVING 1', 'HAVING clause on a non-aggregate query');
+  ExpectError('T76 aggregate in a window FILTER cannot qualify HAVING',
+              'INSERT INTO saved SELECT sum(val) FILTER(WHERE max(val)>0) OVER () ' +
+              'FROM g HAVING 1', 'HAVING clause on a non-aggregate query');
+  RjExpect(db, 'T77 rejected HAVING inserts leave saved empty',
+           'SELECT count(*) FROM saved', '0', failures);
+  RjExpect(db, 'T78 an independent aggregate qualifies HAVING',
+           'SELECT row_number() OVER (ORDER BY sum(val)),sum(val) FROM g HAVING count(*)>0',
+           '1|133', failures);
+  RjRunDdl(db, 'INSERT INTO saved SELECT sum(sum(val)) OVER () FROM g ' +
+               'GROUP BY grp HAVING count(*)=2');
+  RjExpect(db, 'T79 the window sees both surviving groups',
+           'SELECT v FROM saved', '33;33', failures);
+  RjExpect(db, 'T80 ungrouped window inherits the aggregate flag',
+           'SELECT sum(sum(val)) OVER () FROM g', '133', failures);
+  RjExpect(db, 'T81 window FILTER accepts aggregates',
+           'SELECT sum(val) FILTER(WHERE max(val)>0) OVER () FROM g', '100', failures);
+  RjExpect(db, 'T82 window argument retains the correlated aggregate',
+           'SELECT sum((SELECT sum(g.val) FROM dst)) OVER () FROM g', '133', failures);
 
   sqlite3_close(db);
 

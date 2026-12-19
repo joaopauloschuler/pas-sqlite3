@@ -1802,7 +1802,9 @@ begin
     Result := 0; Exit;
   end;
   p^.zText  := zNew;
-  p^.nAlloc := u32(szNew);
+  { printf.c:1119. An allocator may grant extra space. Only a new
+    allocation needs to check mxAlloc again. }
+  p^.nAlloc := u32(sqlite3DbMallocSize(p^.db, zNew));
   p^.printfFlags := p^.printfFlags or SQLITE_PRINTF_MALLOCED;
   Result := N;
   if u64(p^.nChar) + u64(N) + 1 > szNew then

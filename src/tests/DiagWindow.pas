@@ -50,6 +50,11 @@ const
   GroupSeed = 'CREATE TABLE t(a,b);' +
               'INSERT INTO t VALUES (1,10),(1,10),(2,10),(3,20);';
 
+  ConcatSeed = 'CREATE TABLE t(x,s);' +
+               'INSERT INTO t VALUES (NULL,''~''),('''',''+''),(''a'',''-''),' +
+               '('''',''<>''),(''b'',''=''),('''',''''),('''',NULL),' +
+               '(NULL,''x''),(NULL,''x''),(''z'',''~'');';
+
 begin
   // --- Window functions: row_number / rank / dense_rank ---
   ProbeRows('row_number basic',  Seed1,
@@ -128,6 +133,21 @@ begin
     'SELECT group_concat(val,'','') FROM g WHERE grp=''A''');
   ProbeRows('group_concat order',Seed2,
     'SELECT group_concat(val,'','' ORDER BY val DESC) FROM g WHERE grp=''B''');
+
+  // ../sqlite3/test/func.test 24.8-14, also exercising the string_agg alias.
+  ProbeRows('concat initial empty', ConcatSeed,
+    'SELECT quote(group_concat(x)), quote(string_agg(x,s)) FROM t WHERE rowid<=3');
+  ProbeRows('concat empty values', ConcatSeed,
+    'SELECT typeof(group_concat(x,'''')), hex(group_concat(x,'''')), ' +
+    'typeof(string_agg(x,NULL)) FROM t WHERE x=''''');
+  ProbeRows('concat all null', ConcatSeed,
+    'SELECT typeof(group_concat(x)), typeof(string_agg(x,s)) FROM t WHERE x IS NULL');
+  // func.c:groupConcatInverse/Value. hex() exposes the NUL byte returned
+  // for a frame containing empty text. The frame later becomes all-NULL.
+  ProbeRows('concat sliding frame', ConcatSeed,
+    'SELECT rowid, typeof(group_concat(x) OVER w), hex(group_concat(x) OVER w), ' +
+    'typeof(string_agg(x,s) OVER w), hex(string_agg(x,s) OVER w) FROM t ' +
+    'WINDOW w AS (ORDER BY rowid ROWS 1 PRECEDING) ORDER BY rowid');
 
   // --- min/max with non-trivial input ---
   ProbeRows('min agg',           Seed2, 'SELECT min(val) FROM g');

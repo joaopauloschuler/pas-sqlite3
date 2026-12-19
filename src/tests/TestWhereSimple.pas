@@ -365,6 +365,41 @@ begin
   sqlite3DbFree(db, pSrc);
 end;
 
+{ A plain scan contributes its table estimate to an enclosing SELECT.
+  An unindexed equality still reduces the output (where.c:3037..3126). }
+procedure RunScanEstimateTest(db: PTsqlite3; pTab: PTable2);
+var
+  parse: TParse;
+  v: PVdbe;
+  pSrc: PSrcList;
+  pCol, pEq: PExpr;
+  pWInfo: PWhereInfo;
+begin
+  pTab^.iPKey := -1;  { Column 0 is an ordinary unindexed column. }
+  pTab^.nRowLogEst := sqlite3LogEst(1000);
+  pSrc := BuildSrc(db, pTab);
+  InitParse(db, parse, v);
+  pWInfo := sqlite3WhereBegin(@parse, pSrc, nil, nil, nil, nil, 0, 0);
+  Check('M4a full scan uses table row estimate', (pWInfo <> nil) and
+        (sqlite3WhereOutputRowCount(pWInfo) = pTab^.nRowLogEst));
+  if pWInfo <> nil then sqlite3WhereEnd(pWInfo);
+  sqlite3VdbeDelete(v);
+
+  InitParse(db, parse, v);
+  pCol := sqlite3PExpr(@parse, TK_COLUMN, nil, nil);
+  pCol^.iTable := 0;
+  pCol^.iColumn := 0;
+  pCol^.y.pTab := pTab;
+  pEq := sqlite3PExpr(@parse, TK_EQ, pCol, sqlite3ExprInt32(db, 7));
+  pWInfo := sqlite3WhereBegin(@parse, pSrc, pEq, nil, nil, nil, 0, 0);
+  Check('M4b residual equality reduces full scan estimate', (pWInfo <> nil) and
+        (sqlite3WhereOutputRowCount(pWInfo) = pTab^.nRowLogEst - 20));
+  if pWInfo <> nil then sqlite3WhereEnd(pWInfo);
+  sqlite3ExprDelete(db, pEq);
+  sqlite3VdbeDelete(v);
+  sqlite3DbFree(db, pSrc);
+end;
+
 var
   db:        PTsqlite3;
   rc:        i32;
@@ -527,6 +562,7 @@ begin
   RunMultiAndTest(db, pTab);
   RunInTest(db, pTab);
   RunBetweenTest(db, pTab);
+  RunScanEstimateTest(db, pTab);
 
   sqlite3_close(db);
 

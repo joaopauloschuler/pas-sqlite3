@@ -34,14 +34,13 @@
   sqlite3VdbeSerialTypeLen + sqlite3GetVarint, all exported from the
   engine (passqlite3vdbe / passqlite3util).
 
-  Not ported (UTF-16 / FTS3 / abuse paths): test_destructor16,
-  test_auxdata, test_frombind, abuse_create_function,
+  Not ported: test_destructor16, test_auxdata, test_frombind,
   install_fts3_rank_function.  test_getsubtype/test_setsubtype ported
   (task 6.40.8).
   Md5_Register is registered as an auto-extension elsewhere is N/A here.
 
   Public entry:
-    Sqlitetestfunc_Init(interp) — register `autoinstall_test_functions`.
+    Sqlitetestfunc_Init(interp) — register the test commands.
 
   C ref: test_func.c.
 }
@@ -63,6 +62,9 @@ uses
 function Sqlitetestfunc_Init(interp: PTclInterp): cint; cdecl;
 
 implementation
+
+uses
+  passqlite3codegen, TestModuleTest1;
 
 { cdecl wrapper for sqlite3_free, usable as a result-text destructor.
   (Engine-internal sqlite3FreeXDel is not exported.) }
@@ -611,9 +613,56 @@ begin
   Result := TCL_OK;
 end;
 
-{ test_func.c:780 Sqlitetest_func_Init — register the Tcl commands.  This
-  port surfaces only autoinstall_test_functions (abuse_create_function /
-  install_fts3_rank_function are not ported).
+{ test_func.c:733..808 — exercise registration failures, then install
+  the maximum-length, maximum-arity function used by func-26. }
+procedure tStep(ctx: Psqlite3_context; argc: cint; argv: PPsqlite3_value); cdecl;
+begin
+end;
+
+procedure tFinal(ctx: Psqlite3_context); cdecl;
+begin
+end;
+
+function abuse_create_function(clientData: TClientData; interp: PTclInterp;
+  objc: cint; objv: PPTclObj): cint; cdecl;
+const
+  suffix = '_123456789_123456789_123456789_123456789_123456789';
+  tail = suffix + suffix + suffix + suffix + suffix;
+var
+  db: PTsqlite3;
+  mxArg: cint;
+
+  function misuse(name: PAnsiChar; n: cint; xFunc, xStep, xFinal: Pointer): Boolean;
+  begin
+    Result := sqlite3_create_function(db, name, n, SQLITE_UTF8, nil,
+      xFunc, xStep, xFinal) = SQLITE_MISUSE;
+  end;
+
+begin
+  if objc <> 2 then begin
+    Tcl_WrongNumArgs(interp, 1, objv, 'DB');
+    Exit(TCL_ERROR);
+  end;
+  if getDbPointer(interp, Tcl_GetString(objv[1]), @db) <> TCL_OK then
+    Exit(TCL_ERROR);
+  if misuse('tx', 1, @tStep, @tStep, @tFinal)
+     and misuse('tx', 1, @tStep, @tStep, nil)
+     and misuse('tx', 1, @tStep, nil, @tFinal)
+     and misuse('tx', 1, nil, nil, @tFinal)
+     and misuse('tx', 1, nil, @tStep, nil)
+     and misuse('tx', -2, @tStep, nil, nil)
+     and misuse('tx', 32768, @tStep, nil, nil)
+     and misuse('funcxx' + tail, 1, @tStep, nil, nil) then begin
+    sqlite3_limit(db, SQLITE_LIMIT_FUNCTION_ARG, 1000000);
+    mxArg := sqlite3_limit(db, SQLITE_LIMIT_FUNCTION_ARG, -1);
+    if sqlite3_create_function(db, 'nullx' + tail, mxArg, SQLITE_UTF8, nil,
+         @tStep, nil, nil) = SQLITE_OK then Exit(TCL_OK);
+  end;
+  Tcl_SetObjResult(interp, Tcl_NewStringObj('sqlite3_create_function abused test failed', -1));
+  Result := TCL_ERROR;
+end;
+
+{ test_func.c Sqlitetest_func_Init — register the Tcl commands.
   9.4.divbug.66.a — also pre-register registerTestFunctions as an
   auto-extension (mirrors test_func.c:949 — Sqlitetest_func_Init calls
   sqlite3_auto_extension((void(*)(void))registerTestFunctions) at init
@@ -625,6 +674,8 @@ function Sqlitetestfunc_Init(interp: PTclInterp): cint; cdecl;
 begin
   Tcl_CreateObjCommand(interp, PChar('autoinstall_test_functions'),
     @autoinstall_test_funcs, nil, nil);
+  Tcl_CreateObjCommand(interp, PChar('abuse_create_function'),
+    @abuse_create_function, nil, nil);
   sqlite3_initialize;
   sqlite3_auto_extension(Tsqlite3_loadext_fn(@registerTestFunctions));
   Result := TCL_OK;

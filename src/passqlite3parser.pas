@@ -3731,8 +3731,19 @@ begin
          yymsp[-4].minor.yy454 := yylhsminor.yy454;
        end;
     183, 184: { term ::= NULL|FLOAT|BLOB;  term ::= STRING }
-       yymsp[0].minor.yy454 := sqlite3ExprAlloc(pPse^.db,
-         i32(yymsp[0].major), @yymsp[0].minor.yy0, 1);
+       begin
+         { parse.y:1159..1168,1193..1194 — save the token before replacing
+           yy0. sqlite3StringToId can turn a quoted index term into a
+           column reference later (build.c:4217). }
+         pTmp := sqlite3ExprAlloc(pPse^.db, i32(yymsp[0].major),
+           @yymsp[0].minor.yy0, 1);
+         if pTmp <> nil then begin
+           pTmp^.w.iOfst := i32(PtrUInt(yymsp[0].minor.yy0.z) - PtrUInt(pPse^.zTail));
+           if InRenameObject(pPse) then
+             sqlite3RenameTokenMap(pPse, pTmp, @yymsp[0].minor.yy0);
+         end;
+         yymsp[0].minor.yy454 := pTmp;
+       end;
     185: { term ::= INTEGER }
        begin
          if sqlite3GetInt32(yymsp[0].minor.yy0.z, @iVal_185) = 0 then

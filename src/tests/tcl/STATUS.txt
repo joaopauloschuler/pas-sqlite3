@@ -45,7 +45,7 @@ pas-strict	../sqlite3/test/alter3.test	-
 pas-strict	../sqlite3/test/alter4.test	-
 pas-strict	../sqlite3/test/alterauth.test	-
 pas-strict	../sqlite3/test/alterauth2.test	-
-pas-skip	../sqlite3/test/altercol.test	9.4.8.f.1
+pas-strict	../sqlite3/test/altercol.test	-
 pas-strict	../sqlite3/test/altercons.test	-
 pas-strict	../sqlite3/test/altercons2.test	-
 pas-strict	../sqlite3/test/altercorrupt.test	-
@@ -57,7 +57,7 @@ pas-skip	../sqlite3/test/altermalloc.test	9.4.8.f.1
 pas-skip	../sqlite3/test/altermalloc2.test	9.4.8.f.1
 pas-skip	../sqlite3/test/altermalloc3.test	9.4.8.f.1
 pas-skip	../sqlite3/test/alterqf.test	9.4.8.f.1
-pas-skip	../sqlite3/test/altertab.test	9.4.8.f.1
+pas-strict	../sqlite3/test/altertab.test	-
 pas-strict	../sqlite3/test/altertab2.test	-
 pas-strict	../sqlite3/test/altertab3.test	-
 pas-strict	../sqlite3/test/altertrig.test	-
@@ -700,7 +700,7 @@ pas-strict	../sqlite3/test/reindex.test	-
 pas-strict	../sqlite3/test/reservebytes.test	-
 pas-strict	../sqlite3/test/resetdb.test	-
 pas-strict	../sqlite3/test/resolver01.test	-
-pas-skip	../sqlite3/test/returning1.test	9.4.8.f.3
+pas-strict	../sqlite3/test/returning1.test	-
 pas-skip	../sqlite3/test/returningfault.test	9.4.8.f.3
 pas-strict	../sqlite3/test/rollback.test	-
 pas-strict	../sqlite3/test/rollback2.test	-
@@ -751,7 +751,7 @@ pas-strict	../sqlite3/test/select7.test	-
 pas-strict	../sqlite3/test/select8.test	-
 pas-strict	../sqlite3/test/select9.test	-
 pas-strict	../sqlite3/test/selectA.test	-
-pas-skip	../sqlite3/test/selectB.test	9.4.8.f.3
+pas-strict	../sqlite3/test/selectB.test	-
 pas-strict	../sqlite3/test/selectC.test	-
 pas-skip	../sqlite3/test/selectD.test	9.4.8.f.3
 pas-strict	../sqlite3/test/selectE.test	-
@@ -1180,7 +1180,7 @@ pas-strict	../sqlite3/test/win32heap.test	-
 pas-skip	../sqlite3/test/win32lock.test	9.4.8.f.5
 pas-strict	../sqlite3/test/win32longpath.test	-
 pas-strict	../sqlite3/test/win32nolock.test	-
-pas-skip	../sqlite3/test/window1.test	9.4.8.f.5
+pas-strict	../sqlite3/test/window1.test	-
 pas-strict	../sqlite3/test/window2.test	-
 pas-strict	../sqlite3/test/window3.test	-
 pas-strict	../sqlite3/test/window4.test	-

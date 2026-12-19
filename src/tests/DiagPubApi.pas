@@ -62,6 +62,40 @@ begin
   end;
 end;
 
+procedure HeapLimitsTest;
+const
+  MiB = 1 shl 20;
+var
+  savedSoft, savedHard: i64;
+begin
+  savedSoft := sqlite3_soft_heap_limit64(-1);
+  savedHard := sqlite3_hard_heap_limit64(-1);
+  Check('soft_heap_limit64 init = 0', savedSoft = 0);
+  Check('hard_heap_limit64 init = 0', savedHard = 0);
+  try
+    Check('soft_heap_limit64 set 1 MiB', sqlite3_soft_heap_limit64(MiB) = 0);
+    Check('soft_heap_limit64 read back', sqlite3_soft_heap_limit64(-1) = MiB);
+    sqlite3_soft_heap_limit(0);
+    Check('soft_heap_limit(0) clears without a hard limit',
+          sqlite3_soft_heap_limit64(-1) = 0);
+
+    { malloc.c:109 — a zero request adopts the active hard limit. }
+    Check('soft_heap_limit64 set 1 MiB again', sqlite3_soft_heap_limit64(MiB) = 0);
+    Check('hard_heap_limit64 set 2 MiB', sqlite3_hard_heap_limit64(2 * MiB) = 0);
+    Check('hard limit preserves lower soft limit', sqlite3_soft_heap_limit64(-1) = MiB);
+    sqlite3_soft_heap_limit(0);
+    Check('soft_heap_limit(0) adopts the 2 MiB hard limit',
+          sqlite3_soft_heap_limit64(-1) = 2 * MiB);
+    Check('hard_heap_limit64 clear returns 2 MiB',
+          sqlite3_hard_heap_limit64(0) = 2 * MiB);
+    Check('hard limit cleared', sqlite3_hard_heap_limit64(-1) = 0);
+    Check('clearing hard limit clears soft limit', sqlite3_soft_heap_limit64(-1) = 0);
+  finally
+    sqlite3_hard_heap_limit64(savedHard);
+    sqlite3_soft_heap_limit64(savedSoft);
+  end;
+end;
+
 procedure Open16Test;
 const
   fname8: AnsiString = ':memory:';
@@ -310,36 +344,31 @@ begin
         sqlite3_limit(db, 0, 50000) = 1000000000);
   Check('limit LENGTH read back',
         sqlite3_limit(db, 0, -1) = 50000);
-  { LENGTH floor at 100. }
-  Check('limit LENGTH floor=100',
+  { ../sqlite3/test/sqllimits1.test 5.20-21 at the limit above. The
+    expanded date and final literal must leave room for the terminator. }
+  Check('strftime literal fits below LENGTH',
+        sqlite3_exec(db, 'SELECT strftime(''%Y-%m-%d '' || printf(''%049988d'',0),''2008-01-02'')',
+                     nil, nil, nil) = SQLITE_OK);
+  Check('strftime literal needs a terminator at LENGTH',
+        sqlite3_exec(db, 'SELECT strftime(''%Y-%m-%d '' || printf(''%049989d'',0),''2008-01-02'')',
+                     nil, nil, nil) = SQLITE_TOOBIG);
+  { sqliteLimit.h:26, main.c:3035 — SQLITE_MIN_LENGTH is 30. }
+  Check('limit LENGTH set 1 returns previous value',
         sqlite3_limit(db, 0, 1) = 50000);
-  Check('limit LENGTH read after floor',
-        sqlite3_limit(db, 0, -1) = 100);
+  Check('limit LENGTH read back minimum = 30',
+        sqlite3_limit(db, 0, -1) = 30);
   { Out-of-range limitId. }
   Check('limit bogus id = -1',
         sqlite3_limit(db, 999, -1) = -1);
   Check('limit nil db = -1',
         sqlite3_limit(nil, 0, -1) = -1);
   { Hard-cap: passing huge value clamps to aHardLimit. }
-  Check('limit LENGTH clamp big',
-        sqlite3_limit(db, 0, $7FFFFFFF) = 100);
+  Check('limit LENGTH clamp big returns previous minimum',
+        sqlite3_limit(db, 0, $7FFFFFFF) = 30);
   Check('limit LENGTH clamped read',
         sqlite3_limit(db, 0, -1) = 1000000000);
 
-  { soft/hard heap-limit accessors return prior value, store new. }
-  Check('soft_heap_limit64 init = 0',
-        sqlite3_soft_heap_limit64(-1) = 0);
-  Check('soft_heap_limit64 set 1MB',
-        sqlite3_soft_heap_limit64(1 shl 20) = 0);
-  Check('soft_heap_limit64 read back',
-        sqlite3_soft_heap_limit64(-1) = (1 shl 20));
-  Check('hard_heap_limit64 init = 0',
-        sqlite3_hard_heap_limit64(-1) = 0);
-  Check('hard_heap_limit64 set 2MB',
-        sqlite3_hard_heap_limit64(2 shl 20) = 0);
-  sqlite3_soft_heap_limit(0);
-  Check('soft_heap_limit(0) clears',
-        sqlite3_soft_heap_limit64(-1) = 0);
+  HeapLimitsTest;
 
   { Misuse / nil paths. }
   Check('errcode(nil) = NOMEM', sqlite3_errcode(nil) = SQLITE_NOMEM);

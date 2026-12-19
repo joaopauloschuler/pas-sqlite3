@@ -506,8 +506,8 @@ set ::sqlite_options(rtree) 0
 # $SQLITE_MAX_* / $SQLITE_DEFAULT_* globals directly and error
 # ("no such variable") before reaching their first assertion otherwise.
 #
-# The native sqlite3 Tcl package (src/tests/tcl/PasTclSqlite.pas ~4918)
-# already LinkVar's SQLITE_MAX_ATTACHED / MAX_COMPOUND_SELECT / MAX_COLUMN
+# The native sqlite3 Tcl package (src/tests/tcl/PasTclSqlite.pas)
+# links MAX_ATTACHED, MAX_COMPOUND_SELECT, MAX_COLUMN and MAX_FUNCTION_ARG
 # read-only, and the block near tester_min.tcl:1836 already sets
 # TEMP_STORE / SQLITE_DEFAULT_{SYNCHRONOUS,WAL_SYNCHRONOUS,FILE_FORMAT,
 # CACHE_SIZE} / SQLITE_MAX_VARIABLE_NUMBER.  Set only the remaining
@@ -518,8 +518,6 @@ set ::sqlite_options(rtree) 0
 # engine's aHardLimit (src/passqlite3main.pas) because the tests
 # read each limit back via `sqlite3_limit db SQLITE_LIMIT_<x> -1` and
 # compare it to the matching $SQLITE_MAX_<x> global:
-#   MAX_FUNCTION_ARG=127 -> passqlite3types.pas SQLITE_MAX_FUNCTION_ARG_LIMIT
-#     (the connection limit differs from sqliteLimit.h's default of 1000)
 #   MAX_WORKER_THREADS=8 -> passqlite3types.pas SQLITE_MAX_WORKER_THREADS
 #     (aHardLimit[11]); single-threaded build but the hard limit reports 8
 #   MAX_{LENGTH,SQL_LENGTH,EXPR_DEPTH,VDBE_OP,LIKE_PATTERN_LENGTH,
@@ -531,7 +529,6 @@ foreach {_lv _val} {
   SQLITE_MAX_SQL_LENGTH          1000000000
   SQLITE_MAX_EXPR_DEPTH          1000
   SQLITE_MAX_VDBE_OP             250000000
-  SQLITE_MAX_FUNCTION_ARG        127
   SQLITE_MAX_PAGE_SIZE           65536
   SQLITE_MAX_PAGE_COUNT          4294967294
   SQLITE_MAX_LIKE_PATTERN_LENGTH 50000

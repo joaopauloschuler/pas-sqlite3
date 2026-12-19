@@ -159,6 +159,8 @@ const
   SEEK_SET = 0;
 
 function Sqlitetest1_Init(interp: PTclInterp): cint; cdecl;
+function getDbPointer(interp: PTclInterp; zA: PAnsiChar;
+  ppDb: PPTsqlite3): cint;
 
 implementation
 

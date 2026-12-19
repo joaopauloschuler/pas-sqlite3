@@ -96,8 +96,10 @@ for f in "$TEST_DIR"/*.test; do
 
     # Keep verified promotions when the bridge supports the test controls.
     case "$base" in
-        alter.test) tag="tcl-feature" ;; # SQLITE_TESTCTRL_INTERNAL_FUNCTIONS
+        alter.test|altercol.test|altertab.test|returning1.test)
+            tag="tcl-feature" ;; # SQLITE_TESTCTRL_INTERNAL_FUNCTIONS
         date.test)  tag="tcl-feature" ;; # SQLITE_TESTCTRL_LOCALTIME_FAULT
+        selectB.test|window1.test) tag="tcl-feature" ;; # optimization_control
     esac
 
     case "$tag" in

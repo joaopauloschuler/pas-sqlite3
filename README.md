@@ -3,13 +3,17 @@
 A faithful **AI made** port of **SQLite 3.53.0** (D. Richard Hipp et al.)
 from C to **Free Pascal (FPC 3.2.2+)** targeting x86-64 Linux.
 
-> **Status: Phases 0–5 complete; Phases 6–8 ported — in testing.**  The Pascal port now opens databases, parses SQL,
-> generates VDBE bytecode, and runs queries end-to-end against its own
-> pager / B-tree / VDBE.  The full `Test*` regression gate reports
-> **111 / 112 binaries passing** and **5264 / 5264 assertions passing**
-> (only `TestFuzzDiff` still red).  `TestExplainParity` reports
-> **1026 / 1026** SQL statements producing byte-identical VDBE bytecode
-> versus the C reference.  Differential probes (`DiagOps`, `DiagCast`,
+> **Phases 0–5 are complete. Phases 6–8 are ported and in testing.**
+> The Pascal port opens databases, parses SQL, generates VDBE bytecode,
+> and runs queries using its own pager, B-tree and VDBE. In the native
+> regression run at `0ff4894`, all **114 `Test*` binaries exited successfully**
+> and **all 5,487 reported assertions passed**. `src/tests/build.sh` now
+> builds `TestLimitOffset`. Only the seven `TestTcl*` programs required
+> separate builds. `TestFuzzDiff` skipped its workload because the gate
+> supplied no input. It passed **all 112 differential inputs** in a separate run.
+> `TestExplainParity` confirmed byte-identical VDBE bytecode against the C
+> reference for **all 1,026 SQL statements**. Separately, `DiagPubApi`
+> passed **270 of 270** checks. Differential probes (`DiagOps`, `DiagCast`,
 > `DiagDate`, `DiagFunctions`, `DiagMoreFunc`, `DiagFeatureProbe`, ...)
 > drive the remaining runtime gaps.
 
@@ -102,7 +106,9 @@ The public functions `sqlite3_compileoption_get` and `sqlite3_compileoption_used
 share the pragma's sorted list with the SQL functions `sqlite_compileoption_get`
 and `sqlite_compileoption_used`. The registry in `src/passqlite3ctime.pas`
 uses the port's own defaults and FPC switches. The default Pascal build
-reports 51 entries.
+reports 51 entries. Both engines allow up to 1000 arguments per SQL function.
+`sqlite3_limit(db, SQLITE_LIMIT_FUNCTION_ARG, n)` can lower the limit for
+calls on a connection. Function registration keeps the compile-time maximum.
 
 | Setting | Pascal production build | Linked C library |
 | --- | --- | --- |
@@ -110,7 +116,6 @@ reports 51 entries.
 | WAL atomic intrinsics | 0, plain loads and stores | 1 |
 | Initial page-cache allocation | 0 pages | 20 pages |
 | Hash allocation soft limit | 0, uncapped | 1024 bytes |
-| Function arguments per connection | 127 | 1000 |
 | Maximum mmap size | 0 | `0x7fff0000` |
 | Direct overflow reads, shared cache, run-time extension loading | Unavailable | Available |
 | Double-quoted string defaults | `DQS=0` | Both enabled |
@@ -269,8 +274,8 @@ bin/TclTestDriver --filter select1 --gate strict
 
 #### Running the default feature sweep
 
-`TclTestDriver` selects the 961 `tcl-feature` entries in
-`src/tests/tcl/MANIFEST.txt` by default. The other 211 `tcl-internal` and
+`TclTestDriver` selects the 966 `tcl-feature` entries in
+`src/tests/tcl/MANIFEST.txt` by default. The other 206 `tcl-internal` and
 17 `tcl-perf` entries require explicit selection. The per-file watchdog
 defaults to 30 seconds with longer budgets for designated tests.
 `--timeout MS` overrides all budgets.
@@ -279,7 +284,8 @@ Regenerate the inventory with `sh src/tests/tcl/inventory.sh`. When the
 SQLite checkout includes its Fossil manifest, only listed upstream tests
 are imported. Otherwise the script scans `test/*.test`. It also keeps the
 local `preupdate.test` port and preserves the `tcl-feature` promotions of
-`alter.test` and `date.test`.
+`alter.test`, `altercol.test`, `altertab.test`, `date.test`, `returning1.test`,
+`selectB.test` and `window1.test`.
 
 - **Run the shards sequentially — never in parallel.**
   Running shards (or multiple `Test*` binaries) concurrently exhausts
@@ -313,7 +319,7 @@ zero-based slice). A shard can legitimately be empty.
 
 ```bash
 bin/TclTestDriver --filter autoindex5.test
-bin/TclTestDriver --category tcl-internal --filter window1.test
+bin/TclTestDriver --category tcl-internal --filter windowpushd.test
 bin/TclTestDriver --category tcl-perf --filter autoindex1.test
 bin/TclTestDriver --category all --filter autoindex --limit 2
 ```
