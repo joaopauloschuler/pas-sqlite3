@@ -51,16 +51,56 @@ Run the dependency checker:
 
 ---
 
-## Build
+## Build and test quick start
+
+Choose a command to run from the project root. Run one test suite at a
+time to limit RAM use.
+
+**Rebuild and run the native tests**
 
 ```bash
-src/tests/build.sh
+./src/tests/build.sh
 ```
 
-The script prepares the C reference library, compiles the Pascal programs
-into `bin/` and runs the regression gate. Use `SKIP_REGRESSION=1` for a
-build only. Some specialized tests also launch an existing upstream shell
-at `../sqlite3/sqlite3`.
+**Rerun the existing native test binaries**
+
+```bash
+./src/tests/run_regression.sh
+```
+
+**Build the Tcl library and driver, then run the default feature tests**
+
+After engine changes, rebuild the Tcl library with `build_tcl_lib.sh`.
+The native `build.sh` leaves it unchanged.
+
+```bash
+./src/tests/build_tcl_lib.sh && ./src/tests/build_tcl_driver.sh && ./bin/TclTestDriver --gate strict
+```
+
+**Rerun the default Tcl feature tests**
+
+```bash
+./bin/TclTestDriver --gate strict
+```
+
+**Run all Tcl categories, including internal and performance tests**
+
+```bash
+./bin/TclTestDriver --category all --gate strict
+```
+
+With `--gate strict`, only failures in files marked `pas-strict` in
+[`STATUS.txt`](src/tests/tcl/STATUS.txt) count as regressions. The driver
+still reports `pas-soft` and `pas-skip` failures without failing the gate.
+
+---
+
+## Build
+
+`src/tests/build.sh` prepares the C reference library, compiles the Pascal
+programs into `bin/` and runs the regression gate. Use `SKIP_REGRESSION=1`
+for a build only. Some specialized tests also launch an existing upstream
+shell at `../sqlite3/sqlite3`.
 
 ### C reference library
 
