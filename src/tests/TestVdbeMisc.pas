@@ -236,14 +236,20 @@ begin
   sqlite3VdbeAddOp2(v, OP_Integer, 42, 1);
   { OP_Cast p1=reg, p2=affinity }
   sqlite3VdbeAddOp2(v, OP_Cast, 1, SQLITE_AFF_TEXT);
+  sqlite3VdbeAddOp2(v, OP_ResultRow, 1, 1);
   sqlite3VdbeAddOp2(v, OP_Halt, 0, 0);
   v^.eVdbeState := VDBE_RUN_STATE;
 
   rc := sqlite3VdbeExec(v);
+  VdbeCheck('T6 rc=ROW', rc = SQLITE_ROW);
+  if rc = SQLITE_ROW then begin
+    VdbeCheck('T6 MEM_Str', (v^.aMem[1].flags and MEM_Str) <> 0);
+    VdbeCheck('T6 "42"', StrLComp(v^.aMem[1].z, '42', 2) = 0);
+    rc := sqlite3VdbeExec(v);
+  end;
   VdbeCheck('T6 rc', rc = SQLITE_DONE);
-  VdbeCheck('T6 MEM_Str', (v^.aMem[1].flags and MEM_Str) <> 0);
-  VdbeCheck('T6 "42"', StrLComp(v^.aMem[1].z, '42', 2) = 0);
-
+  VdbeCheck('T6 output released',
+    (v^.aMem[1].flags = MEM_Undefined) and (v^.aMem[1].szMalloc = 0));
   sqlite3VdbeDelete(v);
 end;
 

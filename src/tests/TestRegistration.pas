@@ -218,6 +218,76 @@ begin
   Expect(auxDeleted = 'DCS', 'reset and finalize do not repeat destructors');
 end;
 
+{ Record result (upper case), auxdata (lower case) and binding (B)
+  destructors separately. The two triggers use distinct tags so an
+  aborted subprogram cannot leak one frame and release another twice. }
+procedure HaltProbe(ctx: Psqlite3_context; argc: i32; argv: PPMem); cdecl;
+begin
+  if sqlite3_value_int(argv[0]) = 1 then begin
+    sqlite3_set_auxdata(ctx, 0, PAnsiChar('o'), @AuxDestroy);
+    sqlite3_result_text(ctx, 'O', -1, @AuxDestroy);
+  end else begin
+    sqlite3_set_auxdata(ctx, 0, PAnsiChar('i'), @AuxDestroy);
+    sqlite3_result_text(ctx, 'I', -1, @AuxDestroy);
+  end;
+end;
+
+procedure TestHaltDestructors(db: PTsqlite3);
+var
+  stmt: PVdbe;
+  rc: i32;
+begin
+  ExpectEq(sqlite3_create_function(db, 'halt_probe', 1, SQLITE_UTF8, nil,
+    @HaltProbe, nil, nil), SQLITE_OK, 'register halt probe');
+  rc := sqlite3_prepare_v2(db, 'SELECT halt_probe(1), ?1', -1, @stmt, nil);
+  ExpectEq(rc, SQLITE_OK, 'prepare halt probe');
+  if rc <> SQLITE_OK then Exit;
+  auxDeleted := '';
+  ExpectEq(sqlite3_bind_text(stmt, 1, 'B', -1, @AuxDestroy), SQLITE_OK, 'bind text');
+  ExpectEq(sqlite3_step(stmt), SQLITE_ROW, 'halt probe row');
+  Expect(sqlite3_stmt_status(stmt, SQLITE_STMTSTATUS_MEMUSED, 1) > 0,
+    'measure statement at ROW');
+  Expect((auxDeleted = '') and (AnsiString(sqlite3_column_text(stmt, 0)) = 'O'),
+    'measurement preserves live results');
+  ExpectEq(sqlite3_step(stmt), SQLITE_DONE, 'finish halt probe');
+  Expect(auxDeleted = 'Oo', 'DONE releases result then auxdata');
+  ExpectEq(sqlite3_reset(stmt), SQLITE_OK, 'reset halted probe');
+  ExpectEq(sqlite3Reprepare(stmt), SQLITE_OK, 'reprepare with binding');
+  ExpectEq(sqlite3_step(stmt), SQLITE_ROW, 'reprepared probe row');
+  Expect((auxDeleted = 'Oo') and (AnsiString(sqlite3_column_text(stmt, 1)) = 'B'),
+    'binding survives reset and reprepare');
+  ExpectEq(sqlite3_reset(stmt), SQLITE_OK, 'reset live probe');
+  Expect(auxDeleted = 'OoOo', 'reset at ROW releases only runtime values');
+  ExpectEq(sqlite3_finalize(stmt), SQLITE_OK, 'finalize halt probe');
+  Expect(auxDeleted = 'OoOoB', 'finalize releases binding once');
+
+  ExpectEq(sqlite3_exec(db,
+    'CREATE TABLE halt_a(x); CREATE TABLE halt_b(x);' +
+    'CREATE TRIGGER halt_t AFTER INSERT ON halt_a BEGIN ' +
+      'SELECT halt_probe(1); INSERT INTO halt_b VALUES(new.x); END;' +
+    'CREATE TRIGGER halt_u AFTER INSERT ON halt_b BEGIN ' +
+      'SELECT halt_probe(2); SELECT RAISE(ABORT,''stopped'') WHERE new.x<0; END;',
+    nil, nil, nil), SQLITE_OK, 'create nested triggers');
+  rc := sqlite3_prepare_v2(db, 'INSERT INTO halt_a VALUES(?1)', -1, @stmt, nil);
+  ExpectEq(rc, SQLITE_OK, 'prepare nested triggers');
+  if rc <> SQLITE_OK then Exit;
+  auxDeleted := '';
+  ExpectEq(sqlite3_bind_int(stmt, 1, -1), SQLITE_OK, 'bind abort case');
+  ExpectEq(sqlite3_step(stmt), SQLITE_CONSTRAINT, 'abort in inner trigger');
+  Expect(AnsiString(sqlite3_errmsg(db)) = 'stopped', 'trigger message survives halt');
+  { Abort restores the main program directly. The outer auxdata is
+    still saved in the inner frame until its registers are released. }
+  Expect(auxDeleted = 'iOIo', 'abort releases both frames and saved auxdata');
+  Expect((stmt^.pFrame = nil) and (stmt^.nFrame = 0) and (stmt^.pDelFrame = nil),
+    'abort restores main program and drains pending frames');
+  ExpectEq(sqlite3_reset(stmt), SQLITE_CONSTRAINT, 'reset after nested abort');
+  ExpectEq(sqlite3_bind_int(stmt, 1, 1), SQLITE_OK, 'bind success case');
+  ExpectEq(sqlite3_step(stmt), SQLITE_DONE, 'reuse after nested abort');
+  Expect(auxDeleted = 'iOIoioOI', 'normal trigger returns release auxdata before results');
+  ExpectEq(sqlite3_finalize(stmt), SQLITE_OK, 'finalize nested triggers');
+  Expect(auxDeleted = 'iOIoioOI', 'finalize does not repeat frame destructors');
+end;
+
 procedure TestLikelihood(db: PTsqlite3);
 const
   badProbability = 'second argument to likelihood() must be a constant between 0.0 and 1.0';
@@ -416,6 +486,7 @@ begin
 
   TestFunctionArgs(db);
   TestAuxData(db);
+  TestHaltDestructors(db);
   TestLikelihood(db);
   TestQuoteReal(db);
 {$ifndef SQLITE_UNTESTABLE}

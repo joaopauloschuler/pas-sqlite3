@@ -127,15 +127,21 @@ begin
   sqlite3VdbeAddOp4(v, OP_String, 5, 1, 0, SA, P4_STATIC);   { r[1]="Hello" }
   sqlite3VdbeAddOp4(v, OP_String, 6, 2, 0, SB, P4_STATIC);   { r[2]=" World" }
   sqlite3VdbeAddOp3(v, OP_Concat, 2, 1, 3);  { r[3] = r[1] || r[2] }
+  sqlite3VdbeAddOp2(v, OP_ResultRow, 3, 1);
   sqlite3VdbeAddOp2(v, OP_Halt, 0, 0);
   v^.eVdbeState := VDBE_RUN_STATE;
 
   rc := sqlite3VdbeExec(v);
+  VdbeCheck('T3 rc=ROW', rc = SQLITE_ROW);
+  if rc = SQLITE_ROW then begin
+    VdbeCheck('T3 MEM_Str', (v^.aMem[3].flags and MEM_Str) <> 0);
+    VdbeCheck('T3 n=11', v^.aMem[3].n = 11);
+    VdbeCheck('T3 content', StrLComp(v^.aMem[3].z, 'Hello World', 11) = 0);
+    rc := sqlite3VdbeExec(v);
+  end;
   VdbeCheck('T3 rc', rc = SQLITE_DONE);
-  VdbeCheck('T3 MEM_Str', (v^.aMem[3].flags and MEM_Str) <> 0);
-  VdbeCheck('T3 n=11', v^.aMem[3].n = 11);
-  VdbeCheck('T3 content', StrLComp(v^.aMem[3].z, 'Hello World', 11) = 0);
-
+  VdbeCheck('T3 output released',
+    (v^.aMem[3].flags = MEM_Undefined) and (v^.aMem[3].szMalloc = 0));
   sqlite3VdbeDelete(v);
 end;
 
@@ -189,15 +195,21 @@ begin
   sqlite3VdbeAddOp2(v, OP_Integer, 42, 1);                        { r[1]=42 int }
   sqlite3VdbeAddOp4(v, OP_String, 6, 2, 0, SItems, P4_STATIC);   { r[2]=" items" }
   sqlite3VdbeAddOp3(v, OP_Concat, 2, 1, 3);  { r[3] = r[1](42) || r[2] }
+  sqlite3VdbeAddOp2(v, OP_ResultRow, 3, 1);
   sqlite3VdbeAddOp2(v, OP_Halt, 0, 0);
   v^.eVdbeState := VDBE_RUN_STATE;
 
   rc := sqlite3VdbeExec(v);
+  VdbeCheck('T5 rc=ROW', rc = SQLITE_ROW);
+  if rc = SQLITE_ROW then begin
+    VdbeCheck('T5 MEM_Str', (v^.aMem[3].flags and MEM_Str) <> 0);
+    VdbeCheck('T5 n=8', v^.aMem[3].n = 8);
+    VdbeCheck('T5 content', StrLComp(v^.aMem[3].z, '42 items', 8) = 0);
+    rc := sqlite3VdbeExec(v);
+  end;
   VdbeCheck('T5 rc', rc = SQLITE_DONE);
-  VdbeCheck('T5 MEM_Str', (v^.aMem[3].flags and MEM_Str) <> 0);
-  VdbeCheck('T5 n=8', v^.aMem[3].n = 8);
-  VdbeCheck('T5 content', StrLComp(v^.aMem[3].z, '42 items', 8) = 0);
-
+  VdbeCheck('T5 output released',
+    (v^.aMem[3].flags = MEM_Undefined) and (v^.aMem[3].szMalloc = 0));
   sqlite3VdbeDelete(v);
 end;
 
@@ -218,16 +230,22 @@ begin
 
   sqlite3VdbeAddOp2(v, OP_Init, 0, 1);
   sqlite3VdbeAddOp4(v, OP_Blob, 4, 1, 0, PAnsiChar(@BlobData[0]), P4_STATIC);
+  sqlite3VdbeAddOp2(v, OP_ResultRow, 1, 1);
   sqlite3VdbeAddOp2(v, OP_Halt, 0, 0);
   v^.eVdbeState := VDBE_RUN_STATE;
 
   rc := sqlite3VdbeExec(v);
+  VdbeCheck('T6 rc=ROW', rc = SQLITE_ROW);
+  if rc = SQLITE_ROW then begin
+    VdbeCheck('T6 MEM_Blob', (v^.aMem[1].flags and MEM_Blob) <> 0);
+    VdbeCheck('T6 n=4', v^.aMem[1].n = 4);
+    VdbeCheck('T6 byte0=$DE', PByte(v^.aMem[1].z)[0] = $DE);
+    VdbeCheck('T6 byte3=$EF', PByte(v^.aMem[1].z)[3] = $EF);
+    rc := sqlite3VdbeExec(v);
+  end;
   VdbeCheck('T6 rc', rc = SQLITE_DONE);
-  VdbeCheck('T6 MEM_Blob', (v^.aMem[1].flags and MEM_Blob) <> 0);
-  VdbeCheck('T6 n=4', v^.aMem[1].n = 4);
-  VdbeCheck('T6 byte0=$DE', PByte(v^.aMem[1].z)[0] = $DE);
-  VdbeCheck('T6 byte3=$EF', PByte(v^.aMem[1].z)[3] = $EF);
-
+  VdbeCheck('T6 output released',
+    (v^.aMem[1].flags = MEM_Undefined) and (v^.aMem[1].szMalloc = 0));
   sqlite3VdbeDelete(v);
 end;
 

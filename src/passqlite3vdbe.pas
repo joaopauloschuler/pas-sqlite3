@@ -4080,22 +4080,6 @@ begin
   Result := rc;
 end;
 
-procedure sqlite3VdbeFrameDelete(p: PVdbeFrame);
-begin
-  sqlite3DbFree(p^.v^.db, p);
-end;
-
-{ sqlite3VdbeFrameRestore — port of vdbeaux.c:2812.
-  Forwards to sqlite3VdbeFrameRestoreFull (see further down in this unit) which
-  already mirrors the C body line-for-line; consolidating the two declarations
-  here so the real implementation is reachable through both names. }
-function sqlite3VdbeFrameRestoreFull(pFrame: PVdbeFrame): i32; forward;
-function sqlite3VdbeFrameRestore(pFrame: PVdbeFrame): i32;
-begin
-  Result := sqlite3VdbeFrameRestoreFull(pFrame);
-  Exit;
-end;
-
 { --- VdbeMakeReady / VdbeRewind --- }
 
 procedure sqlite3VdbeRewind(p: PVdbe);
@@ -4293,7 +4277,7 @@ begin
         end;
       end;
     end;
-    { CURTYPE_SORTER: defer to Phase 5.7 }
+    CURTYPE_SORTER: sqlite3VdbeSorterClose(p^.db, pCx);
   end;
   { The cursor itself is part of aMem space; no free needed }
 end;
@@ -4303,9 +4287,7 @@ begin
   if pCx <> nil then sqlite3VdbeFreeCursorNN(p, pCx);
 end;
 
-{ --- Column name management --- }
-
-{ vdbeaux.c:2179 — release the column names or bound parameters.
+{ vdbeaux.c:2179 — release registers, column names or bound parameters.
   During a memory measurement only count buffers owned by these cells.
   MEM_Dyn values may have application callbacks and must stay intact. }
 procedure releaseMemArray(p: PMem; N: i32);
@@ -4332,6 +4314,94 @@ begin
     end;
   end;
 end;
+
+{ vdbeaux.c:2796. Cursor storage belongs to the registers, so close
+  cursors before releasing the corresponding array of Mem cells. }
+procedure closeCursorsInFrame(v: PVdbe; apCsr: PPVdbeCursor; nCursor: i32);
+var
+  i: i32;
+begin
+  if apCsr = nil then Exit;
+  for i := 0 to nCursor - 1 do begin
+    if apCsr[i] <> nil then begin
+      sqlite3VdbeFreeCursorNN(v, apCsr[i]);
+      apCsr[i] := nil;
+    end;
+  end;
+end;
+
+{ OP_Program stores the child registers and then its cursor pointers
+  inline after the aligned frame header (vdbeInt.h VdbeFrameMem). }
+function VdbeFrameMem(p: PVdbeFrame): PMem; inline;
+begin
+  Result := PMem(Pu8(p) + ROUND8(SizeOf(TVdbeFrame)));
+end;
+
+{ vdbeaux.c:2374. An aborted trigger may still have open child cursors
+  and saved auxdata from its parent. }
+procedure sqlite3VdbeFrameDelete(p: PVdbeFrame);
+var
+  aMem: PMem;
+begin
+  aMem := VdbeFrameMem(p);
+  closeCursorsInFrame(p^.v, @aMem[p^.nChildMem], p^.nChildCsr);
+  releaseMemArray(aMem, p^.nChildMem);
+  sqlite3VdbeDeleteAuxData(p^.v^.db, @p^.pAuxData, -1, 0);
+  sqlite3DbFree(p^.v^.db, p);
+end;
+
+{ vdbeaux.c:2812. Return control to the parent program. }
+function sqlite3VdbeFrameRestore(pFrame: PVdbeFrame): i32;
+var
+  v:  PVdbe;
+  db: PTsqlite3;
+begin
+  v := pFrame^.v;
+  closeCursorsInFrame(v, v^.apCsr, v^.nCursor);
+  v^.aOp    := pFrame^.aOp;
+  v^.nOp    := pFrame^.nOp;
+  v^.aMem   := pFrame^.aMem;
+  v^.nMem   := pFrame^.nMem;
+  v^.apCsr  := pFrame^.apCsr;
+  v^.nCursor := pFrame^.nCursor;
+  db := v^.db;
+  if db <> nil then begin
+    db^.lastRowid := pFrame^.lastRowid;
+    db^.nChange   := pFrame^.nDbChange;
+  end;
+  v^.nChange := pFrame^.nChange;
+  sqlite3VdbeDeleteAuxData(v^.db, @v^.pAuxData, -1, 0);
+  v^.pAuxData := pFrame^.pAuxData;
+  pFrame^.pAuxData := nil;
+  Result := pFrame^.pc;
+end;
+
+{ vdbeaux.c:2838. On abort, restore the main program first. Releasing
+  a register holding an OP_Program frame queues that frame on pDelFrame.
+  Each child may queue more frames, so drain the list iteratively. }
+procedure closeAllCursors(v: PVdbe);
+var
+  pFrame: PVdbeFrame;
+begin
+  pFrame := v^.pFrame;
+  if pFrame <> nil then begin
+    while pFrame^.pParent <> nil do pFrame := pFrame^.pParent;
+    sqlite3VdbeFrameRestore(pFrame);
+    v^.pFrame := nil;
+    v^.nFrame := 0;
+  end;
+  closeCursorsInFrame(v, v^.apCsr, v^.nCursor);
+  releaseMemArray(v^.aMem, v^.nMem);
+  while v^.pDelFrame <> nil do begin
+    pFrame := v^.pDelFrame;
+    v^.pDelFrame := pFrame^.pParent;
+    sqlite3VdbeFrameDelete(pFrame);
+  end;
+  if v^.pAuxData <> nil then
+    sqlite3VdbeDeleteAuxData(v^.db, @v^.pAuxData, -1, 0);
+end;
+
+{ --- Column name management --- }
 
 { vdbeaux.c:2866 — set the number of result columns this VDBE will emit.
   Allocates aColName as nResColumn*COLNAME_N Mem cells, each initialised
@@ -4887,8 +4957,6 @@ end;
   require touching every caller site at once). }
 function sqlite3VdbeHalt(v: PVdbe): i32;
 var
-  i:               i32;
-  pC:              PVdbeCursor;
   db:              PTsqlite3;
   rc, mrc:         i32;
   eStatementOp:    i32;
@@ -4900,20 +4968,7 @@ begin
 
   if db^.mallocFailed <> 0 then v^.rc := SQLITE_NOMEM;
 
-  { closeAllCursors — free every per-cursor blob, including CURTYPE_VTAB. }
-  if v^.apCsr <> nil then begin
-    for i := 0 to v^.nCursor - 1 do begin
-      pC := v^.apCsr[i];
-      if pC <> nil then begin
-        sqlite3VdbeFreeCursorNN(v, pC);
-        v^.apCsr[i] := nil;
-      end;
-    end;
-  end;
-
-  { vdbeaux.c:2855. A reset at SQLITE_ROW also halts the VM. }
-  if v^.pAuxData <> nil then
-    sqlite3VdbeDeleteAuxData(db, @v^.pAuxData, -1, 0);
+  closeAllCursors(v);
 
   if (v^.vdbeFlags and VDBF_IsReader) <> 0 then begin
     eStatementOp   := 0;
@@ -5455,13 +5510,8 @@ begin
     transit VdbeMakeReady, and are deleted while still in VDBE_INIT_STATE.
     C mirrors this gate at vdbeaux.c:3747..3751 (9.2.divbug.J). }
   if p^.eVdbeState <> VDBE_INIT_STATE then begin
-    { Runtime objects are outside the statement memory estimate. }
-    if (p^.aMem <> nil) and ((db = nil) or (PTsqlite3(db)^.pnBytesFreed = nil)) then begin
-      for i := 0 to p^.nMem - 1 do begin
-        if (p^.aMem[i].flags and (MEM_Dyn or MEM_Agg)) <> 0 then
-          sqlite3VdbeMemRelease(@p^.aMem[i]);
-      end;
-    end;
+    { Halt released the runtime registers. Bindings survive until
+      rebind, clear or finalization (vdbeaux.c:3747). }
     releaseMemArray(p^.aVar, p^.nVar);
     sqlite3DbFree(db, p^.pVList);
     { MakeReady allocates these separately in Pascal. In C their
@@ -5489,8 +5539,6 @@ begin
       pThisDS := pNxtDS;
     end;
   end;
-  if (db = nil) or (PTsqlite3(db)^.pnBytesFreed = nil) then
-    sqlite3VdbeDeleteAuxData(db, @p^.pAuxData, -1, 0);
   { Phase 8.2.1 — free scanstatus aScan[] array and its duped zName strings
     (vdbeaux.c:3765..3771). }
   if p^.aScan <> nil then begin
@@ -9178,41 +9226,6 @@ begin
     gResetOneSchema(PTsqlite3(db), iDb);
 end;
 
-{ Implement sqlite3VdbeFrameRestore properly (vdbeaux.c:2812) }
-function sqlite3VdbeFrameRestoreFull(pFrame: PVdbeFrame): i32;
-var
-  v:  PVdbe;
-  db: PTsqlite3;
-  i:  i32;
-  pC: PVdbeCursor;
-begin
-  v := pFrame^.v;
-  { closeCursorsInFrame — vdbeaux.c:2796 }
-  for i := 0 to v^.nCursor - 1 do begin
-    pC := v^.apCsr[i];
-    if pC <> nil then begin
-      sqlite3VdbeFreeCursorNN(v, pC);
-      v^.apCsr[i] := nil;
-    end;
-  end;
-  v^.aOp    := pFrame^.aOp;
-  v^.nOp    := pFrame^.nOp;
-  v^.aMem   := pFrame^.aMem;
-  v^.nMem   := pFrame^.nMem;
-  v^.apCsr  := pFrame^.apCsr;
-  v^.nCursor := pFrame^.nCursor;
-  db := v^.db;
-  if db <> nil then begin
-    db^.lastRowid := pFrame^.lastRowid;
-    db^.nChange   := pFrame^.nDbChange;
-  end;
-  v^.nChange := pFrame^.nChange;
-  sqlite3VdbeDeleteAuxData(v^.db, @v^.pAuxData, -1, 0);
-  v^.pAuxData := pFrame^.pAuxData;
-  pFrame^.pAuxData := nil;
-  Result := pFrame^.pc;
-end;
-
 { ============================================================================
   Phase 5.4b helpers — ported from vdbe.c (SQLite 3.53.0)
   ============================================================================ }
@@ -10214,7 +10227,7 @@ begin
         v^.pFrame  := pFrame^.pParent;
         v^.nFrame  := v^.nFrame - 1;
         sqlite3VdbeSetChanges(db, v^.nChange);
-        pcx := sqlite3VdbeFrameRestoreFull(pFrame);
+        pcx := sqlite3VdbeFrameRestore(pFrame);
         if pOp^.p2 = OE_Ignore then
           pcx := v^.aOp[pcx].p2 - 1;
         aOp := v^.aOp;
@@ -13322,7 +13335,7 @@ begin
           pFrame^.aOp         := v^.aOp;
           pFrame^.nOp         := v^.nOp;
           pFrame^.token       := pProgSub^.token;
-          pMemEnd := PMem(Pu8(pFrame) + ROUND8(SizeOf(TVdbeFrame)));
+          pMemEnd := VdbeFrameMem(pFrame);
           i := 0;
           while i < nProgMem do begin
             pMemEnd^.flags := MEM_Undefined;
@@ -13342,7 +13355,7 @@ begin
         v^.pAuxData        := nil;
         v^.nChange         := 0;
         v^.pFrame          := pFrame;
-        v^.aMem            := PMem(Pu8(pFrame) + ROUND8(SizeOf(TVdbeFrame)));
+        v^.aMem            := VdbeFrameMem(pFrame);
         aMem               := v^.aMem;
         v^.nMem            := pFrame^.nChildMem;
         v^.nCursor         := u16(pFrame^.nChildCsr);
