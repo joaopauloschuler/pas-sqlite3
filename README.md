@@ -85,10 +85,10 @@ The native `build.sh` leaves it unchanged.
 ./bin/TclTestDriver --gate strict
 ```
 
-**Run all Tcl categories, including internal and performance tests**
+**Run general tcl tests**
 
 ```bash
-./bin/TclTestDriver --category all --gate strict
+./bin/TclTestDriver --timeout 600000 --fail-log-dir bin/tcl-failure-logs
 ```
 
 With `--gate strict`, only failures in files marked `pas-strict` in
@@ -307,23 +307,6 @@ It also records `pas-soft` and `pas-skip` divergences without failing the
 gate. See the [corpus status tags](src/tests/corpus/STATUS.txt).
 
 ### Upstream Tcl test suite (`bin/TclTestDriver`)
-
-#### Reading results
-
-The driver writes one `PASS|FAIL|SKIP <path> <subtests> <duration_ms>` line
-per selected file to stdout. **PASS requires at least one reported subtest.**
-A clean exit with zero subtests or no summary is a `SKIP`, as can happen
-when `ifcapable` disables the file. Errors and timeouts remain `FAIL` even
-when the final subtest count is unavailable. Counts and diagnostics go to
-stderr.
-
-The selected sweep at `94f31ed` on 2026-12-19 covered 738 strict files
-(697 PASS, 41 SKIP). All three selected opt-in performance tests passed.
-Together these runs reported 241,887 subtests and no failures.
-
-The [historical run](tcl-failed-tests.md) recorded 948 passes in 959 files.
-Of those, 857 reported subtests and 91 reported zero. The log checker
-counts those 91 as skips. A full rerun is still pending.
 
 #### How the integration works
 
