@@ -189,9 +189,11 @@ FPC porting traps that recur often enough to call out up-front:
       - [X] **6.40.1.p.2.6** Replaced libc_qsort external with `fts3Qsort`
 - [X] **6.40.2** ICU extension
 - [X] **6.40.3** preupdate_hook
-- [~] **6.40.4** Loadable extensions for `load_static_extension` — DONE: extended the existing aExtension[] table (TestModuleTest1.pas:581 tclLoadStaticExtensionCmd, mirrors test1.c:8406) from 11→23 names by wiring the already-ported sqlite3*Init shims: series/spellfix/closure/csv/fuzzer/prefixes/randomjson/appendvfs/amatch/nextchar/remember/unionvtab. All now load (was "no such extension"). prefixes/fuzzer1/fuzzer2/json108 now PASS; series/csv/spellfix/closure/randomjson/appendvfs load OK but tests still FAIL on deeper pre-existing engine bugs (tabfunc01 hangs at 1.7 4-arg series-arg rejection; join8 SIGSEGV at 9000; csv01/spellfix2/json106 deeper). All flagged tests were baseline-FAIL (errored on the first `load_static_extension` line), so no NEW pas-strict regression. TODO: port `register_fs_module` (vtabH, test_fs.c 920L) + `register_schema_module` (test_schema.c 367L) — full vtab-module ports (tracked as 9.4.port.fs-schema-vtab). (`echo` already works via register_echo_module, test8.c; swarmvtab2 PASS.)
+- [~] **6.40.4** Register the existing Base64/Base85 and ZIP routines as
+  `basexx` and `zipfile` in `load_static_extension` (test1.c:8409,8433).
+  Recheck `basexx1`, `zipfile` and `zipfile2` (21, 136 and 31 C checks).
 - [X] **6.40.5** `sqlite3_prepare_v3` Tcl trampoline
-- [~] **6.40.6** Crash/pager/IO harness cmds. DONE: `btree_pager_stats` (test3.c:147→TestModuleTest1; needed engine `sqlite3PagerStats` pager.c:6854 + `sqlite3PcacheGetCachesize` pcache.c:855 + new `Pager.nRead` field & PAGER_INCR at pager.c:3068); `sqlite3_pager_refcounts` (test1.c:6558); `pcache_stats` (test1.c:7573 + engine `sqlite3PcacheStats` pcache1.c:1261); `uses_stmt_journal` (test1.c:3060); `extra_schema_checks` (test1.c:7522); `file_control_powersafe_overwrite` (test1.c:7190); pure-Tcl `catchcmd`/`catchsafecmd`/`catchcmdex`/`dumpbytes` (tester.tcl:821-871) + `allcksum` (tester.tcl:2145) into tester_min.tcl. Results: cache.test 2→189 subtests (4 residual = pre-existing PRAGMA cache_size=0 readback bug), incrblob 12→7 err, pcache.test/fkey8.test PASS, ioerr2 now PASSES in full (residual ioerr2-6 fixed: unixAccess was missing the SimulateIOError(return SQLITE_IOERR_ACCESS) injection, os_unix.c:6888). No NEW pas-strict regression (cache/incrblob were already baseline-FAIL stale-strict; both improved). TODO: port `crash_on_write` (test6.c:984, needs devsym VFS test_devsym.c); `btree_open` (test3.c:36 standalone Btree harness); `sqlite3_config_heap`/`mutex_counters`/`sorter_test_*`/`clock_seconds`/`isquick` (separate subsystems).
+- [~] **6.40.6** Port `sqlite3_config_heap` (test_malloc.c:1056) and finish the Tcl crash harness (9.4.8.f.6).
 - [X] **6.40.7** Kept snapshot Tcl commands disabled to match the reference build (9.4.8.g.3).
 - [X] **6.40.8** Added `test_setsubtype`, `test_getsubtype`, `sumint` and SQL test helpers (test_func.c:619,649).
 - [~] **6.40.9** WAL/blob harness cmds: ported blob_reopen, wal_checkpoint_v2, mmap_warm, interrupt, is_interrupted, utf8_to_utf8 + utf8To8Inplace (TestModuleTest1.pas; test1.c:1824/5984/6005/7685/8734, test_hexio.c:306). incrblob3 29→4 err, badutf2/mmapwarm cmds pass. TODO: port quota_glob (test_quota.c VFS shim — large).
@@ -202,14 +204,12 @@ FPC porting traps that recur often enough to call out up-front:
 > flags. Check each feature against the relevant reference build before
 > enabling it. For example, the original audit included shell-only options.
 
-- [ ] **6.41.1** **Shared-cache mode** (ENGINE, L; btree.c shared-Btree
-  path + table-lock machinery). Port is deliberately on the
-  `SQLITE_OMIT_SHARED_CACHE` path — `sqlite3_enable_shared_cache` is an
-  accept-and-ignore stub (passqlite3main.pas:5428). Oracle HAS shared
-  cache. Gates `shared_cache=0` → empties shared3/4/6/7/8/A/B,
-  sharedlock, vtab_shared, walshared, ioerr4/5, fts3shared, fts4merge4,
-  notify2/3, thread001-005 and more (~13 zero-subtest PASS files + the
-  thread family).
+- [ ] **6.41.1** Port the shared-cache B-tree and table locks from btree.c.
+  The C fixture supports shared cache. Pascal stubs `sqlite3_enable_shared_cache` (passqlite3main.pas:5284).
+  Recheck `shared`, `shared3/4/6/7/8/A/B`, `sharedlock`, `ioerr4`, `temptrigger`,
+  `tkt-f7b4edec`, `tkt2854`, `tkt3793`, `vtab_shared` and `walshared`.
+  Recheck `fts3shared` and `fts4merge4` with FTS3/4, `ioerr5` with memory management,
+  `notify2/3` with unlock notification and the thread cases in 9.4.port.threads.
 - [ ] **6.41.2** **mmap I/O** (ENGINE, M; pager xFetch/xUnfetch memory-map
   read path, os_unix mmap methods, PRAGMA mmap_size). Port treats
   SQLITE_MAX_MMAP_SIZE as 0 (tester_min.tcl:460 comment "mmap I/O not
@@ -242,11 +242,10 @@ FPC porting traps that recur often enough to call out up-front:
   - [ ] **6.41.4.c** Implement direct overflow reads in `accessPayload`
     (btree.c:5257), then update both the registry and Tcl capability.
     The pager helper alone does not bypass the page cache.
-  - [ ] **6.41.4.d** Investigate savepoint4.test crash children reporting
-    `database disk image is malformed` from delay 7 and retrying indefinitely
-    in isolated Tcl runs with `PAS_TCL_PKG_DIR` set. Reproduced before
-    and after the PAGER_GET_NOCONTENT fix. Check the crash fixture and
-    child settings before changing the pager.
+  - [ ] **6.41.4.d** Compare `crashsql` child setup in isolated `savepoint4.test`
+    runs (`PAS_TCL_PKG_DIR` set) with tester.tcl:1752. From delay 7, children
+    report `database disk image is malformed` while parent integrity checks pass.
+    Pascal retries until the 600 s timeout. C passes 3,174 checks.
 
 > NOTE (2026-05-22): securedel.test failures are NOT an engine porting gap — the
 > engine returns the correct `secure_delete` propagation when driven via the CLI;
@@ -577,8 +576,9 @@ regressions without human triage.
   - [X] **9.4.7.a** Compile-flag introspection finishing
   - [X] **9.4.7.b** Memdebug build profile
   - [X] **9.4.7.c** I/O-error injection
-  - [~] **9.4.7.c.old** ~~test_devsym.c wrapper VFS~~ — superseded by the counter-instrumentation approach above; kept only if a future test needs a real device-characteristics shim.  Registers via
-    `sqlite3_vfs_register`.
+  - [~] **9.4.7.c.old** The devsym and writecrash VFS wrappers are registered.
+    Verify `Halt(134)` against C's `abort()` (test_devsym.c:376) and the
+    `child killed:*` check in writecrash.test:48 once 9.4.8.f.6 provides the Tcl wrapper.
   - [~] **9.4.7.d** Crash-test harness — faithful port of `test6.c`
     landed as `src/tests/tcl/testmodules/TestModuleCrash.pas` (Agent
     6, 2026-05-16).  The "crash" VFS wraps the system default unix
@@ -614,7 +614,7 @@ regressions without human triage.
   - [X] **9.4.8.c** Strict gate
   - [X] **9.4.8.d** Coverage check
   - [X] **9.4.8.e** Regression archive
-  - [ ] **9.4.8.f** Complete triage of the 206 remaining deferred files in shards 1–5 (189 tcl-internal, 17 tcl-perf). The two tcl-feature timeouts under 9.4.8.f.6 bring the STATUS.txt total to 208 pas-skip rows. Shard ranges refer to the original 229 rows. [Select each group by citation](README.md#selecting-files) with `--category all`. Each row still needs pas-strict, pas-soft with a live divbug cite, or pas-skip with a named blocker before closing its group.
+  - [ ] **9.4.8.f** Complete triage of the 206 remaining deferred files in shards 1–5 (189 tcl-internal, 17 tcl-perf). The two deferred tcl-feature files under 9.4.8.f.6 bring the STATUS.txt total to 208 pas-skip rows. Shard ranges refer to the original 229 rows. [Select each group by citation](README.md#selecting-files) with `--category all`. Each row still needs pas-strict, pas-soft with a live divbug cite, or pas-skip with a named blocker before closing its group.
     - [X] Promoted 18 files including `windowE` (9.4.divbug.95), leaving `autoindex1`, `in4` and `select2` opt-in.
     - [ ] **9.4.8.f.1** sweep shard 1/5 — alphabetical rows 1–46. `analyze9.test` and `atomic2.test` exit cleanly with zero reported subtests on this build. Recheck with stat4 and atomic batch write support respectively.
       - [X] **9.4.8.f.1.a** `alter` is strict after fixes to functions, trigger scope, ORDER BY and STRICT defaults.
@@ -691,7 +691,12 @@ regressions without human triage.
       - [X] **9.4.8.f.4.h** `sqlite3GetVdbe` honours `SQLITE_FactorOutConst` (`tkt-80ba201079` 150, select.c:2472).
         - [ ] With `factor-constants 1` the Tcl command disables other optimizations (test1.c:8338–8356). Pascal still emits ReleaseReg for `SELECT n+42 FROM q` on `q(n)` (vdbeaux.c:1508). The trigger program in triggerC-14 also differs in coroutine addresses with either setting. Both engines insert (1,2,3).
     - [ ] **9.4.8.f.5** sweep shard 5/5 — rows 185–229. `windowpushd.test` passes 35/35 and joins `window1.test` (see **9.4.divbug.97.a**) in tcl-feature and pas-strict.
-    - [ ] **9.4.8.f.6** re-probe long-running skips `writecrash.test` + `securedel2.test` — still 240 s watchdog timeouts with 0 subtests in the 2026-06-09 sweep (ex-divbug.84, closed; siblings select4/printf now PASS and were promoted to pas-strict)
+    - [ ] **9.4.8.f.6** Recheck both deferred `tcl-feature` files before promotion.
+      - `writecrash.test` needs the Tcl `crash_on_write` wrapper (tester.tcl:1844)
+        around the existing `sqlite3_crash_on_write`. Both runs timed out at 600 s.
+        Pascal repeated the missing-command error and C reached iteration 276.
+      - `securedel2.test` [passed 12 checks in 348 s](tcl-failed-tests.md).
+        Confirm on the current build under its 900 s default budget.
   - [ ] **9.4.8.g** PORTED-but-UNTESTED features. The historical `tcl-failed-tests.md` includes 91 pas-strict files with zero reported subtests, now counted as SKIP. Some exit before their first `do_test` because `tester_min.tcl` mirrors an oracle without the matching `ENABLE_*` option. Build oracle and port variants with the option, enable the capability, sweep the gated tests and review their STATUS.txt rows. Engine gaps where the current oracle already has the feature are tracked under **6.41**.
     - [ ] **9.4.8.g.1** **stat4** — opt in with `STAT4=1` in build.sh (10.1.42.b.7). The planner sets SQLITE_BLDF2_2NDPASS when STAT4 revises an equality estimate. sqlite3WhereBegin still needs to rebuild the candidate loops in that case (where.c:3518–3524,7083–7102). Build a `-DSQLITE_ENABLE_STAT4` oracle, flip `stat4=1`, sweep analyze3/5/6/8/D/E/F/G, skipscan5/6, tkt-cbd054fa6b (11 currently-empty files).
     - [ ] **9.4.8.g.2** **icu** — ported (6.40.2 DONE) but `icu=0` / `icu_collations=0` because the oracle lacks libicu.  Build an `-DSQLITE_ENABLE_ICU` oracle linked against libicu, flip the flags, sweep icu.test (449 subtests) + fts3expr4.test (881).
@@ -699,14 +704,18 @@ regressions without human triage.
 
 #### 9.4 — Missing routines still to port (engine + harness gaps)
 
-> First-class list of the genuinely-unported code behind the remaining
-> live FAILs. The `divbug.*` bullets below track *symptoms*; these track
-> the *routine to port*. (See also fts5 `divbug.68.a` and FTS3/4 merge perf `12.4`.)
+> These routines affect failing or skipped tests. The `divbug.*` entries
+> below track symptoms.
 
 - [X] **9.4.port.coroutine-from** `sqlite3WhereBegin` drives single-source FROM coroutines (b66e4b4, ba81bb8).
 - [X] **9.4.port.cte-selid-reuse** Renumbered copied CTEs to distinguish same-name sources (`with1-19.1b`, 82d56a4).
 - [X] **9.4.port.intarray-addr** Added `intarray_addr` variants (`tabfunc01` 1370 expects a newer result than C 3.53).
 - [X] **9.4.port.fs-schema-vtab** Registered schema and fs/fsdir/fstree (`TestModuleSchema.pas`, `TestModuleFs.pas`).
+- [ ] **9.4.port.syscall** Port `test_syscall` (test_syscall.c:748) for
+  `oserror`, `tkt3457` and `wal64k`. `mmap2` also needs 6.41.2.
+- [ ] **9.4.port.threads** Port `sqlthread` (test_thread.c:642) for `thread001–005`
+  and `thread1/2`. The latter two also need the `thread_step` commands (test4.c:721).
+  Cases 001, 002, 004 and 005 also need shared cache (6.41.1).
 
 #### 9.4 divergence buckets (canonical ledger — STATUS.txt/SKIP.md cites resolve here)
 
@@ -1067,6 +1076,9 @@ regressions without human triage.
 - [X] **9.4.divbug.98** `recover` and `avfs` use `bin/passqlite3` via `TESTFIXTURE_HOME`. `sqldiff1` needs `sqldiff`.
 - [X] **9.4.divbug.99** `soak -timeout 1` passes (300 s cap). `sqlthread` is unported. `fuzz` times out (9.4.divbug.94).
 - [X] **9.4.divbug.100** WAL recovery passes under the `walcrash` (1,200 s) and `walcrash3` (7,200 s) watchdogs.
+- [ ] **9.4.divbug.101** Isolate the 600 s Pascal timeout in `fts3corrupt6.test` case 3.0
+  (large `printf` inputs, altered segment directory and `merge=6,8`).
+  The default C fixture skips it. SQLite 3.53.0 with FTS3/4 passes all seven checks in 6.5 s.
 
 ---
 
@@ -1439,7 +1451,7 @@ functions with `asm` content cannot be inlined.
   - [X] **12.4.1** Added `src/tests/TestFts3BuildPerf.pas` and `gFts3Perf*` counters to measure FTS3/4 builds.
   - [X] **12.4.2** Verified one flush per commit, statement reuse and steady segment-directory work (fts3_write.c:906).
   - [X] **12.4.3** On disk, 1,533 rows took 120 s in Pascal and 109 s in C (1.1×), with matching `fts4aux` output.
-  - [X] **12.4.4** `STATUS.txt` cites the 30,040-row build timeout (>200 s on both engines) for pas-soft FTS tests.
+  - [X] **12.4.4** The 30,040-row autocommit build exceeded 200 s on both engines.
 
 ---
 

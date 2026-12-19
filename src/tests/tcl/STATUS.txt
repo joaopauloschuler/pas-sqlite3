@@ -354,7 +354,7 @@ pas-strict	../sqlite3/test/fts3corrupt2.test	-
 pas-strict	../sqlite3/test/fts3corrupt3.test	-
 pas-strict	../sqlite3/test/fts3corrupt4.test	-
 pas-strict	../sqlite3/test/fts3corrupt5.test	-
-pas-soft	../sqlite3/test/fts3corrupt6.test	12.4: timeout-only (30001ms, 0 correctness errors); fsync/autocommit-bound heavy build, oracle equally slow (1533-row prefix build oracle 109s vs port 120s ~1.1x; 30040-row build both >200s) — not a port perf bug (port <=3x oracle per TestFts3BuildPerf), needs txn/sync change not engine fix
+pas-soft	../sqlite3/test/fts3corrupt6.test	9.4.divbug.101
 pas-strict	../sqlite3/test/fts3corrupt7.test	-
 pas-skip	../sqlite3/test/fts3cov.test	9.4.8.f.2
 pas-strict	../sqlite3/test/fts3d.test	-
