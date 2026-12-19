@@ -44306,49 +44306,11 @@ begin
   end;
 end;
 
-{ insert.c:953..958,1139..1156. The INSERT shortcuts run before SELECT
-  resolution links OVER expressions into pWin or sets SF_Aggregate.
-  Keep either kind of call in its SELECT. A bare FILTER belongs to the
-  ordinary aggregate check. }
-function insertExprNeedsSelect(pWalker: PWalker; pExpr: PExpr): i32; cdecl;
-begin
-  if exprIsWindowFunc(pExpr) then Exit(WRC_Abort);
-  Result := exprNodeHasAggFunc(pWalker, pExpr);
-end;
-
-function isScalarInsertRow(pParse: PParse; pRow: PSelect): Boolean;
-var
-  w: TWalker;
-begin
-  if (pRow^.pWhere <> nil) or (pRow^.pGroupBy <> nil)
-     or (pRow^.pHaving <> nil) or (pRow^.pOrderBy <> nil)
-     or (pRow^.pLimit <> nil) or (pRow^.pWin <> nil) then Exit(False);
-  FillChar(w, SizeOf(w), 0);
-  w.pParse := pParse;
-  w.xExprCallback := @insertExprNeedsSelect;
-  { A nested SELECT resolves its own windows and aggregates. }
-  Result := sqlite3WalkExprList(@w, pRow^.pEList) <> WRC_Abort;
-end;
-
-{ sqlite3Insert — port of insert.c:894 (structural skeleton).
-
-  This step (Phase 6.9-bis step 11c) lays down the C-shaped prologue of
-  sqlite3Insert: every early-out check, the SrcListLookup -> AuthCheck ->
-  IsReadOnly -> GetVdbe -> CountChanges -> BeginWriteOperation chain, plus
-  register allocation for the rowid + per-column data block.  The actual
-  VALUES emission loop and OP_NewRowid / OP_MakeRecord / OP_Insert tail
-  remain TODOs because they require sqlite3ExprCode (still unported — see
-  codegen:7618).  A literal-only stub of sqlite3ExprCode is the next sub-step
-  (11d) and will be the actual DIVERGE-flipper in TestExplainParity.
-
-  Restricted to the simplest path per the step plan: single-row VALUES, no
-  IDLIST (pColumn=nil), no triggers, no view, no UPSERT, no XFER opt, no
-  vtab DML.  Branches outside that envelope route directly to insert_cleanup
-  with an explicit TODO marker. }
+{ sqlite3Insert — port of insert.c:894. }
 procedure sqlite3Insert(pParse: PParse; pTabList: PSrcList; pSelect: PSelect;
   pColumn: PIdList; onError: i32; pUpsert: PUpsert);
 label
-  insert_cleanup, insert_end, generic_coro_done;
+  insert_cleanup, insert_end;
 var
   db:             PTsqlite3;
   pTab:           PTable2;
@@ -44375,19 +44337,10 @@ var
   iIdxCur:        i32;
   pIdx:           PIndex2;
   bMayReplace:    Boolean;
-  ipkColumnPresent: Boolean;
-  pkChng:         u8;
-  appendBias:     i32;
+  appendFlag:     u8;
   addrIpkNotNull: i32;
   pListItems:     PExprListItem;
   pIdItems:       PIdListItem;
-  pRowsList:      array of PExprList;
-  nRows:          i32;
-  iRow:           i32;
-  pCurRow:        PExprList;
-  pTmp:           PSelect;
-  isMulti:        Boolean;
-  rowsOk:         Boolean;
   endOfLoop:      i32;
   regCols:        i32;
   addrIpkBefore:  i32;
@@ -44402,13 +44355,10 @@ var
   addrCont:       i32;
   pSubqCoro:      PSubquery;
   pCoroItem:      PSrcItem;
-  ipkInSelect:    Boolean;
   k:              i32;
   pNx:            PUpsert;
   ipkColumn:      i32;
   pTabItem0:      PSrcItem;
-  needsGenericCoro: Boolean;
-  srcWasSelect:   Boolean;
   addrTopCoro:    i32;
   rcSel:          i32;
   destCoro:       TSelectDest;
@@ -44439,9 +44389,7 @@ begin
   v             := nil;
   bIdListInOrder := 0;
   ipkColumn     := -1;
-  pRowsList     := nil;
-  nRows         := 1;
-  isMulti       := False;
+  appendFlag    := 0;
   isVirtual     := False;
   pVTab         := nil;
   p5Conflict    := 0;
@@ -44452,9 +44400,7 @@ begin
   addrCont      := 0;
   pSubqCoro     := nil;
   pCoroItem     := nil;
-  ipkInSelect   := False;
   useTempTable  := False;
-  srcWasSelect  := False;
   srcTab        := -1;
 
   db := pParse^.db;
@@ -44465,44 +44411,14 @@ begin
     DropIndex / DropTable / CreateIndex idiom and free-and-exit early. }
   if db^.eOpenState <> $76 then goto insert_cleanup;
 
-  { If pSelect is just a single-row VALUES list, capture pEList as pList and
-    discard the wrapping Select.  Phase 10.1.bug.32: also catch the bare
-    no-FROM single-row SELECT shape (`INSERT INTO t SELECT <exprs>` with no
-    FROM / WHERE / GROUP / ORDER / LIMIT / window) — semantically a
-    single-row VALUES, and the rest of sqlite3Insert handles it via pList. }
-  { with1-27.1 / cte-in-insert-source — if pSelect carries a WITH clause,
-    do NOT strip the wrapping Select to feed only pEList through the
-    expression-row path: that drops the CTE on the floor (sqlite3WithPush
-    is only invoked from selectExpander, never reached by the pList drain),
-    so any bare table reference inside a SELECT-list scalar subquery
-    resolves to a schema table instead of the shadowing CTE.  Keep pSelect
-    wrapped and let the generic SRT_Coroutine arm below run, which calls
-    sqlite3Select → selectExpander → sqlite3WithPush(pSelect->pWith). }
+  { insert.c:949..958. Only a single VALUES tuple supplies expressions
+    directly. Even a SELECT with no FROM must evaluate its results once
+    in SELECT order before the BEFORE trigger and the insertion use them. }
   if (pSelect <> nil)
      and (pSelect^.pWith = nil)
      and ((pSelect^.selFlags and SF_Values) <> 0)
      and (pSelect^.pPrior = nil) then
   begin
-    pList := pSelect^.pEList;
-    pSelect^.pEList := nil;
-    sqlite3SelectDelete(db, pSelect);
-    pSelect := nil;
-  end
-  else if (pSelect <> nil)
-     and (pSelect^.pWith = nil)
-     and (pSelect^.pPrior = nil)
-     and ((pSelect^.pSrc = nil) or (pSelect^.pSrc^.nSrc = 0))
-     and isScalarInsertRow(pParse, pSelect) then
-  begin
-    { This bare no-FROM SELECT strip is a port-local optimization with no C
-      equivalent (C keeps pSelect non-null for `INSERT...SELECT <exprs>`).
-      Remember the source was genuinely a SELECT so the multi-write/FK
-      semantics below match C: sqlite3BeginWriteOperation must still pass
-      setStatement=1, which makes the parent-side sqlite3FkCheck loop run
-      sqlite3FkLocateIndex (raising "foreign key mismatch" for a malformed
-      FK) instead of taking the immediate-single-row-insert continue at
-      fkey.c:1028..1035. }
-    srcWasSelect := True;
     pList := pSelect^.pEList;
     pSelect^.pEList := nil;
     sqlite3SelectDelete(db, pSelect);
@@ -44560,13 +44476,8 @@ begin
   v := sqlite3GetVdbe(pParse);
   if v = nil then goto insert_cleanup;
   if pParse^.nested = 0 then sqlite3VdbeCountChanges(v);
-  { insert.c:1018 — sqlite3BeginWriteOperation(pParse, pSelect||pTrigger, iDb).
-    In C `INSERT...SELECT <exprs>` keeps pSelect non-null here, so a SELECT
-    source always sets isMultiWrite.  This port may have already stripped a
-    bare no-FROM SELECT into pList (srcWasSelect) — OR that in so the
-    statement is still flagged multi-write, matching C. }
   sqlite3BeginWriteOperation(pParse,
-    i32(ord((pSelect <> nil) or srcWasSelect or (pTrg <> nil))), iDb);
+    i32(ord((pSelect <> nil) or (pTrg <> nil))), iDb);
 
   { xferOptimization — insert.c:1030..1038.  Take the transfer fast path
     for `INSERT INTO t1 SELECT * FROM t2;`.  When it returns 1 the
@@ -44658,115 +44569,32 @@ begin
     end;
   end;
 
-  { Compound-SELECT-of-constants chain detection (Phase 6.8.6 narrowed scope).
-    Multi-row VALUES is now produced via sqlite3MultiValues' viaCoroutine
-    arm (caught above by useCoroutine), so the SF_Values fallback chain
-    no longer reaches here.  This block survives only to handle the
-    `INSERT INTO t SELECT a UNION ALL SELECT b ...` shape — every leaf
-    has empty FROM and is linked through pPrior with op=TK_ALL.  Phase
-    10.1.bug.33: the non-TK_ALL case (UNION / EXCEPT / INTERSECT compound)
-    now falls through to the generic SRT_Coroutine emission below.
-    Single-row VALUES is captured into pList above; pSelect is nil here. }
-  needsGenericCoro := False;
-  if (pSelect <> nil) and (not useCoroutine) then
-  begin
-    rowsOk := True;
-    nRows := 0;
-    pTmp := pSelect;
-    while pTmp <> nil do
-    begin
-      if (pTmp^.pSrc = nil) or (pTmp^.pSrc^.nSrc <> 0) then
-        begin rowsOk := False; Break; end;
-      if (pTmp^.pPrior <> nil) and (pTmp^.op <> TK_ALL) then
-        begin rowsOk := False; Break; end;
-      { insert2-6.1 — a compound carrying an explicit ORDER BY (or
-        LIMIT/OFFSET) must NOT be flattened into a multi-row VALUES insert:
-        that drain emits each leaf's row straight into the INSERT in chain
-        order, dropping the sort.  C has no such fast path — every non-VALUES
-        SELECT source runs through the generic SRT_Coroutine arm
-        (insert.c:1139..1156 → sqlite3Select → multiSelectByMerge), which
-        accumulates rows into the ORDER BY sorter and drains them sorted to
-        the coroutine.  Reject the rows-chain so we fall through to that arm. }
-      { Each UNION ALL arm must emit exactly one unfiltered scalar row
-        before we can treat its result list as a VALUES row. }
-      if not isScalarInsertRow(pParse, pTmp) then
-        begin rowsOk := False; Break; end;
-      Inc(nRows);
-      pTmp := pTmp^.pPrior;
-    end;
-    if (not rowsOk) or (nRows < 2) then
-    begin
-      { Generic SELECT-as-source path — port of insert.c:1108..1153
-        (the non-viaCoroutine arm).  Emit OP_InitCoroutine, drive
-        sqlite3Select with SRT_Coroutine, then OP_EndCoroutine + jump
-        back-patch.  After this, useCoroutine=True so the existing
-        consumer path (Yield loop / SCopy / NewRowid / Insert) handles
-        it.  Constraints relative to C: readsTable / useTempTable not
-        ported — self-referential `INSERT INTO t SELECT … FROM t` may
-        misbehave (separate work item). }
-      Inc(pParse^.nMem);
-      regYield := pParse^.nMem;
-      addrTopCoro := sqlite3VdbeCurrentAddr(v) + 1;
-      sqlite3VdbeAddOp3(v, OP_InitCoroutine, regYield, 0, addrTopCoro);
-      sqlite3SelectDestInit(@destCoro, SRT_Coroutine, regYield);
-      if bIdListInOrder <> 0 then destCoro.iSdst := regData
-      else destCoro.iSdst := 0;
-      destCoro.nSdst := i32(pTab^.nCol);
-      rcSel := sqlite3Select(pParse, pSelect, @destCoro);
-      if (rcSel <> 0) or (pParse^.nErr <> 0) then goto insert_cleanup;
-      regFromSelect := destCoro.iSdst;
-      sqlite3VdbeEndCoroutine(v, regYield);
-      sqlite3VdbeJumpHere(v, addrTopCoro - 1);
-      Assert(pSelect^.pEList <> nil);
-      nColumn := pSelect^.pEList^.nExpr;
-      useCoroutine := True;
-      needsGenericCoro := True;
-      goto generic_coro_done;
-    end;
-    SetLength(pRowsList, nRows);
-    pTmp := pSelect;
-    iRow := nRows - 1;
-    while pTmp <> nil do
-    begin
-      pRowsList[iRow] := pTmp^.pEList;
-      Dec(iRow);
-      pTmp := pTmp^.pPrior;
-    end;
-    for iRow := 1 to nRows - 1 do
-    begin
-      if (pRowsList[iRow] = nil)
-         or (pRowsList[0] = nil)
-         or (pRowsList[iRow]^.nExpr <> pRowsList[0]^.nExpr) then
-      begin
-        sqlite3ErrorMsg(pParse,
-          PAnsiChar('all VALUES must have the same number of terms'));
-        goto insert_cleanup;
-      end;
-    end;
-    isMulti := True;
-  end;
-
-generic_coro_done:
-  { Single-row VALUES productive emission (Phase 6.9-bis step 11e).
-    Hand-rolled inline of the schema-row INSERT path used by sqlite3NestedParse
-    (CREATE INDEX / DROP INDEX / DROP TABLE / sqlite_statN cleanup).  Mirrors
-    the C reference's "no triggers, no IDLIST, no view, no UPSERT, HasRowid"
-    shape — emits the four-op OpenWrite / column-eval / NewRowid /
-    MakeRecord / Insert sequence directly.  sqlite3GenerateConstraintChecks
-    (6.8.2) and sqlite3CompleteInsertion (6.8.3) are now real bodies; the
-    productive sqlite3Insert cascade routes through them via 6.8.6. }
-  { pList = nil  ⇔  INSERT … DEFAULT VALUES (insert.c:1213..1215). }
-  if useCoroutine and (pSubqCoro <> nil) then
+  { insert.c:1110..1156. Multi-row VALUES may already have a coroutine.
+    Use the ordinary SELECT coroutine for all other SELECT sources,
+    including UNION ALL of constant rows. }
+  if useCoroutine then
     nColumn := pSubqCoro^.pSelect^.pEList^.nExpr
-  else if useCoroutine then
-    { needsGenericCoro path — nColumn already set above. }
-    nColumn := nColumn
-  else if isMulti then
-    nColumn := pRowsList[0]^.nExpr
+  else if pSelect <> nil then
+  begin
+    Inc(pParse^.nMem);
+    regYield := pParse^.nMem;
+    addrTopCoro := sqlite3VdbeCurrentAddr(v) + 1;
+    sqlite3VdbeAddOp3(v, OP_InitCoroutine, regYield, 0, addrTopCoro);
+    sqlite3SelectDestInit(@destCoro, SRT_Coroutine, regYield);
+    if bIdListInOrder <> 0 then destCoro.iSdst := regData
+    else destCoro.iSdst := 0;
+    destCoro.nSdst := i32(pTab^.nCol);
+    rcSel := sqlite3Select(pParse, pSelect, @destCoro);
+    if (rcSel <> 0) or (pParse^.nErr <> 0) then goto insert_cleanup;
+    regFromSelect := destCoro.iSdst;
+    sqlite3VdbeEndCoroutine(v, regYield);
+    sqlite3VdbeJumpHere(v, addrTopCoro - 1);
+    Assert(pSelect^.pEList <> nil);
+    nColumn := pSelect^.pEList^.nExpr;
+    useCoroutine := True;
+  end
   else if pList <> nil then
-    nColumn := pList^.nExpr
-  else
-    nColumn := 0;
+    nColumn := pList^.nExpr;
 
   { useTempTable decision + template-4 drain loop — port of insert.c:1158..1198.
     A temp table must be used if the table being updated is also one of the
@@ -44811,43 +44639,17 @@ generic_coro_done:
     if sqlite3ResolveExprListNames(@sNC, pList) <> 0 then
       goto insert_cleanup;
   end;
-  if isMulti then
-  begin
-    FillChar(sNC, SizeOf(sNC), 0);
-    sNC.pParse := pParse;
-    for i := 0 to High(pRowsList) do
-      if (pRowsList[i] <> nil)
-         and (sqlite3ResolveExprListNames(@sNC, pRowsList[i]) <> 0) then
-        goto insert_cleanup;
-  end;
 
-  { IDLIST resolution — port of insert.c:1077..1108.  Build aTabColMap so
-    aTabColMap[i] = (1-based) index into pColumn for table column i, or 0
-    if column i is not named in the IDLIST (default value path).  IPK alias
-    and generated-column arms are deferred until the IPK INSERT path lands. }
-  { No-IDLIST count mismatch — port of insert.c:1222..1254.
-
-    Two arms run before the count check:
-      (a) insert.c:1224..1235 — if the table has an INTEGER PRIMARY KEY *and*
-          generated columns precede it, ipkColumn drops one slot for each so
-          that the positional VALUES list (which skips generated cols) still
-          aligns the rowid term to the right index.
-      (b) insert.c:1241..1248 — tally NOINSERT (= GENERATED | HIDDEN) columns
-          into nHidden so the expected count nCol-nHidden ignores cols the
-          user can't supply.  Without this gencol1-2.1.150
-          (INSERT INTO t1 VALUES(a,b,c) on a 3-real + 3-generated table)
-          spuriously errored "table t1 has 6 columns but 3 values were
-          supplied". }
+  { insert.c:1218..1254. For positional input, convert the declared
+    INTEGER PRIMARY KEY index to its position in the source row. }
   if (pColumn = nil) and (nColumn > 0) then
   begin
-    { Port of insert.c:1241..1254 — tally NOINSERT (= GENERATED | HIDDEN)
-      columns into nHidden so the expected count nCol-nHidden ignores cols
-      the user cannot supply.  Without this, gencol1-2.1.150 (3-real +
-      3-generated table) spuriously errored "table t1 has 6 columns but
-      3 values were supplied".  ipkColumn is left untouched; the row-
-      emission loop below recomputes nHidden in storage order and downstream
-      ipkColumnPresent logic relies on ipkColumn = -1 for the no-IDLIST
-      path. }
+    ipkColumn := i32(pTab^.iPKey);
+    if (ipkColumn >= 0) and ((pTab^.tabFlags and TF_HasGenerated) <> 0) then
+      for i := ipkColumn - 1 downto 0 do
+        if (pTab^.aCol[i].colFlags and COLFLAG_GENERATED) <> 0 then
+          Dec(ipkColumn);
+
     nHidden := 0;
     if (pTab^.tabFlags and (TF_HasGenerated or TF_HasHidden)) <> 0 then
     begin
@@ -44919,7 +44721,7 @@ generic_coro_done:
   { ExplainQueryPlan SCAN announcement — insert.c:1133 (ExplainQueryPlan
     "SCAN %S").  C emits this before OpenWrite so the EQP marker leads the
     consumer block.  Only the viaCoroutine arm (pSubqCoro <> nil) narrates
-    here; the generic SRT_Coroutine arm (needsGenericCoro) gets its own EQP
+    here; the generic SRT_Coroutine arm gets its own EQP
     node from sqlite3Select, so it must not also emit here.  printf.c:998
     renders "%S" of the SF_MultiValue subquery SrcItem as "<u1.nRow>-ROW
     VALUES CLAUSE"; we inline that text (sqlite3MPrintf does not set
@@ -44975,108 +44777,27 @@ generic_coro_done:
     until pNx = nil;
   end;
 
-  { Evaluate column values into regData..regData+nCol-1, iterating in table
-    storage order.  Three sub-cases per column:
-      * pColumn != nil  → consult aTabColMap; named columns get pList[k],
-                           unnamed ones get the column default (NULL stub).
-      * pList   = nil   → DEFAULT VALUES — every column gets its default.
-      * else            → positional VALUES — pList[i] is the value for
-                           table column i (parser-validated count match).
-    The DEFAULT/missing-column arms factor through sqlite3ExprCodeRunJustOnce
-    when PARSEFLAG_OkConstFactor is on, mirroring insert.c:1413..1418's
-    sqlite3ExprCodeFactorable.  sqlite3ColumnExpr returns the bound DEFAULT /
-    AS expression for the column (or nil for columns without one — those
-    fall through to OP_Null via the constant-factor short-circuit). }
-  { viaCoroutine bytecode-loop framing — port of insert.c:1343..1351.
-    Emit ReleaseRegisters over the destination block, OP_Yield(regYield)
-    as the loop top, and (if IPK column present) pre-load regRowid from
-    the coroutine's IPK slot — the rowid arm then skips the SCopy.
-    Yield drops to addrInsTop+1 on coroutine exhaustion (loop exit). }
+  { insert.c:1321..1352. For a direct coroutine, save the supplied rowid
+    before OP_SoftNull can overwrite its slot. A materialized source can
+    be read separately by the BEFORE trigger and the insertion. }
   if useTempTable then
   begin
-    { Template-4 main loop top — port of insert.c:1322..1333.
-      Rewind srcTab; loop body reads each row via OP_Column srcTab.
-      Per C insert.c:1505..1509, the IPK pre-load only fires when
-      ipkColumn >= 0 (i.e. the IPK is positionally present in the
-      coroutine output / IDLIST), and it reads srcTab column ipkColumn
-      (the IDLIST index of the IPK term), NOT pTab^.iPKey.  divbug.87.034:
-      reading column iPKey unconditionally treated the IDLIST's first
-      value (e.g. b=987) as the rowid when IDLIST didn't name the IPK,
-      surfacing as "UNIQUE constraint failed". }
-    nRows := 1;
     addrInsTop := sqlite3VdbeAddOp1(v, OP_Rewind, srcTab);
     addrCont   := sqlite3VdbeCurrentAddr(v);
-    ipkInSelect := False;
-    if (pColumn = nil) and (pTab^.iPKey >= 0) then
-    begin
-      { No-IDLIST positional path — IPK appears at storage position iPKey
-        in srcTab.  C insert.c:1505..1509 reads it via the same OP_Column. }
-      sqlite3VdbeAddOp3(v, OP_Column, srcTab, i32(pTab^.iPKey), regRowid);
-      ipkInSelect := True;
-    end
-    else if ipkColumn >= 0 then
-    begin
-      { IDLIST names the IPK (or rowid alias) at index ipkColumn. }
-      sqlite3VdbeAddOp3(v, OP_Column, srcTab, ipkColumn, regRowid);
-      ipkInSelect := True;
-    end;
   end
   else if useCoroutine then
   begin
-    nRows := 1;
     sqlite3VdbeReleaseRegisters(pParse, regData, i32(pTab^.nCol), 0, 0);
     addrInsTop := sqlite3VdbeAddOp1(v, OP_Yield, regYield);
     addrCont   := addrInsTop;
-    if pTab^.iPKey >= 0 then
-    begin
-      ipkInSelect := False;
-      if pColumn <> nil then
-      begin
-        k := (aTabColMap + i32(pTab^.iPKey))^;
-        if k <> 0 then
-        begin
-          sqlite3VdbeAddOp2(v, OP_Copy,
-            regFromSelect + (k - 1), regRowid);
-          ipkInSelect := True;
-        end;
-      end
-      else
-      begin
-        sqlite3VdbeAddOp2(v, OP_Copy,
-          regFromSelect + i32(pTab^.iPKey), regRowid);
-        ipkInSelect := True;
-      end;
-    end
-    else if ipkColumn >= 0 then
-    begin
-      { Rowid-alias IDLIST term, no declared IPK — C insert.c:1346..1350.
-        The coroutine streams IDLIST values into regFromSelect in order,
-        so the rowid term lives at regFromSelect + ipkColumn. }
-      sqlite3VdbeAddOp2(v, OP_Copy,
-        regFromSelect + ipkColumn, regRowid);
-      ipkInSelect := True;
-    end;
+    if ipkColumn >= 0 then
+      sqlite3VdbeAddOp2(v, OP_Copy, regFromSelect + ipkColumn, regRowid);
   end;
 
-  { Per-row emission loop.  For single-row / DEFAULT VALUES this runs once
-    with pCurRow = pList.  For compound-SELECT-of-constants (isMulti) this
-    loops over pRowsList[0..nRows-1].  For viaCoroutine this runs once
-    inside the bytecode loop framed above; the column-eval inner loop is
-    skipped (or emits SCopy when regData != regFromSelect) since values
-    arrive via OP_Yield. }
-  for iRow := 0 to nRows - 1 do
+  { Emit the body of the insertion loop. }
   begin
-    if useCoroutine then
-      pCurRow := nil
-    else if isMulti then
-      pCurRow := pRowsList[iRow]
-    else
-      pCurRow := pList;
-
-    if (pCurRow <> nil) and (not useCoroutine) then
-      pListItems := ExprListItems(pCurRow)
-    else
-      pListItems := nil;
+    if pList <> nil then pListItems := ExprListItems(pList)
+    else pListItems := nil;
 
     { Port of insert.c:1361..1437.  Walk pTab columns in storage order.
       iRegStore tracks the destination register; VIRTUAL generated columns
@@ -45091,6 +44812,14 @@ generic_coro_done:
     tmaskBefore := (tmask and TRIGGER_BEFORE) <> 0;
     for i := 0 to i32(pTab^.nCol) - 1 do
     begin
+      if i = i32(pTab^.iPKey) then
+      begin
+        { The record stores NULL in the INTEGER PRIMARY KEY slot.
+          Its value comes from the rowid (insert.c:1367..1374). }
+        sqlite3VdbeAddOp1(v, OP_SoftNull, iRegStore);
+        Inc(iRegStore);
+        Continue;
+      end;
       colFlg := pTab^.aCol[i].colFlags;
       if (colFlg and COLFLAG_NOINSERT) <> 0 then
       begin
@@ -45120,91 +44849,60 @@ generic_coro_done:
         end;
       end;
 
-      if useTempTable then
-      begin
-        { Template-4 column extraction — port of insert.c:1363..1424. }
-        if pColumn <> nil then
-        begin
-          k := (aTabColMap + i)^;
-          if k = 0 then
-            sqlite3ExprCodeFactorable(pParse,
-              sqlite3ColumnExpr(pTab, @pTab^.aCol[i]), iRegStore)
-          else
-            sqlite3VdbeAddOp3(v, OP_Column, srcTab, k - 1, iRegStore);
-        end
-        else
-          sqlite3VdbeAddOp3(v, OP_Column, srcTab, i - nHidden, iRegStore);
-      end
-      else if useCoroutine then
-      begin
-        if pColumn <> nil then
-        begin
-          k := (aTabColMap + i)^;
-          if k = 0 then
-            sqlite3ExprCodeFactorable(pParse,
-              sqlite3ColumnExpr(pTab, @pTab^.aCol[i]), iRegStore)
-          else if regData <> regFromSelect then
-            sqlite3VdbeAddOp2(v, OP_SCopy,
-              regFromSelect + (k - 1), iRegStore);
-        end
-        else if regData <> regFromSelect then
-          sqlite3VdbeAddOp2(v, OP_SCopy,
-            regFromSelect + (i - nHidden), iRegStore);
-      end
-      else if pColumn <> nil then
+      if pColumn <> nil then
       begin
         j := (aTabColMap + i)^;
         if j = 0 then
+        begin
           sqlite3ExprCodeFactorable(pParse,
-            sqlite3ColumnExpr(pTab, @pTab^.aCol[i]), iRegStore)
-        else
-          sqlite3ExprCode(pParse, pListItems[j - 1].pExpr, iRegStore);
+            sqlite3ColumnExpr(pTab, @pTab^.aCol[i]), iRegStore);
+          Inc(iRegStore);
+          Continue;
+        end;
+        k := j - 1;
       end
-      else if pCurRow = nil then
+      else if nColumn = 0 then
+      begin
         sqlite3ExprCodeFactorable(pParse,
-          sqlite3ColumnExpr(pTab, @pTab^.aCol[i]), iRegStore)
+          sqlite3ColumnExpr(pTab, @pTab^.aCol[i]), iRegStore);
+        Inc(iRegStore);
+        Continue;
+      end
       else
-        sqlite3ExprCode(pParse, pListItems[i - nHidden].pExpr, iRegStore);
+        k := i - nHidden;
+
+      if useTempTable then
+        sqlite3VdbeAddOp3(v, OP_Column, srcTab, k, iRegStore)
+      else if useCoroutine then
+      begin
+        if regData <> regFromSelect then
+          sqlite3VdbeAddOp2(v, OP_SCopy, regFromSelect + k, iRegStore);
+      end
+      else
+        sqlite3ExprCode(pParse, pListItems[k].pExpr, iRegStore);
       Inc(iRegStore);
     end;
 
-    { Determine whether the user supplied a value for the IPK alias column
-      (insert.c around 1213..1230).  ipkColumnPresent gates the user-rowid
-      path below; with no IPK alias or no user value, OP_NewRowid auto-picks. }
-    ipkColumnPresent := False;
-    if pTab^.iPKey >= 0 then
-    begin
-      if pColumn <> nil then
-        ipkColumnPresent := (aTabColMap + i32(pTab^.iPKey))^ <> 0
-      else if useCoroutine then
-        ipkColumnPresent := True  { positional via SELECT — IPK column streams. }
-      else
-        ipkColumnPresent := pCurRow <> nil;  { positional VALUES — IPK is
-                                                included.  DEFAULT VALUES
-                                                (pCurRow=nil) → no user value. }
-    end;
-
-    { Per-row endOfLoop label (insert.c:1442).  Trigger jumps and
-      constraint-failure ignoreDest land here; OP_Next / yield-bottom
-      land just past it.  Allocated per Pascal-loop iteration so that
-      one row's BEFORE-trigger abort doesn't skip subsequent rows. }
+    { BEFORE may ignore this row and continue with the next source row. }
     endOfLoop := sqlite3VdbeMakeLabel(pParse);
 
-    { BEFORE / INSTEAD OF trigger fire (insert.c:1442..1499).
-      Build the NEW.* pseudo-table at regCols..regCols+nCol (rowid at
-      regCols, columns at regCols+1..), apply table affinity, then
-      dispatch via sqlite3CodeRowTrigger.  Now fully productive: the
-      trgGetRowTrigger / codeRowTrigger pipeline (trigger.c:1347 / 1231)
-      is wired, so this fires the compiled BEFORE-trigger sub-program
-      end-to-end.  Task 6.28.7. }
-    if (tmask and TRIGGER_BEFORE) <> 0 then
+    { insert.c:1442..1499. NEW.rowid is -1 only for omitted or NULL
+      rowids. Check any supplied value before invoking the trigger. }
+    if tmaskBefore then
     begin
       regCols := sqlite3GetTempRange(pParse, i32(pTab^.nCol) + 1);
-      if pTab^.iPKey < 0 then
+      if ipkColumn < 0 then
         sqlite3VdbeAddOp2(v, OP_Integer, -1, regCols)
       else
       begin
-        sqlite3VdbeAddOp2(v, OP_SCopy, regData + i32(pTab^.iPKey), regCols);
+        Assert(withoutRowid = 0);
+        if useTempTable then
+          sqlite3VdbeAddOp3(v, OP_Column, srcTab, ipkColumn, regCols)
+        else
+        begin
+          Assert(pSelect = nil);
+          sqlite3ExprCode(pParse, pListItems[ipkColumn].pExpr, regCols);
+        end;
         addrIpkBefore := sqlite3VdbeAddOp1(v, OP_NotNull, regCols);
         sqlite3VdbeAddOp2(v, OP_Integer, -1, regCols);
         sqlite3VdbeJumpHere(v, addrIpkBefore);
@@ -45217,7 +44915,9 @@ generic_coro_done:
         sqlite3VdbeAddOp3(v, OP_Copy, regData, regCols + 1,
                           i32(pTab^.nNVCol) - 1);
 
-      if not (isView <> 0) then
+      if (pTab^.tabFlags and TF_HasGenerated) <> 0 then
+        sqlite3ComputeGeneratedColumns(pParse, regCols + 1, pTab);
+      if isView = 0 then
         sqlite3TableAffinity(v, pTab, regCols + 1);
 
       sqlite3CodeRowTrigger(pParse, pTrg, TK_INSERT, nil, TRIGGER_BEFORE,
@@ -45226,81 +44926,48 @@ generic_coro_done:
       sqlite3ReleaseTempRange(pParse, regCols, i32(pTab^.nCol) + 1);
     end;
 
-    { Rowid emission (insert.c:1488..1531).  See banner above the
-      single-row implementation for the (a)/(b)/(c) breakdown.
-
-      Virtual-table arm (insert.c:1502..1537): emit OP_Null at regIns to
-      mark argv[0] as "no row to delete" for the OP_VUpdate, then honour any
-      user-supplied rowid/docid alias (ipkColumn>=0) by loading it into
-      regRowid (argv[1]); a NULL value is left unset so the module allocates
-      one. }
-    if isVirtual then
+    { insert.c:1501..1542. Evaluate a single VALUES rowid again after
+      BEFORE. SELECT and multi-row VALUES reuse the source row. }
+    if isView = 0 then
     begin
-      { Virtual-table arm (insert.c:1502..1537).  First mark argv[0]
-        (regIns) NULL to tell OP_VUpdate there is no row to delete.  Then,
-        when the user named a rowid/docid alias in the IDLIST (ipkColumn>=0),
-        load that value into regRowid so the vtab receives an explicit
-        rowid; a NULL value is left in place so the module allocates one.
-        A vtab uses OP_IsNull (not OP_NewRowid) to skip OP_MustBeInt when
-        the supplied rowid is NULL — see insert.c:1531..1534. }
-      sqlite3VdbeAddOp2(v, OP_Null, 0, regIns);
+      if isVirtual then
+        sqlite3VdbeAddOp2(v, OP_Null, 0, regIns);
       if ipkColumn >= 0 then
       begin
         if useTempTable then
           sqlite3VdbeAddOp3(v, OP_Column, srcTab, ipkColumn, regRowid)
-        else if useCoroutine then
+        else if not useCoroutine then
         begin
-          { Rowid already copied into regRowid in the coroutine arm. }
-        end
-        else
-          sqlite3ExprCode(pParse, pListItems[ipkColumn].pExpr, regRowid);
-        { addr1+2: skip the following OP_MustBeInt when regRowid is NULL. }
-        sqlite3VdbeAddOp2(v, OP_IsNull, regRowid,
-          sqlite3VdbeCurrentAddr(v) + 2);
-        sqlite3VdbeAddOp1(v, OP_MustBeInt, regRowid);
-      end
-      else
-        sqlite3VdbeAddOp2(v, OP_Null, 0, regRowid);
-    end
-    else if not (isView <> 0) then
-    begin
-      if (pTab^.iPKey >= 0) and ipkColumnPresent then
-      begin
-        if not (useCoroutine and ipkInSelect) then
-          sqlite3VdbeAddOp2(v, OP_SCopy, regData + i32(pTab^.iPKey), regRowid);
-        addrIpkNotNull := sqlite3VdbeAddOp1(v, OP_NotNull, regRowid);
-        sqlite3VdbeAddOp3(v, OP_NewRowid, iDataCur, regRowid, regAutoinc);
-        sqlite3VdbeJumpHere(v, addrIpkNotNull);
-        sqlite3VdbeAddOp1(v, OP_MustBeInt, regRowid);
-      end
-      else if ipkColumn >= 0 then
-      begin
-        { Rowid alias named in IDLIST (rowid/_rowid_/oid) — whether or not the
-          table has a declared INTEGER PRIMARY KEY.  C insert.c:1506..1535
-          treats both cases identically once ipkColumn>=0: load the
-          user-supplied rowid term, fall back to OP_NewRowid when NULL.
-          Previously the iPKey>=0 + rowid-alias case fell through to the
-          default OP_NewRowid arm (auto-rowid=1), losing the user value. }
-        if useTempTable then
-          sqlite3VdbeAddOp3(v, OP_Column, srcTab, ipkColumn, regRowid)
-        else if useCoroutine then
+          if (pListItems[ipkColumn].pExpr^.op = TK_NULL) and not isVirtual then
+          begin
+            sqlite3VdbeAddOp3(v, OP_NewRowid, iDataCur, regRowid, regAutoinc);
+            appendFlag := 1;
+          end
+          else
+            sqlite3ExprCode(pParse, pListItems[ipkColumn].pExpr, regRowid);
+        end;
+
+        if appendFlag = 0 then
         begin
-          { Rowid already copied into regRowid in the coroutine arm. }
-        end
-        else
-          sqlite3ExprCode(pParse, pListItems[ipkColumn].pExpr, regRowid);
-        addrIpkNotNull := sqlite3VdbeAddOp1(v, OP_NotNull, regRowid);
-        sqlite3VdbeAddOp3(v, OP_NewRowid, iDataCur, regRowid, regAutoinc);
-        sqlite3VdbeJumpHere(v, addrIpkNotNull);
-        sqlite3VdbeAddOp1(v, OP_MustBeInt, regRowid);
+          if not isVirtual then
+          begin
+            addrIpkNotNull := sqlite3VdbeAddOp1(v, OP_NotNull, regRowid);
+            sqlite3VdbeAddOp3(v, OP_NewRowid, iDataCur, regRowid, regAutoinc);
+            sqlite3VdbeJumpHere(v, addrIpkNotNull);
+          end
+          else
+            sqlite3VdbeAddOp2(v, OP_IsNull, regRowid,
+              sqlite3VdbeCurrentAddr(v) + 2);
+          sqlite3VdbeAddOp1(v, OP_MustBeInt, regRowid);
+        end;
       end
-      else if withoutRowid <> 0 then
+      else if isVirtual or (withoutRowid <> 0) then
         sqlite3VdbeAddOp2(v, OP_Null, 0, regRowid)
       else
+      begin
         sqlite3VdbeAddOp3(v, OP_NewRowid, iDataCur, regRowid, regAutoinc);
-
-      if pTab^.iPKey >= 0 then
-        sqlite3VdbeAddOp2(v, OP_Null, 0, regData + i32(pTab^.iPKey));
+        appendFlag := 1;
+      end;
     end;
 
     { autoIncStep — port of insert.c:521 + call site at insert.c:1542.
@@ -45338,27 +45005,13 @@ generic_coro_done:
     else if not (isView <> 0) then
     begin
       bMayReplace := False;
-      { C insert.c:1570 passes ipkColumn>=0 as pkChng.  ipkColumn is set
-        for a declared IPK named in the IDLIST/positional, or for a rowid
-        alias named in the IDLIST. }
-      if ((pTab^.iPKey >= 0) and ipkColumnPresent) or (ipkColumn >= 0) then
-        pkChng := 1
-      else
-        pkChng := 0;
-      { appendFlag (C) is set only in the auto-NewRowid branches; a
-        user-supplied rowid (declared IPK present, or rowid alias) leaves
-        it 0 so appendBias stays 0. }
-      if ((pTab^.iPKey >= 0) and ipkColumnPresent) or (ipkColumn >= 0) then
-        appendBias := 0
-      else
-        appendBias := 1;
       sqlite3GenerateConstraintChecks(pParse, pTab, aRegIdx, iDataCur, iIdxCur,
-        regIns, 0, pkChng, u8(onError), endOfLoop,
+        regIns, 0, ord(ipkColumn >= 0), u8(onError), endOfLoop,
         @bMayReplace, nil, pUpsert);
       if (db^.flags and SQLITE_ForeignKeys) <> 0 then
         sqlite3FkCheck(pParse, pTab, 0, regIns, nil, 0);
       sqlite3CompleteInsertion(pParse, pTab, iDataCur, iIdxCur, regIns,
-        aRegIdx, 0, appendBias, ord(not bMayReplace));
+        aRegIdx, 0, appendFlag, ord(not bMayReplace));
     end;
 
     if regRowCount <> 0 then
@@ -45366,8 +45019,7 @@ generic_coro_done:
 
     { AFTER trigger fire (insert.c:1604..1608).  Base register layout:
       reg = regData-2-nCol → NEW base = reg + nCol+1 = regRowid, with
-      rowid at regRowid and columns at regRowid+1..regRowid+nCol.
-      Same dead-code-today caveat as BEFORE; structurally faithful to C. }
+      rowid at regRowid and columns at regRowid+1..regRowid+nCol. }
     if pTrg <> nil then
       sqlite3CodeRowTrigger(pParse, pTrg, TK_INSERT, nil, TRIGGER_AFTER,
         pTab, regData - 2 - i32(pTab^.nCol), onError, endOfLoop);
@@ -46264,6 +45916,9 @@ begin
       sqlite3VdbeChangeP5(v, SQLITE_NOTNULL);
     end;
 
+    { insert.c:2295. As for the index check below, the oracle enables
+      SQLITE_ENABLE_EXPLAIN_COMMENTS ("uniqueness check for ROWID"). }
+    sqlite3VdbeAddOp0(v, OP_Noop);
     sqlite3VdbeVerifyAbortable(v, onError);
     sqlite3VdbeAddOp3(v, OP_NotExists, iDataCur, addrRowidOk, regNewData);
 

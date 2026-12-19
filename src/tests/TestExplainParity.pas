@@ -89,7 +89,7 @@ var
 { -------------------------------------------------------------------------- }
 
 const
-  N_CORPUS = 983 + 3 + 4 + 15 + 21 + 2;
+  N_CORPUS = 983 + 3 + 4 + 15 + 21 + 2 + 2;
 
 var
   CORPUS: array[0..N_CORPUS - 1] of TCorpusRow;
@@ -1229,6 +1229,11 @@ begin
     OP_Explain, including the aggregate found only in ORDER BY. }
   Add(i, 'count DISTINCT index', 'SELECT count(DISTINCT b) FROM t WHERE rowid<=6;'); Inc(i);
   Add(i, 'ORDER BY aggregate index', 'SELECT count(*) FROM t ORDER BY group_concat(c ORDER BY c);'); Inc(i);
+
+  { insert.c:1506..1542,2295. Both inputs check rowid uniqueness.
+    A literal NULL takes the direct OP_NewRowid path. }
+  Add(i, 'explicit INSERT rowid', 'INSERT INTO t(rowid,a,b,c) VALUES(-42.0,1,2,3);'); Inc(i);
+  Add(i, 'NULL INSERT rowid', 'INSERT INTO t(oid,a,b,c) VALUES(NULL,1,2,3);'); Inc(i);
 
   if i <> N_CORPUS then begin
     WriteLn('FATAL: corpus row count mismatch: filled=', i, ' decl=', N_CORPUS);
