@@ -709,6 +709,8 @@ regressions without human triage.
 - [X] **9.4.divbug.15** `no such function` not raised at prepare
 - [X] **9.4.divbug.16** `affinity3.test` segfault
 - [X] **9.4.divbug.17** Subquery-nested aggregate evaluated row-wise
+  - [X] **9.4.divbug.17.a** `sqlite3ReferencesSrcList` excludes only the cursors introduced by each argument subquery. Correlated columns in any compound arm, aggregate ORDER BY or FILTER bind to the nearest enclosing source (expr.c:7088–7212, resolve.c:1307–1352). TestGroupOrder covers SELECT and INSERT. TestUpdateCorrelated checks that a target-only aggregate leaves UPDATE rows unchanged.
+  - [ ] **9.4.divbug.17.b** EXPLAIN still differs for a scalar compound and a final positional ORDER BY. With `q(g,x)`, `t(y)` and `saved(v)`, `SELECT (SELECT q.x AS c UNION SELECT y FROM t ORDER BY c) FROM q` emits 72 opcodes vs 78 in C. `INSERT INTO saved SELECT (SELECT sum((SELECT q.x)) FROM t) FROM q ORDER BY 1` emits 43 vs 56 (select.c:8198, 8420–8421). Both differences reproduce at 99a47d7.
 - [X] **9.4.divbug.18** WITHOUT ROWID vtab `xUpdate`
 - [X] **9.4.divbug.19** `autoindex5.test` passes 8/8 on fcc4d3c, including 1.1 and 3.0. See **9.4.port.coroutine-from**.
 - [X] **9.4.divbug.20** BETWEEN-on-indexed-column planner

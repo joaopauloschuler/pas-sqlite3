@@ -291,6 +291,41 @@ begin
               'SELECT a,b FROM t8 UNION SELECT c,d FROM t9 ORDER BY t9.c,t9.a',
               '2nd ORDER BY term does not match any column in the result set');
 
+  { 9.4.divbug.17.a — sqlite3ReferencesSrcList (expr.c:7106..7212).
+    The argument's own cursors are local, but its correlated columns
+    determine which enclosing SELECT collects the aggregate. }
+  RjExpect(db, 'T55 scalar argument with its own FROM reads the outer column',
+           'SELECT (SELECT sum((SELECT g.val FROM dst))) FROM g',
+           '133', failures);
+  RjExpect(db, 'T56 reused alias binds each column at its nearest source',
+           'SELECT (SELECT sum((SELECT z.val+z.v FROM dst z)) FROM dst z) FROM g z',
+           '148', failures);
+  RjExpect(db, 'T57 a local table shadows the outer table',
+           'SELECT (SELECT sum((SELECT g.val FROM g)) FROM dst) FROM g',
+           '2;2;2;2;2', failures);
+  RjExpect(db, 'T58 a nearer reference in a different arm takes precedence',
+           'SELECT (SELECT (SELECT sum((SELECT d.v FROM dst UNION ' +
+           'SELECT g.val FROM dst ORDER BY 1))) FROM dst d) FROM g',
+           '2;4;8;8;8', failures);
+  RjExpect(db, 'T59 aggregate ORDER BY references the outer SELECT',
+           'SELECT (SELECT sum(1 ORDER BY (SELECT g.val FROM dst)) FROM dst) FROM g',
+           '5', failures);
+  RjExpect(db, 'T60 FILTER references an intermediate SELECT',
+           'SELECT (SELECT (SELECT sum(1) FILTER(WHERE ' +
+           '(SELECT g.val>d.v FROM dst))) FROM dst d) FROM g',
+           'NULL;NULL;2;2;2', failures);
+  ExpectError('T61 two nested aggregates belong to the same SELECT',
+              'SELECT (SELECT max((SELECT sum((SELECT g.val FROM dst)))) FROM dst) FROM g',
+              'misuse of aggregate: sum()');
+  RjRunDdl(db, 'CREATE TABLE saved(v)');
+  RjRunDdl(db, 'INSERT INTO saved SELECT (SELECT sum((SELECT g.val AS c ' +
+               'UNION SELECT v FROM dst ORDER BY c)) FROM dst) FROM g ORDER BY 1');
+  RjExpect(db, 'T62 INSERT receives one result from the compound argument',
+           'SELECT v FROM saved', '12', failures);
+  RjExpect(db, 'T63 aggregate to the left of IN stays in the enclosing SELECT',
+           'SELECT (SELECT sum((SELECT g.val FROM dst)) IN (SELECT 133)) FROM g',
+           '1', failures);
+
   sqlite3_close(db);
 
   if failures = 0 then begin

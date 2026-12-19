@@ -194,6 +194,8 @@ begin
   OracleRun(db, 'INSERT INTO w VALUES(5)');
   CheckPrepareError('UPDATE u AS z SET v=(SELECT sum(z.v) FROM w AS z)',
                     'misuse of aggregate: sum()');
+  CheckPrepareError('UPDATE u AS z SET v=(SELECT sum((SELECT z.v FROM w z)) FROM w AS z)',
+                    'misuse of aggregate: sum()');
   CheckPrepareError('UPDATE u AS z SET v=(SELECT (SELECT sum(z.v) FROM w AS z) FROM d q)',
                     'misuse of aggregate: sum()');
   CheckRows('A different qualifier at an intervening level cannot own the aggregate',

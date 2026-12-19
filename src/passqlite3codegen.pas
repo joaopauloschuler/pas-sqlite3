@@ -10645,6 +10645,117 @@ begin
          or (pSel^.pGroupBy <> nil) or selectListHasAggregate(pParse, pSel);
 end;
 
+{ expr.c:7088..7212 — sqlite3ReferencesSrcList. While walking an
+  aggregate argument, ignore the cursors introduced by its own SELECTs.
+  A correlated column in the same arm still counts. }
+type
+  PRefSrcList = ^TRefSrcList;
+  TRefSrcList = record
+    db: PTsqlite3;
+    pRef: PSrcList;
+    nExclude: i64;
+    aiExclude: Pi32;
+  end;
+
+function selectRefEnter(pWalker: PWalker; pSelect: PSelect): i32; cdecl;
+var
+  p: PRefSrcList;
+  pSrc: PSrcList;
+  i, j: i64;
+  piNew: Pi32;
+begin
+  p := PRefSrcList(pWalker^.u.ptr);
+  pSrc := pSelect^.pSrc;
+  if (pSrc = nil) or (pSrc^.nSrc = 0) then Exit(WRC_Continue);
+  j := p^.nExclude;
+  Inc(p^.nExclude, pSrc^.nSrc);
+  piNew := sqlite3DbRealloc(p^.db, p^.aiExclude, p^.nExclude * SizeOf(i32));
+  if piNew = nil then
+  begin
+    p^.nExclude := 0;
+    Exit(WRC_Abort);
+  end;
+  p^.aiExclude := piNew;
+  for i := 0 to pSrc^.nSrc - 1 do
+  begin
+    p^.aiExclude[j] := SrcListItems(pSrc)[i].iCursor;
+    Inc(j);
+  end;
+  Result := WRC_Continue;
+end;
+
+procedure selectRefLeave(pWalker: PWalker; pSelect: PSelect); cdecl;
+var
+  p: PRefSrcList;
+  pSrc: PSrcList;
+begin
+  p := PRefSrcList(pWalker^.u.ptr);
+  pSrc := pSelect^.pSrc;
+  if (p^.nExclude <> 0) and (pSrc <> nil) then
+  begin
+    AssertH(p^.nExclude >= pSrc^.nSrc, 'selectRefLeave: nExclude');
+    Dec(p^.nExclude, pSrc^.nSrc);
+  end;
+end;
+
+function exprRefToSrcList(pWalker: PWalker; pExpr: PExpr): i32; cdecl;
+var
+  i: i32;
+  p: PRefSrcList;
+  pSrc: PSrcList;
+begin
+  Result := WRC_Continue;
+  if (pExpr^.op <> TK_COLUMN) and (pExpr^.op <> TK_AGG_COLUMN) then Exit;
+  p := PRefSrcList(pWalker^.u.ptr);
+  pSrc := p^.pRef;
+  if pSrc <> nil then
+    for i := 0 to pSrc^.nSrc - 1 do
+      if pExpr^.iTable = SrcListItems(pSrc)[i].iCursor then
+      begin
+        pWalker^.eCode := pWalker^.eCode or 1;
+        Exit;
+      end;
+  for i := 0 to p^.nExclude - 1 do
+    if p^.aiExclude[i] = pExpr^.iTable then Exit;
+  pWalker^.eCode := pWalker^.eCode or 2;
+end;
+
+{ 1 if pSrcList is referenced, 0 to continue outwards, -1 if all
+  references are local to subqueries of the arguments or absent. }
+function sqlite3ReferencesSrcList(pParse: PParse; pExpr: PExpr;
+  pSrcList: PSrcList): i32;
+var
+  w: TWalker;
+  x: TRefSrcList;
+begin
+  AssertH(pParse^.db <> nil, 'sqlite3ReferencesSrcList: db');
+  FillChar(w, SizeOf(w), 0);
+  FillChar(x, SizeOf(x), 0);
+  w.xExprCallback := @exprRefToSrcList;
+  w.xSelectCallback := @selectRefEnter;
+  w.xSelectCallback2 := @selectRefLeave;
+  w.u.ptr := @x;
+  x.db := pParse^.db;
+  x.pRef := pSrcList;
+  { The Pascal resolver marks TK_AGG_FUNCTION after finding its owner. }
+  AssertH((pExpr^.op = TK_FUNCTION) or (pExpr^.op = TK_AGG_FUNCTION),
+          'sqlite3ReferencesSrcList: aggregate');
+  AssertH(ExprUseXList(pExpr), 'sqlite3ReferencesSrcList: args');
+  sqlite3WalkExprList(@w, pExpr^.x.pList);
+  if pExpr^.pLeft <> nil then
+  begin
+    AssertH((pExpr^.pLeft^.op = TK_ORDER) and ExprUseXList(pExpr^.pLeft)
+            and (pExpr^.pLeft^.x.pList <> nil), 'sqlite3ReferencesSrcList: ORDER');
+    sqlite3WalkExprList(@w, pExpr^.pLeft^.x.pList);
+  end;
+  if ExprHasProperty(pExpr, EP_WinFunc) and (pExpr^.y.pWin <> nil) then
+    sqlite3WalkExpr(@w, pExpr^.y.pWin^.pFilter);
+  if x.aiExclude <> nil then sqlite3DbNNFreeNN(x.db, x.aiExclude);
+  if (w.eCode and 1) <> 0 then Exit(1);
+  if w.eCode <> 0 then Exit(0);
+  Result := -1;
+end;
+
 procedure markAggregateInExprList(pParse: PParse; pList: PExprList); forward;
 
 procedure sqlite3ResolveSelectNames(pParse: PParse; p: PSelect;
@@ -11406,455 +11517,9 @@ var
     end;
   end;
 
-  function ExprListRefsOuterCursor(pList: PExprList;
-                                   pOuterSrc: PSrcList): Boolean; forward;
-
-  function ExprRefsOuterCursor(pW: PExpr; pOuterSrc: PSrcList): Boolean;
-  var k_: i32; pSubW: PSelect;
-  begin
-    Result := False;
-    if pW = nil then Exit;
-    if (pW^.op = TK_COLUMN) and CursorInSrcList(pOuterSrc, pW^.iTable) then
-    begin Result := True; Exit; end;
-    if ExprHasProperty(pW, EP_TokenOnly or EP_Leaf) then Exit;
-    if ExprRefsOuterCursor(pW^.pLeft,  pOuterSrc) then begin Result := True; Exit; end;
-    if ExprRefsOuterCursor(pW^.pRight, pOuterSrc) then begin Result := True; Exit; end;
-    if (pW^.flags and EP_xIsSelect) = 0 then
-    begin
-      if pW^.x.pList <> nil then
-        for k_ := 0 to pW^.x.pList^.nExpr - 1 do
-          if ExprRefsOuterCursor(ExprListItems(pW^.x.pList)[k_].pExpr,
-                                 pOuterSrc) then
-          begin Result := True; Exit; end;
-    end
-    else
-    begin
-      pSubW := pW^.x.pSelect;
-      while pSubW <> nil do
-      begin
-        if ExprListRefsOuterCursor(pSubW^.pEList,   pOuterSrc) then Exit(True);
-        if ExprRefsOuterCursor    (pSubW^.pWhere,   pOuterSrc) then Exit(True);
-        if ExprRefsOuterCursor    (pSubW^.pHaving,  pOuterSrc) then Exit(True);
-        if ExprListRefsOuterCursor(pSubW^.pGroupBy, pOuterSrc) then Exit(True);
-        if ExprListRefsOuterCursor(pSubW^.pOrderBy, pOuterSrc) then Exit(True);
-        pSubW := pSubW^.pPrior;
-      end;
-    end;
-  end;
-
-  function ExprListRefsOuterCursor(pList: PExprList;
-                                   pOuterSrc: PSrcList): Boolean;
-  var k_: i32;
-  begin
-    Result := False;
-    if pList = nil then Exit;
-    for k_ := 0 to pList^.nExpr - 1 do
-      if ExprRefsOuterCursor(ExprListItems(pList)[k_].pExpr, pOuterSrc) then
-      begin Result := True; Exit; end;
-  end;
-
-  { 9.4.divbug.17 — nested-aggregate outward binding.  Mirrors the
-    resolve.c:1337..1352 `pNC2` loop: an aggregate function call that
-    appears textually inside a subquery but whose arguments only
-    reference tables of an *outer* query belongs to that outer query's
-    aggregate context, not the subquery's.  The Pas resolver is a
-    per-Select walk with no NameContext chain, so we detect the case
-    explicitly here: after the inner SELECT has been resolved, any
-    aggregate TK_FUNCTION whose argument list references an outer
-    cursor (and no inner cursor) is rewritten to TK_AGG_FUNCTION with
-    op2 = 1 (the nesting depth) and the outer SELECT is flagged
-    SF_Aggregate.  analyzeAggregate then binds it to the outer AggInfo
-    when its walker descends to walkerDepth = op2. }
-
-  function ExprArgRefsOuterCursor(pX: PExpr; pOuterSrc: PSrcList): Boolean; forward;
-
-  function ExprListArgRefsOuterCursor(pList: PExprList;
-    pOuterSrc: PSrcList): Boolean;
-  var i: i32;
-  begin
-    Result := False;
-    if pList = nil then Exit;
-    for i := 0 to pList^.nExpr - 1 do
-      if ExprArgRefsOuterCursor(ExprListItems(pList)[i].pExpr,
-                                pOuterSrc) then
-      begin Result := True; Exit; end;
-  end;
-
-  { True iff pX's subtree contains a TK_COLUMN/TK_AGG_COLUMN bound to a
-    cursor in pOuterSrc.  Recurses into nested subqueries' clauses too
-    (so a doubly-nested reference is still seen).  TK_AGG_FUNCTION
-    nodes already bound elsewhere are skipped. }
-  function ExprArgRefsOuterCursor(pX: PExpr; pOuterSrc: PSrcList): Boolean;
-  var
-    j:    i32;
-    base: PSrcItem;
-    pIt:  PSrcItem;
-  begin
-    Result := False;
-    if (pX = nil) or (pOuterSrc = nil) then Exit;
-    if (pX^.op = TK_COLUMN) or (pX^.op = TK_AGG_COLUMN) then
-    begin
-      base := SrcListItems(pOuterSrc);
-      for j := 0 to pOuterSrc^.nSrc - 1 do
-      begin
-        pIt := PSrcItem(PByte(base) + j * SizeOf(TSrcItem));
-        if pX^.iTable = pIt^.iCursor then begin Result := True; Exit; end;
-      end;
-      Exit;
-    end;
-    if ExprHasProperty(pX, EP_TokenOnly or EP_Leaf) then Exit;
-    if ExprArgRefsOuterCursor(pX^.pLeft,  pOuterSrc) then begin Result := True; Exit; end;
-    if ExprArgRefsOuterCursor(pX^.pRight, pOuterSrc) then begin Result := True; Exit; end;
-    if (pX^.flags and EP_xIsSelect) = 0 then
-    begin
-      if pX^.x.pList <> nil then
-        for j := 0 to pX^.x.pList^.nExpr - 1 do
-          if ExprArgRefsOuterCursor(ExprListItems(pX^.x.pList)[j].pExpr,
-                                    pOuterSrc) then
-          begin Result := True; Exit; end;
-    end
-    { randexpr1 regression (commit 07b8678 over-reach): do NOT descend into a
-      nested expression-subquery (pX^.x.pSelect) when deciding whether THIS
-      aggregate's arguments reference the outer SrcList.  This mirrors C's
-      sqlite3ReferencesSrcList / exprRefToSrcList (expr.c:6529..6560): a
-      correlated TK_COLUMN that lives inside a nested sub-SELECT of the
-      aggregate's argument is an "inside reference" (exprRefToSrcList sets
-      eCode bit 0x02 via the aiCursor[] sub-select cursor list, NOT bit 0x01
-      "out-of-scope SrcList reference").  Such a column belongs to the nested
-      subquery's own resolution, so it must not promote the enclosing
-      aggregate to the outer query.  Descending here wrongly treated e.g.
-        avg(coalesce((SELECT max(a) FROM t1 WHERE a NOT IN (b, ... t1.f ...)),e))
-      as referencing the outer t1 cursor (because the deep t1.f is correlated
-      to the outer), promoting avg() into the outer non-aggregate query and
-      raising a bogus "misuse of aggregate". }
-    ;
-  end;
-
-  { Walk pX looking for aggregate-function TK_FUNCTION nodes that, per
-    resolve.c:1337..1352 / sqlite3ReferencesSrcList, belong to the
-    outer SELECT: their arguments reference an outer cursor and do NOT
-    reference any inner cursor.  (If they reference the inner SrcList,
-    sqlite3ReferencesSrcList returns 1 — bit 0x01 — and the aggregate
-    stays bound to the inner query, so we must leave it alone.)
-    Rewrite each qualifying node to TK_AGG_FUNCTION/op2=1 and set
-    bFound. }
-
-  { Faithful port of sqlite3ReferencesSrcList's 0x01-bit (expr.c:7143
-    exprRefToSrcList + 7106 selectRefEnter/Leave): TRUE iff some
-    TK_COLUMN/TK_AGG_COLUMN anywhere in pX's subtree — INCLUDING inside
-    nested expression-subqueries — references a cursor in pRef, where
-    cursors belonging to a nested subquery's own FROM clause are
-    excluded from the search while inside that subquery.
-
-    ExprArgRefsOuterCursor above deliberately does NOT descend into
-    nested expression-subqueries (randexpr1 over-reach guard).  That is
-    correct for the 0x02 "out-of-scope outer" bit, but it MISSES a
-    correlated reference back to pRef that lives inside such a subquery,
-    e.g. sum(x+(SELECT y)) over FROM bb: the inner (SELECT y) references
-    bb, so C keeps sum bound to the bb subquery.  This helper supplies
-    exactly that 0x01 detection so refInner is computed faithfully. }
-  function ExprRefsSrcListThruSubq(pX: PExpr; pRef: PSrcList): Boolean; forward;
-
-  function SelectRefsSrcListThruSubq(pSel: PSelect; pRef: PSrcList): Boolean;
-  var
-    j: i32;
-  begin
-    Result := False;
-    if (pSel = nil) or (pRef = nil) then Exit;
-    { selectRefEnter (expr.c:7106) would add this subquery's own FROM
-      cursors to the exclude set; we do not need an explicit exclude list
-      because a sub-FROM cursor carries a different iCursor than any pRef
-      cursor, so it simply never matches pRef in the walk below.
-      Walk the subquery's expression children looking for pRef refs. }
-    if pSel^.pEList <> nil then
-      for j := 0 to pSel^.pEList^.nExpr - 1 do
-        if ExprRefsSrcListThruSubq(ExprListItems(pSel^.pEList)[j].pExpr, pRef) then
-        begin Result := True; Exit; end;
-    if ExprRefsSrcListThruSubq(pSel^.pWhere,  pRef) then begin Result := True; Exit; end;
-    if ExprRefsSrcListThruSubq(pSel^.pHaving, pRef) then begin Result := True; Exit; end;
-    if pSel^.pGroupBy <> nil then
-      for j := 0 to pSel^.pGroupBy^.nExpr - 1 do
-        if ExprRefsSrcListThruSubq(ExprListItems(pSel^.pGroupBy)[j].pExpr, pRef) then
-        begin Result := True; Exit; end;
-    if pSel^.pOrderBy <> nil then
-      for j := 0 to pSel^.pOrderBy^.nExpr - 1 do
-        if ExprRefsSrcListThruSubq(ExprListItems(pSel^.pOrderBy)[j].pExpr, pRef) then
-        begin Result := True; Exit; end;
-  end;
-
-  function ExprRefsSrcListThruSubq(pX: PExpr; pRef: PSrcList): Boolean;
-  var
-    j: i32;
-    base, pIt: PSrcItem;
-    pArm: PSelect;
-  begin
-    Result := False;
-    if (pX = nil) or (pRef = nil) then Exit;
-    if (pX^.op = TK_COLUMN) or (pX^.op = TK_AGG_COLUMN) then
-    begin
-      base := SrcListItems(pRef);
-      for j := 0 to pRef^.nSrc - 1 do
-      begin
-        pIt := PSrcItem(PByte(base) + j * SizeOf(TSrcItem));
-        if pX^.iTable = pIt^.iCursor then begin Result := True; Exit; end;
-      end;
-      Exit;
-    end;
-    if ExprHasProperty(pX, EP_TokenOnly or EP_Leaf) then Exit;
-    if ExprRefsSrcListThruSubq(pX^.pLeft,  pRef) then begin Result := True; Exit; end;
-    if ExprRefsSrcListThruSubq(pX^.pRight, pRef) then begin Result := True; Exit; end;
-    if (pX^.flags and EP_xIsSelect) <> 0 then
-    begin
-      { Any arm can bind the aggregate to the current level. }
-      pArm := pX^.x.pSelect;
-      while pArm <> nil do
-      begin
-        if SelectRefsSrcListThruSubq(pArm, pRef) then Exit(True);
-        pArm := pArm^.pPrior;
-      end;
-    end
-    else if pX^.x.pList <> nil then
-      for j := 0 to pX^.x.pList^.nExpr - 1 do
-        if ExprRefsSrcListThruSubq(ExprListItems(pX^.x.pList)[j].pExpr, pRef) then
-        begin Result := True; Exit; end;
-  end;
-
-  function ExprListRefsSrcListThruSubq(pList: PExprList; pRef: PSrcList): Boolean;
-  var i: i32;
-  begin
-    Result := False;
-    if pList = nil then Exit;
-    for i := 0 to pList^.nExpr - 1 do
-      if ExprRefsSrcListThruSubq(ExprListItems(pList)[i].pExpr, pRef) then
-      begin Result := True; Exit; end;
-  end;
-
-  { Like ExprRefsSrcListThruSubq but only descends into nested expression-
-    subqueries that have NO FROM clause of their own (a bare `(SELECT <expr>)`).
-    A FROM-less subquery cannot rebind a column, so a TK_COLUMN/TK_AGG_COLUMN
-    inside it that hits pRef is a genuine reference to pRef.  Used to decide
-    refOuter for an aggregate whose argument carries such a correlated bare
-    subquery (rowvalue-30.2) without over-reaching into subqueries that own a
-    FROM (rowvalue-30.3). }
-  function ExprRefsSrcListThruFromlessSubq(pX: PExpr; pRef: PSrcList): Boolean;
-  var
-    j: i32;
-    base, pIt: PSrcItem;
-    pSel: PSelect;
-  begin
-    Result := False;
-    if (pX = nil) or (pRef = nil) then Exit;
-    if (pX^.op = TK_COLUMN) or (pX^.op = TK_AGG_COLUMN) then
-    begin
-      base := SrcListItems(pRef);
-      for j := 0 to pRef^.nSrc - 1 do
-      begin
-        pIt := PSrcItem(PByte(base) + j * SizeOf(TSrcItem));
-        if pX^.iTable = pIt^.iCursor then begin Result := True; Exit; end;
-      end;
-      Exit;
-    end;
-    if ExprHasProperty(pX, EP_TokenOnly or EP_Leaf) then Exit;
-    if ExprRefsSrcListThruFromlessSubq(pX^.pLeft,  pRef) then
-    begin Result := True; Exit; end;
-    if ExprRefsSrcListThruFromlessSubq(pX^.pRight, pRef) then
-    begin Result := True; Exit; end;
-    if (pX^.flags and EP_xIsSelect) <> 0 then
-    begin
-      { sqlite3ReferencesSrcList walks every arm of a compound SELECT.
-        No cursors need excluding when all arms are FROM-less (window1-63.3).
-        Keep the existing guard for compounds with local sources (rowvalue-30.3). }
-      pSel := pX^.x.pSelect;
-      while pSel <> nil do
-      begin
-        if (pSel^.pSrc <> nil) and (pSel^.pSrc^.nSrc > 0) then Exit;
-        pSel := pSel^.pPrior;
-      end;
-      pSel := pX^.x.pSelect;
-      while pSel <> nil do
-      begin
-        if pSel^.pEList <> nil then
-          for j := 0 to pSel^.pEList^.nExpr - 1 do
-            if ExprRefsSrcListThruFromlessSubq(
-                 ExprListItems(pSel^.pEList)[j].pExpr, pRef) then
-            begin Result := True; Exit; end;
-        if ExprRefsSrcListThruFromlessSubq(pSel^.pWhere, pRef) then
-        begin Result := True; Exit; end;
-        if ExprRefsSrcListThruFromlessSubq(pSel^.pHaving, pRef) then
-        begin Result := True; Exit; end;
-        pSel := pSel^.pPrior;
-      end;
-    end
-    else if pX^.x.pList <> nil then
-      for j := 0 to pX^.x.pList^.nExpr - 1 do
-        if ExprRefsSrcListThruFromlessSubq(
-             ExprListItems(pX^.x.pList)[j].pExpr, pRef) then
-        begin Result := True; Exit; end;
-  end;
-
-  function ExprListRefsSrcListThruFromlessSubq(pList: PExprList;
-    pRef: PSrcList): Boolean;
-  var i: i32;
-  begin
-    Result := False;
-    if pList = nil then Exit;
-    for i := 0 to pList^.nExpr - 1 do
-      if ExprRefsSrcListThruFromlessSubq(ExprListItems(pList)[i].pExpr,
-                                         pRef) then
-      begin Result := True; Exit; end;
-  end;
-
-  { Forward — FindNestedAggToOuter descends a window function's PARTITION BY /
-    ORDER BY clauses via this list helper, which is defined just below it. }
-  procedure FindNestedAggListToOuter(pList: PExprList; pOuterSrc: PSrcList;
-    pInnerSrc: PSrcList; var bFound: Boolean); forward;
-
-  procedure FindNestedAggToOuter(pX: PExpr; pOuterSrc: PSrcList;
-    pInnerSrc: PSrcList; var bFound: Boolean);
-  var
-    pDef: PTFuncDef;
-    n:    i32;
-    j:    i32;
-    isAgg: Boolean;
-    refOuter, refInner: Boolean;
-  begin
-    if pX = nil then Exit;
-    if ExprHasProperty(pX, EP_TokenOnly or EP_Leaf) then Exit;
-    if ((pX^.op = TK_FUNCTION) or (pX^.op = TK_AGG_FUNCTION))
-       and (pX^.u.zToken <> nil)
-       and ((pX^.flags and EP_xIsSelect) = 0) then
-    begin
-      if pX^.x.pList <> nil then n := pX^.x.pList^.nExpr else n := 0;
-      pDef := sqlite3FindFunction(pParse^.db, pX^.u.zToken, n,
-                                  pParse^.db^.enc, 0);
-      if (pDef = nil) and (n <> 0) then
-        pDef := sqlite3FindFunction(pParse^.db, pX^.u.zToken, -1,
-                                    pParse^.db^.enc, 0);
-      isAgg := (pDef <> nil) and Assigned(pDef^.xFinalize);
-      { resolve.c:1314 — a window-function call (pWin set) takes the window
-        branch and is NEVER converted to TK_AGG_FUNCTION nor promoted to an
-        outer aggregate (it only sets NC_HasWin on its own SELECT).  So a
-        subquery like (SELECT min(a) OVER()) referencing an outer column must
-        stay a window function bound to the inner SELECT, not pull the outer
-        query into aggregate mode (colname-9.330).
-        window1-38.10 — C's IsWindowFunc (sqliteInt.h) excludes
-        eFrmType==TK_FILTER: an aggregate with a FILTER clause but no OVER
-        is still an ordinary aggregate (resolve.c:1334 walks just its
-        pFilter), so it must remain eligible for outward promotion. }
-      if ExprHasProperty(pX, EP_WinFunc) and (pX^.y.pWin <> nil)
-         and (pX^.y.pWin^.eFrmType <> TK_FILTER) then
-        isAgg := False;
-      if isAgg then
-      begin
-        refOuter := ExprListArgRefsOuterCursor(pX^.x.pList, pOuterSrc)
-           or ((pX^.pLeft <> nil) and (pX^.pLeft^.op = TK_ORDER)
-               and ((pX^.pLeft^.flags and EP_xIsSelect) = 0)
-               and ExprListArgRefsOuterCursor(pX^.pLeft^.x.pList, pOuterSrc));
-        refInner := ExprListArgRefsOuterCursor(pX^.x.pList, pInnerSrc)
-           or ((pX^.pLeft <> nil) and (pX^.pLeft^.op = TK_ORDER)
-               and ((pX^.pLeft^.flags and EP_xIsSelect) = 0)
-               and ExprListArgRefsOuterCursor(pX^.pLeft^.x.pList, pInnerSrc));
-        { sqlite3ReferencesSrcList 0x01 bit (expr.c:7152): a correlated
-          reference to the inner FROM that lives inside a nested
-          expression-subquery of the aggregate's args (e.g.
-          sum(x+(SELECT y)) FROM bb) also anchors the aggregate to the
-          inner SELECT.  ExprListArgRefsOuterCursor above does not see it
-          because it skips nested subqueries (aggnested-4.1). }
-        if not refInner then
-          refInner := ExprListRefsSrcListThruSubq(pX^.x.pList, pInnerSrc)
-            or ((pX^.pLeft <> nil) and (pX^.pLeft^.op = TK_ORDER)
-                and ((pX^.pLeft^.flags and EP_xIsSelect) = 0)
-                and ExprListRefsSrcListThruSubq(pX^.pLeft^.x.pList, pInnerSrc));
-        { filter1-6.1 — a FILTER predicate that references the inner
-          FROM cursors anchors the aggregate to the inner SELECT.  Do
-          not promote to the outer in that case, otherwise the outer
-          codegen emits OP_Column on cursors not yet opened (the inner
-          FROM is only scanned per-row inside the subquery's subroutine). }
-        if ExprHasProperty(pX, EP_WinFunc) and (pX^.y.pWin <> nil)
-           and (pX^.y.pWin^.pFilter <> nil) then
-        begin
-          if ExprRefsOuterCursor(pX^.y.pWin^.pFilter, pInnerSrc) then
-            refInner := True;
-          if ExprRefsOuterCursor(pX^.y.pWin^.pFilter, pOuterSrc) then
-            refOuter := True;
-        end;
-        if refOuter and not refInner then
-        begin
-          { aggnested-3.11: MarkOrRejectAggInWhere may have already
-            converted TK_FUNCTION→TK_AGG_FUNCTION with op2=0 (treating
-            the agg as belonging to inner's WHERE).  Re-rebind to outer
-            by bumping op2 to 1 so analyzeAggregate's depth gate fires. }
-          pX^.op  := TK_AGG_FUNCTION;
-          pX^.op2 := 1;
-          bFound  := True;
-        end;
-        { Aggregate args may themselves nest further aggregates, but
-          C does not look through one aggregate into another for this
-          purpose (analyzeAggregate prunes); stop recursion here. }
-        Exit;
-      end;
-    end;
-    FindNestedAggToOuter(pX^.pLeft,  pOuterSrc, pInnerSrc, bFound);
-    FindNestedAggToOuter(pX^.pRight, pOuterSrc, pInnerSrc, bFound);
-    if (pX^.flags and EP_xIsSelect) = 0 then
-    begin
-      if pX^.x.pList <> nil then
-        for j := 0 to pX^.x.pList^.nExpr - 1 do
-          FindNestedAggToOuter(ExprListItems(pX^.x.pList)[j].pExpr,
-                               pOuterSrc, pInnerSrc, bFound);
-    end;
-    { walker.c:88..89 + walkWindowList — descend a window function's clauses
-      (PARTITION BY / ORDER BY / FILTER) so an aggregate buried in the window
-      spec is reached for outward binding (see FindNestedAggExprDeep). }
-    if ExprHasProperty(pX, EP_WinFunc) and (pX^.y.pWin <> nil) then
-    begin
-      FindNestedAggListToOuter(pX^.y.pWin^.pPartition, pOuterSrc, pInnerSrc,
-                               bFound);
-      FindNestedAggListToOuter(pX^.y.pWin^.pOrderBy, pOuterSrc, pInnerSrc,
-                               bFound);
-      FindNestedAggToOuter(pX^.y.pWin^.pFilter, pOuterSrc, pInnerSrc, bFound);
-    end;
-  end;
-
-  procedure FindNestedAggListToOuter(pList: PExprList; pOuterSrc: PSrcList;
-    pInnerSrc: PSrcList; var bFound: Boolean);
-  var i: i32;
-  begin
-    if pList = nil then Exit;
-    for i := 0 to pList^.nExpr - 1 do
-      FindNestedAggToOuter(ExprListItems(pList)[i].pExpr,
-                           pOuterSrc, pInnerSrc, bFound);
-  end;
-
-  { ----- Depth-aware nested-aggregate outward binding -----------------------
-    aggnested-8.0/8.1/8.2/7.x: the aggregate may be buried several SELECT
-    levels deep inside FROM-subqueries and/or expression-subqueries of the
-    scalar/EXISTS subquery hanging off the outer query.  resolve.c computes
-    pExpr->op2 as the WalkSelect-nesting distance from the analyzeAggregate
-    driver (the outer query) down to the SELECT that owns the aggregate
-    (resolve.c:1337..1352 pNC2 loop; op2 += 1+nNestedSelect per level).
-    analyzeAggregate then binds the node only when walkerDepth == op2.
-
-    The fixed-op2=1 scan above only reaches aggregates living directly in
-    pInner's own clauses.  This depth-aware variant additionally descends
-    into pInner's FROM-subqueries and into expression-subqueries, tracking
-    the current select-nesting depth so the correct op2 is stamped, and it
-    accumulates the FROM SrcLists of every intervening level so an aggregate
-    that actually references an intermediate level stays bound there (it is
-    NOT promoted to the outer).  pSrcStack[0..nStack-1] are the intervening
-    inner FROM SrcLists (nil entries for FROM-less levels are skipped). }
-
-  function RefsAnyStack(pX: PExpr; const pSrcStack: array of PSrcList;
-    nStack: i32): Boolean;
-  var s: i32;
-  begin
-    Result := False;
-    for s := 0 to nStack - 1 do
-      if (pSrcStack[s] <> nil)
-         and ExprRefsSrcListThruSubq(pX, pSrcStack[s]) then
-      begin Result := True; Exit; end;
-  end;
-
+  { resolve.c:1337..1352. For an aggregate inside a subquery, op2 is
+    the distance to the SELECT that owns it. Track intermediate FROM
+    lists on both expression and FROM subqueries (aggnested-7.x/8.x). }
   procedure FindNestedAggDeep(pSel: PSelect; pOuterSrc: PSrcList;
     depth: i32; const pSrcStack: array of PSrcList; nStack: i32;
     var bFound: Boolean); forward;
@@ -11950,117 +11615,17 @@ var
     pInnerSrc: PSrcList; depth: i32;
     const pSrcStack: array of PSrcList; nStack: i32; var bFound: Boolean);
   var
-    pDef: PTFuncDef;
-    n, j: i32;
-    isAgg, refOuter, refInner: Boolean;
+    j: i32;
   begin
     if pX = nil then Exit;
     if ExprHasProperty(pX, EP_TokenOnly or EP_Leaf) then Exit;
-    if ((pX^.op = TK_FUNCTION) or (pX^.op = TK_AGG_FUNCTION))
-       and (pX^.u.zToken <> nil)
-       and ((pX^.flags and EP_xIsSelect) = 0) then
-    begin
-      if pX^.x.pList <> nil then n := pX^.x.pList^.nExpr else n := 0;
-      pDef := sqlite3FindFunction(pParse^.db, pX^.u.zToken, n,
-                                  pParse^.db^.enc, 0);
-      if (pDef = nil) and (n <> 0) then
-        pDef := sqlite3FindFunction(pParse^.db, pX^.u.zToken, -1,
-                                    pParse^.db^.enc, 0);
-      isAgg := (pDef <> nil) and Assigned(pDef^.xFinalize);
-      { window1-38.10 — like the fixed-op2 variant above: TK_FILTER means a
-        FILTER-only aggregate (no OVER), which C still treats as a plain
-        aggregate (IsWindowFunc excludes TK_FILTER). }
-      if ExprHasProperty(pX, EP_WinFunc) and (pX^.y.pWin <> nil)
-         and (pX^.y.pWin^.eFrmType <> TK_FILTER) then
-        isAgg := False;
-      if isAgg then
-      begin
-        refOuter := ExprListArgRefsOuterCursor(pX^.x.pList, pOuterSrc)
-           or ((pX^.pLeft <> nil) and (pX^.pLeft^.op = TK_ORDER)
-               and ((pX^.pLeft^.flags and EP_xIsSelect) = 0)
-               and ExprListArgRefsOuterCursor(pX^.pLeft^.x.pList, pOuterSrc));
-        refInner := ExprListArgRefsOuterCursor(pX^.x.pList, pInnerSrc)
-           or ((pX^.pLeft <> nil) and (pX^.pLeft^.op = TK_ORDER)
-               and ((pX^.pLeft^.flags and EP_xIsSelect) = 0)
-               and ExprListArgRefsOuterCursor(pX^.pLeft^.x.pList, pInnerSrc));
-        { window1-38.10 / filter1-6.1 — sqlite3ReferencesSrcList (called from
-          resolve.c:1338's pNC2 climb) includes the FILTER predicate via
-          walkWindowList, so FILTER refs anchor the aggregate exactly like
-          argument refs: a FILTER referencing only the OUTER FROM promotes
-          the aggregate to the outer query (where, sitting in the outer
-          WHERE, it becomes "misuse of aggregate: AVG()"). }
-        if ExprHasProperty(pX, EP_WinFunc) and (pX^.y.pWin <> nil)
-           and (pX^.y.pWin^.pFilter <> nil) then
-        begin
-          if ExprRefsOuterCursor(pX^.y.pWin^.pFilter, pInnerSrc) then
-            refInner := True;
-          if ExprRefsOuterCursor(pX^.y.pWin^.pFilter, pOuterSrc) then
-            refOuter := True;
-        end;
-        { sqlite3ReferencesSrcList 0x01 bit: correlated reference to the
-          inner FROM inside a nested expression-subquery of the args
-          (aggnested-4.1). }
-        if not refInner then
-          refInner := ExprListRefsSrcListThruSubq(pX^.x.pList, pInnerSrc)
-            or ((pX^.pLeft <> nil) and (pX^.pLeft^.op = TK_ORDER)
-                and ((pX^.pLeft^.flags and EP_xIsSelect) = 0)
-                and ExprListRefsSrcListThruSubq(pX^.pLeft^.x.pList, pInnerSrc));
-        { Same 0x01-bit detection against the OUTER SrcList — the aggregate's
-          argument may reference the outer FROM only through a nested
-          expression-subquery, e.g. sum((SELECT t1.y)) where t1 is the outer
-          FROM (rowvalue-30.2).  ExprListArgRefsOuterCursor above does not
-          descend into such subqueries, so refOuter would otherwise miss it
-          and the aggregate would never be promoted to the outer query.
-
-          Restrict the descent to FROM-less nested subqueries: a subquery with
-          its OWN FROM clause resolves its column refs against that inner FROM
-          (selectRefEnter excludes those cursors), so a reference there is NOT
-          an outer reference.  Descending into such a subquery here would
-          wrongly promote aggregates like
-          sum((SELECT y FROM t1 UNION SELECT x ORDER BY 1)) whose argument
-          subquery owns its FROM — the resulting outer-level codegen of that
-          compound-with-ORDER-BY argument hits multiSelectByMerge with no
-          usable ORDER-BY column (rowvalue-30.3 crash).  Limiting to FROM-less
-          subqueries keeps the 30.2 fix while leaving 30.3 unchanged. }
-        if not refOuter then
-          refOuter := ExprListRefsSrcListThruFromlessSubq(pX^.x.pList, pOuterSrc)
-            or ((pX^.pLeft <> nil) and (pX^.pLeft^.op = TK_ORDER)
-                and ((pX^.pLeft^.flags and EP_xIsSelect) = 0)
-                and ExprListRefsSrcListThruFromlessSubq(pX^.pLeft^.x.pList, pOuterSrc));
-        { An aggregate that references any intervening (intermediate) level
-          binds there, not at the outer; do not promote. }
-        if RefsAnyStack(pX, pSrcStack, nStack) then refInner := True
-        { ... or whose outer-bound column name also exists at an intervening
-          level (Pas mis-bind guard; C would have bound it there). }
-        else if OuterColNameAlsoInStack(pX, pOuterSrc, pSrcStack, nStack) then
-          refInner := True
-        else if (pX^.pLeft <> nil) and (pX^.pLeft^.op = TK_ORDER)
-                and ((pX^.pLeft^.flags and EP_xIsSelect) = 0)
-                and (pX^.pLeft^.x.pList <> nil) then
-        begin
-          for j := 0 to pX^.pLeft^.x.pList^.nExpr - 1 do
-            if RefsAnyStack(ExprListItems(pX^.pLeft^.x.pList)[j].pExpr,
-                            pSrcStack, nStack) then
-            begin refInner := True; Break; end;
-        end;
-        if refOuter and not refInner then
-        begin
-          pX^.op  := TK_AGG_FUNCTION;
-          pX^.op2 := depth;
-          bFound  := True;
-        end;
-        Exit;
-      end;
-    end;
-    { walker.c:88..89 + walkWindowList (walker.c:25..42): sqlite3WalkExpr
-      descends into a window function's y.pWin clauses (PARTITION BY, ORDER BY,
-      FILTER).  An aggregate that lives inside a window's PARTITION BY whose
-      argument references the outer FROM (e.g.
-      `max(t1.x) OVER(PARTITION BY sum((SELECT t1.y)))` in
-      `UPDATE t2 SET (a,b)=(SELECT ...) FROM t1`, rowvalue-30.2) must therefore
-      be reached and promoted to the outer aggregate just like any other agg.
-      The FindNested* recursion above only follows pLeft/pRight/x.pList, so
-      descend the window clauses explicitly here. }
+    { walker.c:65..89. The left operand of IN stays at this depth even
+      when its right operand is a SELECT. }
+    FindNestedAggExprDeep(pX^.pLeft,  pOuterSrc, pInnerSrc, depth,
+                          pSrcStack, nStack, bFound);
+    FindNestedAggExprDeep(pX^.pRight, pOuterSrc, pInnerSrc, depth,
+                          pSrcStack, nStack, bFound);
+    { Window clauses can also contain ordinary aggregates (rowvalue-30.2). }
     if ExprHasProperty(pX, EP_WinFunc) and (pX^.y.pWin <> nil) then
     begin
       FindNestedAggExprListDeep(pX^.y.pWin^.pPartition, pOuterSrc, pInnerSrc,
@@ -12087,15 +11652,25 @@ var
                           pSrcStack, nStack, bFound);
       Exit;
     end;
-    FindNestedAggExprDeep(pX^.pLeft,  pOuterSrc, pInnerSrc, depth,
-                          pSrcStack, nStack, bFound);
-    FindNestedAggExprDeep(pX^.pRight, pOuterSrc, pInnerSrc, depth,
-                          pSrcStack, nStack, bFound);
-    if pX^.x.pList <> nil then
-      for j := 0 to pX^.x.pList^.nExpr - 1 do
-        FindNestedAggExprDeep(ExprListItems(pX^.x.pList)[j].pExpr,
-                              pOuterSrc, pInnerSrc, depth,
+    { resolve.c:1307..1352. Resolve aggregates in argument subqueries first,
+      even when the enclosing function is itself an aggregate. }
+    FindNestedAggExprListDeep(pX^.x.pList, pOuterSrc, pInnerSrc, depth,
                               pSrcStack, nStack, bFound);
+    if (pX^.op = TK_AGG_FUNCTION) or isOrdinaryAggregate(pParse, pX) then
+    begin
+      { Follow resolve.c's pNC2 loop, starting at the innermost source.
+        A nearer reference in any arm, ORDER BY or FILTER wins. }
+      if sqlite3ReferencesSrcList(pParse, pX, pInnerSrc) <> 0 then Exit;
+      for j := nStack - 1 downto 0 do
+        if sqlite3ReferencesSrcList(pParse, pX, pSrcStack[j]) <> 0 then Exit;
+      if (sqlite3ReferencesSrcList(pParse, pX, pOuterSrc) = 1)
+         and not OuterColNameAlsoInStack(pX, pOuterSrc, pSrcStack, nStack) then
+      begin
+        pX^.op  := TK_AGG_FUNCTION;
+        pX^.op2 := depth;
+        bFound  := True;
+      end;
+    end;
   end;
 
   procedure FindNestedAggExprListDeep(pList: PExprList; pOuterSrc: PSrcList;
@@ -13440,7 +13015,7 @@ var
         { misc5-6.2 — if expand surfaced a missing-table error (e.g. inner
           `FROM logs_base` against a nonexistent table), stop here so the
           "no such table" message is preserved.  Without this gate the
-          downstream FindNestedAggToOuter / outer-resolver passes and the
+          downstream FindNestedAggDeep / outer-resolver passes and the
           enclosing select's later LIMIT walk can call sqlite3ErrorMsg,
           which unconditionally frees+replaces pParse^.zErrMsg, clobbering
           the original error (memory: feedback_select1_6_8c). }
