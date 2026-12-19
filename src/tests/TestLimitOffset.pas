@@ -249,6 +249,20 @@ begin
   ExpectCalls('sorted set contains the selected keys',
     'SELECT 3 IN (SELECT call_number(y) AS k FROM q ORDER BY k DESC LIMIT 2)',
     '1', 4);
+  { select.c:7625..7643,8151..8188. Even without LIMIT, an IN subquery
+    can evaluate a group key and then return a different ORDER BY key. }
+  ExpectCalls('IN uses the sorted DISTINCT key',
+    'SELECT 2 IN (SELECT DISTINCT call_number(1) AS k ORDER BY k)', '1', 2);
+  ExpectCalls('unordered DISTINCT evaluates the result once',
+    'SELECT 2 IN (SELECT DISTINCT call_number(1) AS k)', '0', 1);
+  ExpectCalls('row-value IN reads both keys after grouping',
+    'SELECT (3,4) IN (SELECT DISTINCT call_number(1) AS k,call_number(2) AS j ' +
+    'ORDER BY k,j DESC)', '1', 4);
+  ExpectCalls('NOT IN uses the last of two sort keys for each group',
+    'SELECT 3 NOT IN (SELECT call_number(y) AS k FROM q GROUP BY 1 ORDER BY k,k)',
+    '1', 12);
+  ExpectCalls('IN evaluates a sort expression outside the result list',
+    'SELECT 1 IN (SELECT y FROM q ORDER BY call_number(y))', '1', 4);
   ExpectCalls('materialised rows supply their sort keys',
     'WITH c AS MATERIALIZED (SELECT call_number(y) AS k FROM q ORDER BY k DESC LIMIT 2) ' +
     'SELECT k FROM c', '4;3', 4);
@@ -277,6 +291,11 @@ begin
     'ORDER BY k DESC LIMIT 1 RETURNING v', '3', 3);
   RjExpect(db, 'trigger stored the sorted group',
     'SELECT v FROM audit ORDER BY rowid DESC LIMIT 1', '3', failures);
+  ExpectCalls('INSERT matches the sorted IN key without LIMIT',
+    'INSERT INTO saved SELECT y FROM q WHERE y IN ' +
+    '(SELECT DISTINCT call_number(1) AS k ORDER BY 1) RETURNING v', '2', 2);
+  RjExpect(db, 'trigger stored the matching row',
+    'SELECT v FROM audit ORDER BY rowid DESC LIMIT 1', '2', failures);
   ExpectCalls('the group sort already orders table results',
     'SELECT DISTINCT call_number(y) AS k FROM q ORDER BY k DESC LIMIT 2',
     '4;3', 4);
@@ -301,6 +320,15 @@ begin
     each candidate separately, including after a rewrite to GROUP BY. }
   RcRunDdl(db, 'CREATE TABLE s(y)');
   RcRunDdl(db, 'INSERT INTO s VALUES(1),(2),(2),(NULL),(NULL),(3)');
+  RjExpect(db, 'ordered IN and NOT IN handle duplicates and NULL',
+    'SELECT 2 IN (SELECT DISTINCT y FROM s ORDER BY 1), ' +
+    '4 NOT IN (SELECT y FROM s ORDER BY y DESC)', '1|NULL', failures);
+  RjExpect(db, 'ordered aggregate keys include NULL and the sum of both twos',
+    'SELECT 2 IN (SELECT sum(y) FROM s GROUP BY y ORDER BY 1), ' +
+    '4 NOT IN (SELECT sum(y) FROM s GROUP BY y ORDER BY 1)', 'NULL|0', failures);
+  RjExpect(db, 'window sort supplies the limited IN set',
+    'SELECT y FROM q WHERE y IN (SELECT row_number() OVER () FROM s ' +
+    'ORDER BY 1 DESC LIMIT 3) ORDER BY y', '4', failures);
   RjExpect(db, 'scalar DISTINCT rewritten to GROUP BY',
     'SELECT (SELECT DISTINCT y FROM s WHERE y<=2 ORDER BY y DESC LIMIT 1 OFFSET 1)',
     '1', failures);

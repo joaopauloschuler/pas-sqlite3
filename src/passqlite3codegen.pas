@@ -28520,6 +28520,31 @@ begin
     sqlite3VdbeAddOp3(v, OP_IfPos, iOffset, iContinue, 1);
 end;
 
+{ SRT_Set (select.c:1384..1405,1837..1843,3191..3206). Every producer
+  must insert the same keys into the IN index and its optional Bloom
+  filter. A sorter clears iSDParm2 before its output reaches this code. }
+procedure EmitSetRow(pParse: PParse; pDest: PSelectDest;
+  regResult, nResultCol: i32);
+var
+  v: PVdbe;
+  r1: i32;
+begin
+  Assert(pDest^.eDest = SRT_Set);
+  v := pParse^.pVdbe;
+  r1 := sqlite3GetTempReg(pParse);
+  sqlite3VdbeAddOp4(v, OP_MakeRecord, regResult, nResultCol,
+                    r1, pDest^.zAffSdst, nResultCol);
+  sqlite3VdbeAddOp4Int(v, OP_IdxInsert, pDest^.iSDParm, r1,
+                       regResult, nResultCol);
+  if pDest^.iSDParm2 <> 0 then
+  begin
+    sqlite3VdbeAddOp4Int(v, OP_FilterAdd, pDest^.iSDParm2, 0,
+                         regResult, nResultCol);
+    sqlite3VdbeExplain(pParse, 0, 'CREATE BLOOM FILTER', []);
+  end;
+  sqlite3ReleaseTempReg(pParse, r1);
+end;
+
 { generateOutputSubroutine — port of select.c:3097..3303.  Emit the body of a
   per-row subroutine that takes one row from a co-routine source (pIn,
   SRT_Coroutine) and dispatches it into pDest according to pDest^.eDest.
@@ -28597,21 +28622,7 @@ begin
     end;
 
     SRT_Set:
-    begin
-      r1 := sqlite3GetTempReg(pParse);
-      sqlite3VdbeAddOp4(v, OP_MakeRecord, pIn^.iSdst, pIn^.nSdst,
-        r1, pDest^.zAffSdst, pIn^.nSdst);
-      sqlite3VdbeAddOp4Int(v, OP_IdxInsert, pDest^.iSDParm, r1,
-        pIn^.iSdst, pIn^.nSdst);
-      if pDest^.iSDParm2 > 0 then begin
-        sqlite3VdbeAddOp4Int(v, OP_FilterAdd, pDest^.iSDParm2, 0,
-          pIn^.iSdst, pIn^.nSdst);
-        { select.c:1402 — narrate the Bloom filter populated for this IN-RHS
-          materialisation as a child of the enclosing LIST SUBQUERY node. }
-        sqlite3VdbeExplain(pParse, 0, 'CREATE BLOOM FILTER', []);
-      end;
-      sqlite3ReleaseTempReg(pParse, r1);
-    end;
+      EmitSetRow(pParse, pDest, pIn^.iSdst, pIn^.nSdst);
 
     SRT_Mem:
     begin
@@ -29148,14 +29159,7 @@ begin
     end;
 
     SRT_Set:
-    begin
-      r1 := sqlite3GetTempReg(pParse);
-      sqlite3VdbeAddOp4(v, OP_MakeRecord, regResult, nResultCol, r1,
-        pDest^.zAffSdst, nResultCol);
-      sqlite3VdbeAddOp4Int(v, OP_IdxInsert, pDest^.iSDParm, r1,
-        regResult, nResultCol);
-      sqlite3ReleaseTempReg(pParse, r1);
-    end;
+      EmitSetRow(pParse, pDest, regResult, nResultCol);
 
     SRT_Exists:
     begin
@@ -34947,18 +34951,7 @@ var
     else if pDest^.eDest = SRT_Coroutine then
       sqlite3VdbeAddOp1(v, OP_Yield, pDest^.iSDParm)
     else if pDest^.eDest = SRT_Set then
-    begin
-      { generateSortTail SRT_Set (select.c:1837..1842) — read-back columns
-        are now in pDest^.iSdst; build a record with the per-column affinity
-        string and IdxInsert it into the set cursor (iSDParm).  This is the
-        sorted/Top-N counterpart of the non-sort SRT_Set disposal arm. }
-      r1 := sqlite3GetTempReg(pParse);
-      sqlite3VdbeAddOp4(v, OP_MakeRecord, pDest^.iSdst, nResultCol, r1,
-                        pDest^.zAffSdst, nResultCol);
-      sqlite3VdbeAddOp4Int(v, OP_IdxInsert, pDest^.iSDParm, r1,
-                           pDest^.iSdst, nResultCol);
-      sqlite3ReleaseTempReg(pParse, r1);
-    end
+      EmitSetRow(pParse, pDest, pDest^.iSdst, nResultCol)
     else if pDest^.eDest = SRT_Upfrom then
     begin
       { Sorter-drain disposal for SRT_Upfrom — UPDATE..FROM with
@@ -35040,7 +35033,7 @@ var
   procedure EmitNoFromRow(pRow: PSelect; isDistinct, addrEnd: i32);
   var
     pEList: PExprList;
-    nResultCol, r1: i32;
+    nResultCol: i32;
   begin
     pEList := pRow^.pEList;
     nResultCol := pEList^.nExpr;
@@ -35075,22 +35068,7 @@ var
         the result list (suppressed above). }
       sqlite3VdbeAddOp2(v, OP_Integer, 1, pDest^.iSDParm)
     else if pDest^.eDest = SRT_Set then
-    begin
-      { select.c:1394..1405 — each arm must populate both the IN index
-        and any Bloom filter allocated by sqlite3CodeRhsOfIN. }
-      r1 := sqlite3GetTempReg(pParse);
-      sqlite3VdbeAddOp4(v, OP_MakeRecord, pDest^.iSdst, nResultCol, r1,
-                        pDest^.zAffSdst, nResultCol);
-      sqlite3VdbeAddOp4Int(v, OP_IdxInsert, pDest^.iSDParm, r1,
-                           pDest^.iSdst, nResultCol);
-      if pDest^.iSDParm2 <> 0 then
-      begin
-        sqlite3VdbeAddOp4Int(v, OP_FilterAdd, pDest^.iSDParm2, 0,
-                             pDest^.iSdst, nResultCol);
-        sqlite3VdbeExplain(pParse, 0, 'CREATE BLOOM FILTER', []);
-      end;
-      sqlite3ReleaseTempReg(pParse, r1);
-    end
+      EmitSetRow(pParse, pDest, pDest^.iSdst, nResultCol)
     else if pDest^.eDest = SRT_Mem then
       EmitScalarRow(nResultCol)
     else if pDest^.eDest = SRT_Discard then
@@ -35328,25 +35306,8 @@ begin
     end;
     p^.selFlags := p^.selFlags and (not u32(SF_Distinct));
   end;
-  { 9.4.divbug.44 — Pas-only workaround for the missing SRT_Set sort path.
-    C's selectInnerLoop/generateSortTail both implement an SRT_Set arm
-    (select.c:1384..1407 and 1837..1843) so an `IN (SELECT ... ORDER BY x)`
-    subquery sorts into the eph table and the set is populated correctly.
-    Our 31351..31354 sort gate only accepts SRT_Output / SRT_EphemTab /
-    SRT_Coroutine, and 31465..31470 bails on any other destination with a
-    leftover ORDER BY — so SRT_Set + ORDER BY produced an empty eph cursor
-    and the parent `b IN (…)` test always failed (misc3-4.3 returned 0).
-    Until the full SRT_Set sort path lands, drop the superfluous ORDER BY
-    for SRT_Set with no LIMIT (the set contents are order-independent —
-    see C's own comment at select.c:1386..1389).  With LIMIT the order
-    matters; leave that case alone so the existing bail still fires. }
-  if (pDest <> nil) and (pDest^.eDest = SRT_Set)
-     and (p^.pOrderBy <> nil) and (p^.pLimit = nil) then
-  begin
-    sqlite3ParserAddCleanup(pParse,
-      @sqlite3ExprListDeleteGeneric, p^.pOrderBy);
-    p^.pOrderBy := nil;
-  end;
+  { SRT_Set keeps ORDER BY even without LIMIT. It can turn DISTINCT
+    into GROUP BY and supply the result from a sort key (select.c:8151). }
   sqlite3SelectPrep(pParse, p, nil);
   if pParse^.nErr <> 0 then begin Result := SQLITE_ERROR; Exit; end;
   {$IFDEF SQLITE_DEBUG}
@@ -37125,25 +37086,7 @@ begin
         sqlite3ReleaseTempReg(pParse, r1);
       end
       else if pDest^.eDest = SRT_Set then
-      begin
-        { 9.4.divbug.82 — IN-RHS subselect (sqlite3CodeRhsOfIN Case-1) with
-          an outer GROUP BY hands an SRT_Set destination down here.  Without
-          this arm the grouped row is computed but never hashed into the
-          eph cursor at iSDParm, so the parent `x IN (SELECT … GROUP BY …)`
-          test always returns 0 (tkt-31338dca7e-3.1 cascade).  Mirrors the
-          C selectInnerLoop SRT_Set arm (select.c:1384..1407) — MakeRecord
-          with per-row affinity zAffSdst, then OP_IdxInsert into iSDParm.
-          Bloom-filter side-channel at iSDParm2 deferred. }
-        r1 := sqlite3GetTempReg(pParse);
-        sqlite3VdbeAddOp4(v, OP_MakeRecord, pDest^.iSdst, nResultCol,
-                          r1, pDest^.zAffSdst, nResultCol);
-        sqlite3VdbeAddOp4Int(v, OP_IdxInsert, pDest^.iSDParm, r1,
-                             pDest^.iSdst, nResultCol);
-        if pDest^.iSDParm2 > 0 then
-          sqlite3VdbeAddOp4Int(v, OP_FilterAdd, pDest^.iSDParm2, 0,
-                               pDest^.iSdst, nResultCol);
-        sqlite3ReleaseTempReg(pParse, r1);
-      end
+        EmitSetRow(pParse, pDest, pDest^.iSdst, nResultCol)
       else if pDest^.eDest = SRT_Exists then
       begin
         { selectInnerLoop SRT_Exists arm (select.c:1410..1416): record that a
@@ -37464,6 +37407,8 @@ begin
                         sortNKeyW + nResultCol, regSortRecW);
       sqlite3VdbeAddOp4Int(v, OP_SorterInsert, iSorterCsrW, regSortRecW,
                            regSortBaseW, nResultCol);
+      if pDest^.eDest = SRT_Set then
+        pDest^.iSDParm2 := 0;  { select.c:1392, as in pushOntoSorter }
     end
     { generateWithRecursiveQuery detaches ORDER BY and LIMIT before
       compiling the setup term. The queue controls the dequeue order. }
@@ -37472,19 +37417,7 @@ begin
     else if pDest^.eDest in [SRT_Queue, SRT_DistQueue] then
       EmitOrderedQueueRow(nResultCol)
     else if pDest^.eDest = SRT_Set then
-    begin
-      { Windowed SELECT as the RHS of an IN(...) operator (sqlite3CodeRhsOfIN
-        materialises via SRT_Set).  Mirrors selectInnerLoop SRT_Set arm
-        (select.c:1384..1407 / codegen.pas:35298): codeOffset skips the row
-        before disposal, then MakeRecord with the affinity in dest.zAffSdst,
-        IdxInsert into the set cursor, and DecrJumpZero for LIMIT. }
-      r1 := sqlite3GetTempReg(pParse);
-      sqlite3VdbeAddOp4(v, OP_MakeRecord, pDest^.iSdst, nResultCol, r1,
-                        pDest^.zAffSdst, nResultCol);
-      sqlite3VdbeAddOp4Int(v, OP_IdxInsert, pDest^.iSDParm, r1,
-                           pDest^.iSdst, nResultCol);
-      sqlite3ReleaseTempReg(pParse, r1);
-    end
+      EmitSetRow(pParse, pDest, pDest^.iSdst, nResultCol)
     else if pDest^.eDest = SRT_Coroutine then
       sqlite3VdbeAddOp1(v, OP_Yield, pDest^.iSDParm)
     else if pDest^.eDest = SRT_Mem then
@@ -37596,18 +37529,7 @@ begin
         sqlite3ReleaseTempReg(pParse, r1);
       end
       else if pDest^.eDest = SRT_Set then
-      begin
-        { Sorter-drain disposal for SRT_Set (IN-RHS via sqlite3CodeRhsOfIN
-          with outer ORDER BY): MakeRecord with dest.zAffSdst affinity then
-          IdxInsert into the set cursor.  Mirrors selectInnerLoop SRT_Set
-          (select.c:1384..1407 / codegen.pas:35298). }
-        r1 := sqlite3GetTempReg(pParse);
-        sqlite3VdbeAddOp4(v, OP_MakeRecord, pDest^.iSdst, nResultCol, r1,
-                          pDest^.zAffSdst, nResultCol);
-        sqlite3VdbeAddOp4Int(v, OP_IdxInsert, pDest^.iSDParm, r1,
-                             pDest^.iSdst, nResultCol);
-        sqlite3ReleaseTempReg(pParse, r1);
-      end
+        EmitSetRow(pParse, pDest, pDest^.iSdst, nResultCol)
       else if pDest^.eDest = SRT_Coroutine then
         { Windowed coroutine subquery WITH outer ORDER BY: drain the sorter and
           yield each row.  Mirrors selectInnerLoop SRT_Coroutine (select.c:1448). }
@@ -38426,26 +38348,7 @@ begin
             branch (select.c:1438..1442). }
           sqlite3VdbeAddOp1(v, OP_Yield, pDest^.iSDParm)
         else if pDest^.eDest = SRT_Set then
-        begin
-          { subquery-6.x (ticket #1380) — IN-RHS subselect (sqlite3CodeRhsOfIN
-            Case-1) whose body is an aggregate with no GROUP BY, e.g.
-            `1 IN (SELECT count(*) FROM t5 WHERE a=y)`.  The single aggregate
-            row must be hashed into the eph IN-set cursor at iSDParm, otherwise
-            the parent IN test always returns 0 (the eph set stays empty).
-            Mirrors the GROUP BY arm at codegen.pas:39486 and the C
-            selectInnerLoop SRT_Set branch (select.c:1384..1407): MakeRecord
-            with per-row affinity zAffSdst, then OP_IdxInsert into iSDParm.
-            Bloom-filter side-write at iSDParm2 included for parity. }
-          r1 := sqlite3GetTempReg(pParse);
-          sqlite3VdbeAddOp4(v, OP_MakeRecord, pDest^.iSdst, nResultCol, r1,
-                            pDest^.zAffSdst, nResultCol);
-          sqlite3VdbeAddOp4Int(v, OP_IdxInsert, pDest^.iSDParm, r1,
-                               pDest^.iSdst, nResultCol);
-          if pDest^.iSDParm2 > 0 then
-            sqlite3VdbeAddOp4Int(v, OP_FilterAdd, pDest^.iSDParm2, 0,
-                                 pDest^.iSdst, nResultCol);
-          sqlite3ReleaseTempReg(pParse, r1);
-        end
+          EmitSetRow(pParse, pDest, pDest^.iSdst, nResultCol)
         else if pDest^.eDest = SRT_EphemTab then
         begin
           { e_select-2.2.1.8/9 — when this aggregate-no-GROUP-BY arm is
@@ -39753,21 +39656,7 @@ begin
         record register at runtime (BEFORE-trigger crash). }
     end
     else
-    begin
-      i := sqlite3GetTempReg(pParse);
-      sqlite3VdbeAddOp4(v, OP_MakeRecord, pDest^.iSdst, nResultCol, i,
-        pDest^.zAffSdst, nResultCol);
-      sqlite3VdbeAddOp4Int(v, OP_IdxInsert, pDest^.iSDParm, i,
-        pDest^.iSdst, nResultCol);
-      if pDest^.iSDParm2 <> 0 then begin
-        sqlite3VdbeAddOp4Int(v, OP_FilterAdd, pDest^.iSDParm2, 0,
-          pDest^.iSdst, nResultCol);
-        { select.c:1402 — narrate the Bloom filter populated for this IN-RHS
-          materialisation as a child of the enclosing LIST SUBQUERY node. }
-        sqlite3VdbeExplain(pParse, 0, 'CREATE BLOOM FILTER', []);
-      end;
-      sqlite3ReleaseTempReg(pParse, i);
-    end;
+      EmitSetRow(pParse, pDest, pDest^.iSdst, nResultCol);
 
     { 9.4.divbug.46 — post-disposal LIMIT decrement (select.c:1522..1524):
       `if (pSort==0 && p->iLimit) sqlite3VdbeAddOp2(v, OP_DecrJumpZero,
@@ -72194,7 +72083,7 @@ var
   pOpRef:      PVdbeOp;
   pCoroSrc:    PSrcItem;       { 9.4.divbug.78 }
   addrCoroYield: i32;
-  rCoroBase, rCoroRec, iCoro: i32;
+  rCoroBase, iCoro: i32;
   savedAddrExplain: i32;
   pSig:        PSubrtnSig;     { expr.c:3604 — reuse signature }
 begin
@@ -72207,7 +72096,6 @@ begin
   pCoroSrc := nil;
   addrCoroYield := 0;
   rCoroBase := 0;
-  rCoroRec := 0;
   iCoro := 0;
 
   { Wrap in a Once-gated subroutine when neither EP_VarSelect nor a CHECK
@@ -72364,15 +72252,7 @@ begin
             sqlite3VdbeAddOp2(v, OP_Copy,
               pCoroSrc^.u4.pSubq^.regResult + iCoro,
               rCoroBase + iCoro);
-          rCoroRec := sqlite3GetTempReg(pParse);
-          sqlite3VdbeAddOp4(v, OP_MakeRecord, rCoroBase, nVal, rCoroRec,
-            destSet.zAffSdst, nVal);
-          sqlite3VdbeAddOp4Int(v, OP_IdxInsert, iTab, rCoroRec,
-            rCoroBase, nVal);
-          if destSet.iSDParm2 <> 0 then
-            sqlite3VdbeAddOp4Int(v, OP_FilterAdd, destSet.iSDParm2, 0,
-              rCoroBase, nVal);
-          sqlite3ReleaseTempReg(pParse, rCoroRec);
+          EmitSetRow(pParse, @destSet, rCoroBase, nVal);
           sqlite3VdbeAddOp2(v, OP_Goto, 0, addrCoroYield);
           sqlite3VdbeJumpHere(v, addrCoroYield);
           rcSelect := 0;

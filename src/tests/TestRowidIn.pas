@@ -49,6 +49,38 @@ var
   db: PTsqlite3;
   failures: i32 = 0;
 
+{ select.c:1384..1405. Each direct producer adds its rows to the
+  filter. A sorter leaves the IN index as the only membership test. }
+procedure CheckSetFilter(const rhs: AnsiString; expectedAdds: i32);
+var
+  stmt: PVdbe;
+  sql: AnsiString;
+  i, adds, probes: i32;
+begin
+  sql := 'SELECT x FROM q WHERE x IN (' + rhs + ')';
+  stmt := nil;
+  if sqlite3_prepare_v2(db, PAnsiChar(sql), -1, @stmt, nil) <> SQLITE_OK then
+  begin
+    WriteLn('FAIL  prepare ', sql);
+    Inc(failures);
+    Exit;
+  end;
+  adds := 0;
+  probes := 0;
+  for i := 0 to stmt^.nOp - 1 do
+    case sqlite3VdbeGetOp(stmt, i)^.opcode of
+      OP_FilterAdd: Inc(adds);
+      OP_Filter: Inc(probes);
+    end;
+  sqlite3_finalize(stmt);
+  if (adds = expectedAdds) and (probes = Ord(expectedAdds > 0)) then
+    WriteLn('PASS  IN filter for ', rhs)
+  else begin
+    WriteLn('FAIL  ', sql, ' FilterAdd=', adds, ' Filter=', probes);
+    Inc(failures);
+  end;
+end;
+
 { XFail — known-broken probe.  Surfaces the divergence each run but does
   NOT fail the gate; flips to a hard FAIL the day Pas catches up to C
   (the unexpected-PASS becomes a signal to remove the XFail wrapper). }
@@ -147,6 +179,11 @@ begin
     arms must reach the same IN index and Bloom filter (select.c:1394..1405). }
   RcRunDdl(db,'CREATE TABLE q(g PRIMARY KEY,x)');
   RcRunDdl(db,'INSERT INTO q VALUES(1,2),(2,5),(3,3)');
+  CheckSetFilter('SELECT b FROM t ORDER BY b', 0);
+  CheckSetFilter('SELECT b FROM t ORDER BY rowid', 1);
+  CheckSetFilter('SELECT row_number() OVER () FROM t ORDER BY 1', 0);
+  CheckSetFilter('SELECT row_number() OVER () FROM t ORDER BY 1 LIMIT 2', 0);
+  CheckSetFilter('SELECT 1 UNION ALL SELECT row_number() OVER ()+1', 2);
   RcRunDdl(db,'CREATE TABLE saved(v)');
   RcRunDdl(db,'CREATE TABLE audit(v)');
   RcRunDdl(db,'CREATE TRIGGER ins AFTER INSERT ON saved BEGIN ' +
