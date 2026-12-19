@@ -563,6 +563,7 @@ regressions without human triage.
     - [X] **9.4.6.c.1** `SQLITE_DBSTATUS_SCHEMA_USED` counts tables without decrementing references or unlinking indexes and skips parser-owned RETURNING triggers (status.c:291–329, build.c:822,861, trigger.c:640). Repeated reads and shell `.stats` preserve queries and integrity checks. DiagPubApi passes 291/291 and TestExplainParity 1026/1026.
     - [X] **9.4.6.c.2** `SQLITE_DBSTATUS_STMT_USED` and `SQLITE_STMTSTATUS_MEMUSED` count statement allocations without changing opcodes, bindings, result rows, auxdata or trigger programs (vdbeaux.c:1368–1449,2179–2190,3734–3793). DiagPubApi passes 332/332 and TestExplainParity 1026/1026.
     - [X] **9.4.6.c.3** The schema status test exposed two out-of-bounds reads. DEFAULT now copies the span and child together (build.c:1755–1763), and view type assignment masks `colFlags` at 16 bits (select.c:2420). DiagPubApi passes 334/334 with zero invalid reads under Valgrind and TestExplainParity passes 1026/1026.
+    - [X] **9.4.6.c.4** `sqlite3AtoF` reads each fractional digit as one byte (util.c:904–916). Valgrind reports zero invalid reads for `ALTER TABLE t ADD COLUMN y REAL DEFAULT +1.25`. TestUtil T4 places the NUL immediately before a protected page. All 2,340 parse states and double values match C. TestExplainParity passes 1026/1026.
   - [X] **9.4.6.d** `sqlite3_table_column_metadata`
   - [X] **9.4.6.e** `sqlite3_set_authorizer`
   - [X] **9.4.6.f** `sqlite3_create_collation` / `sqlite3_create_collation_v2`

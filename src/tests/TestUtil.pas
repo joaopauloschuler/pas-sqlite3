@@ -29,7 +29,7 @@ program TestUtil;
         sqlite3GetVarint. Verify size and value at boundary values.
     T2  Big-endian accessors: sqlite3Get4byte / sqlite3Put4byte round-trip.
     T3  sqlite3StrICmp: case-insensitive comparison ordering.
-    T4  sqlite3AtoF: parse "3.14", "1e100", "-0.0".
+    T4  sqlite3AtoF: parse NUL-terminated numbers at a page boundary.
     T5  PRNG: reset and generate 32 bytes; verify non-zero output and
         reproducibility after save/restore state.
     T6  Hash table: insert 20 pairs, look up all, verify values.
@@ -186,27 +186,56 @@ end;
 
 { ------------------------------------------------------------------ T4: AtoF }
 
+function libc_getpagesize: cint; cdecl; external 'c' name 'getpagesize';
+
 procedure T4_AtoF;
 var
-  d:  Double;
-  rc: i32;
+  pages: PChar;
+  pageSize: cint;
   ok: Boolean;
+
+  procedure Check(const text: AnsiString; expectedState: i32; expected: Double);
+  var
+    z: PChar;
+    d: Double;
+    rc: i32;
+  begin
+    { Leave only the terminating NUL before the inaccessible page. }
+    z := pages + pageSize - Length(text) - 1;
+    Move(PChar(text)^, z^, Length(text) + 1);
+    rc := sqlite3AtoF(z, d);
+    if (rc <> expectedState) or not CompareMem(@d, @expected, SizeOf(d)) then begin
+      Fail('T4', Format('"%s" -> rc=%d d=%g', [text, rc, d]));
+      ok := False;
+    end;
+  end;
+
 begin
   ok := True;
-
-  rc := sqlite3AtoF('3.14', d);
-  if (rc = 0) or (Abs(d - 3.14) > 1e-10) then begin
-    Fail('T4', Format('"3.14" -> rc=%d d=%g', [rc, d])); ok := False;
+  pageSize := libc_getpagesize;
+  pages := fpMMap(nil, 2 * pageSize, PROT_READ or PROT_WRITE,
+                  MAP_PRIVATE or MAP_ANONYMOUS, -1, 0);
+  if pages = MAP_FAILED then begin
+    Fail('T4', 'mmap failed');
+    Exit;
   end;
-
-  rc := sqlite3AtoF('1e100', d);
-  if (rc = 0) or (d < 1e99) then begin
-    Fail('T4', Format('"1e100" -> rc=%d d=%g', [rc, d])); ok := False;
-  end;
-
-  rc := sqlite3AtoF('-0.0', d);
-  if rc = 0 then begin
-    Fail('T4', Format('"-0.0" -> rc=%d should be non-zero', [rc])); ok := False;
+  try
+    if fpMProtect(pages + pageSize, pageSize, PROT_NONE) <> 0 then begin
+      Fail('T4', 'mprotect failed');
+      Exit;
+    end;
+    { States and values from util.c:866-978. ALTER TABLE ADD COLUMN
+      with DEFAULT +1.25 passes the five-byte token "1.25" including NUL. }
+    Check('1.25', 3, 1.25);
+    Check('3.14', 3, 3.14);
+    Check('1e100', 3, 1e100);
+    Check('-0.0', 7, -0.0);
+    Check('-.5', 3, -0.5);
+    Check('+1.25e-02', 3, 0.0125);
+    Check('1.25e+', -13, 1.25);
+    Check('+.', 0, 0.0);
+  finally
+    fpMunmap(pages, 2 * pageSize);
   end;
 
   if ok then Pass('T4: sqlite3AtoF');
