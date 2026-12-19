@@ -298,6 +298,9 @@ function csq_db_readonly(db: Pcsq_db; zDbName: PChar): Int32;
 function csq_limit(db: Pcsq_db; limitId, newLimit: Int32): Int32;
     cdecl; external LIBSQLITE3 name 'sqlite3_limit';
 
+function csq_set_authorizer(db: Pcsq_db; xAuth, pArg: Pointer): Int32;
+    cdecl; external LIBSQLITE3 name 'sqlite3_set_authorizer';
+
 function csq_db_status(db: Pcsq_db; op: Int32; pCurrent, pHighwtr: PInt32;
                        resetFlag: Int32): Int32;
     cdecl; external LIBSQLITE3 name 'sqlite3_db_status';

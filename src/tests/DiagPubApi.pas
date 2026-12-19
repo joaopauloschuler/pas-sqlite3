@@ -14,6 +14,7 @@ uses
   SysUtils,
   passqlite3types,
   passqlite3util,
+  passqlite3printf,
   passqlite3os,
   passqlite3pcache,
   passqlite3pager,
@@ -25,6 +26,7 @@ uses
   passqlite3vtab,
   passqlite3main,
   TestRowJoinCommon,
+  TestVectorCommon,
   csqlite3;
 
 var
@@ -176,6 +178,71 @@ begin
   Check('schema status close', sqlite3_close(conn) = SQLITE_OK);
 end;
 
+{ Adapt ../sqlite3/test/schema3.test 1.*.9 and 1.*.15. Client 2 caches
+  the old schema before each DDL on client 1. Only a changed cookie
+  warrants a retry at prepare.c:802,866. }
+procedure SchemaReloadTest;
+var
+  db: array[1..2] of PTsqlite3;
+  ref: array[1..2] of Pcsq_db;
+  path, refPath: AnsiString;
+  i: i32;
+
+  procedure Run(client: i32; const sql: AnsiString; expect: i32 = SQLITE_OK);
+  var
+    rc, refRc: i32;
+    rows, refRows: AnsiString;
+    msg: PAnsiChar;
+  begin
+    rows := '';
+    refRows := '';
+    rc := sqlite3_exec(db[client], PAnsiChar(sql), @PasRowCb, @rows, nil);
+    refRc := csq_exec(ref[client], PAnsiChar(sql), @CRowCb, @refRows, msg);
+    Check('schema client ' + IntToStr(client) + ' ' + sql,
+          (refRc = expect) and (rc = refRc) and (rows = refRows)
+          and (AnsiString(sqlite3_errmsg(db[client])) = csq_errmsg(ref[client]))
+          and (sqlite3_changes(db[client]) = csq_changes(ref[client])));
+    csq_free(msg);
+  end;
+
+begin
+  path := GetTempFileName('', 'pas-schema-' + IntToStr(GetProcessID));
+  refPath := GetTempFileName('', 'c-schema-' + IntToStr(GetProcessID));
+  FillChar(db, SizeOf(db), 0);
+  FillChar(ref, SizeOf(ref), 0);
+  try
+    for i := 1 to 2 do
+      if (sqlite3_open(PAnsiChar(path), @db[i]) <> SQLITE_OK)
+         or (csq_open(PAnsiChar(refPath), ref[i]) <> SQLITE_OK) then begin
+        Check('open schema client ' + IntToStr(i), False);
+        Exit;
+      end;
+    Run(1, 'CREATE TABLE t(a,b,c); INSERT INTO t VALUES(2,3,4)');
+    Run(2, 'SELECT * FROM t; BEGIN');
+    Run(1, 'ALTER TABLE t ADD COLUMN d');
+    Run(2, 'UPDATE t SET d=c');
+    Run(2, 'UPDATE t SET missing=c', SQLITE_ERROR);
+    Run(2, 'COMMIT');
+    Run(1, 'CREATE INDEX i4 ON t(a)');
+    Run(2, 'SELECT * FROM t INDEXED BY i4 ORDER BY a');
+    Run(2, 'SELECT * FROM t INDEXED BY absent', SQLITE_ERROR);
+    Run(1, 'CREATE INDEX i5 ON t(b)');
+    Run(2, 'UPDATE t INDEXED BY i5 SET a=b');
+    Run(1, 'CREATE INDEX i6 ON t(c)');
+    Run(2, 'DELETE FROM t INDEXED BY i6 WHERE a=3');
+    Run(1, 'DROP TABLE t');
+    Run(2, 'CREATE TABLE t(x)');
+    Run(2, 'CREATE TABLE t(x)', SQLITE_ERROR);
+  finally
+    for i := 1 to 2 do begin
+      sqlite3_close(db[i]);
+      csq_close(ref[i]);
+    end;
+    DeleteFile(path);
+    DeleteFile(refPath);
+  end;
+end;
+
 procedure StatementDestructor(p: Pointer); cdecl;
 begin
   Inc(stmtDestructors);
@@ -194,6 +261,228 @@ begin
   if sqlite3_db_status(sqlite3_context_db_handle(ctx), SQLITE_DBSTATUS_STMT_USED,
                        @cur, @hi, 0) = SQLITE_OK then
     sqlite3_result_int(ctx, cur);
+end;
+
+{ build.c:2903 and vdbe.c:7165. Ignore the assignment used by
+  OP_ParseSchema to find a newly created table. }
+function IgnoreSchemaTableName(p: Pointer; code: i32; tab, col, db, ctx: PAnsiChar): i32; cdecl;
+begin
+  if (code = SQLITE_UPDATE_AUTH) and (AnsiString(tab) = 'sqlite_master')
+     and (AnsiString(col) = 'tbl_name') then
+    Result := SQLITE_IGNORE
+  else
+    Result := SQLITE_OK;
+end;
+
+{ vdbemem.c:1323,1409 and select.c:2173–2200. A column name can
+  exceed the length limit even when the value fits. }
+procedure PrepareLengthTest(conn: PTsqlite3; ref: Pcsq_db);
+const
+  limit = 1000;
+var
+  oldLimit, oldRefLimit: i32;
+  name, expr, blob, ddl: AnsiString;
+  err: PAnsiChar;
+
+  procedure Probe(const title, sql: AnsiString; prepLimit: i32 = limit;
+                  expect: i32 = -1);
+  var
+    stmt: PVdbe;
+    oracle: Pcsq_stmt;
+    tail: PAnsiChar;
+    rc, refRc: i32;
+  begin
+    sqlite3_limit(conn, SQLITE_LIMIT_LENGTH, prepLimit);
+    csq_limit(ref, SQLITE_LIMIT_LENGTH, prepLimit);
+    rc := sqlite3_prepare_v2(conn, PAnsiChar(sql), -1, @stmt, nil);
+    refRc := csq_prepare_v2(ref, PAnsiChar(sql), -1, oracle, tail);
+    Check('prepare ' + title, ((expect < 0) or (refRc = expect))
+          and (rc = refRc) and ((stmt = nil) = (oracle = nil))
+          and (sqlite3_errcode(conn) = csq_errcode(ref))
+          and (AnsiString(sqlite3_errmsg(conn)) = csq_errmsg(ref)));
+    if (stmt <> nil) and (oracle <> nil) then begin
+      sqlite3_limit(conn, SQLITE_LIMIT_LENGTH, limit);
+      csq_limit(ref, SQLITE_LIMIT_LENGTH, limit);
+      Check(title + ' name and row',
+            (AnsiString(sqlite3_column_name(stmt, 0)) = csq_column_name(oracle, 0))
+            and (sqlite3_step(stmt) = SQLITE_ROW) and (csq_step(oracle) = SQLITE_ROW)
+            and (AnsiString(sqlite3_column_text(stmt, 0)) = csq_column_text(oracle, 0)));
+    end;
+    sqlite3_finalize(stmt);
+    csq_finalize(oracle);
+  end;
+
+  { vdbeapi.c:1696..1744. A failed bind clears the parameter, updates
+    the connection error and releases the rejected value immediately. }
+  procedure BindLength;
+  const
+    sql = 'SELECT typeof(?1),length(?1)';
+  var
+    stmt: PVdbe;
+    oracle: Pcsq_stmt;
+    tail: PAnsiChar;
+    data: AnsiString;
+    z: PAnsiChar;
+    before, rc, refRc: i32;
+
+    procedure CompareBind(const title: AnsiString; rc, refRc: i32);
+    begin
+      Check(title + ' connection error', (rc = refRc)
+            and (sqlite3_errcode(conn) = csq_errcode(ref))
+            and (AnsiString(sqlite3_errmsg(conn)) = csq_errmsg(ref)));
+      Check(title + ' parameter', (sqlite3_step(stmt) = SQLITE_ROW)
+            and (csq_step(oracle) = SQLITE_ROW)
+            and (AnsiString(sqlite3_column_text(stmt, 0)) = csq_column_text(oracle, 0))
+            and (sqlite3_column_int(stmt, 1) = csq_column_int(oracle, 1)));
+      sqlite3_reset(stmt);
+      csq_reset(oracle);
+    end;
+
+  begin
+    data := StringOfChar('x', limit + 1);
+    z := PAnsiChar(data);
+    rc := sqlite3_prepare_v2(conn, sql, -1, @stmt, nil);
+    refRc := csq_prepare_v2(ref, sql, -1, oracle, tail);
+    Check('prepare bind length', (rc = SQLITE_OK) and (refRc = SQLITE_OK));
+    if (stmt = nil) or (oracle = nil) then begin
+      sqlite3_finalize(stmt);
+      csq_finalize(oracle);
+      Exit;
+    end;
+    CompareBind('text at limit',
+      sqlite3_bind_text(stmt, 1, z, limit, SQLITE_TRANSIENT),
+      csq_bind_text(oracle, 1, z, limit, Pointer(-1)));
+    before := destrFires;
+    rc := sqlite3_bind_text(stmt, 1, z, -1, @ClientDataDestrCb);
+    Check('oversized text released during bind', destrFires = before + 1);
+    refRc := csq_bind_text(oracle, 1, z, -1, @ClientDataDestrCb);
+    CompareBind('oversized text', rc, refRc);
+    CompareBind('oversized blob64',
+      sqlite3_bind_blob64(stmt, 1, z, limit + 1, SQLITE_TRANSIENT),
+      csq_bind_blob64(oracle, 1, z, limit + 1, Pointer(-1)));
+    CompareBind('oversized zero-terminated UTF-8',
+      sqlite3_bind_text64(stmt, 1, z, limit + 1, SQLITE_STATIC, SQLITE_UTF8_ZT),
+      csq_bind_text64(oracle, 1, z, limit + 1, nil, SQLITE_UTF8_ZT));
+    CompareBind('short text after bind errors',
+      sqlite3_bind_text64(stmt, 1, 'abc', 3, SQLITE_STATIC, SQLITE_UTF8_ZT),
+      csq_bind_text64(oracle, 1, 'abc', 3, nil, SQLITE_UTF8_ZT));
+    sqlite3_finalize(stmt);
+    csq_finalize(oracle);
+    Check('oversized text released exactly once per engine', destrFires = before + 2);
+  end;
+
+  { printf.c:1332–1361, build.c:304,3436 and alter.c:417. A short
+    statement can need a much longer internal schema update. }
+  procedure FormatLength;
+  const
+    addColumn = 'ALTER TABLE q ADD COLUMN y DEFAULT ''x''';
+  var
+    col69, col70, uniqueTable: AnsiString;
+    acc: PSqlite3Str;
+    cAcc: Pcsq_str;
+
+    procedure Run(const title, sql: AnsiString; cap: i32 = limit;
+                  expect: i32 = SQLITE_OK);
+    var
+      rc, refRc: i32;
+      msg: PAnsiChar;
+    begin
+      sqlite3_limit(conn, SQLITE_LIMIT_LENGTH, cap);
+      csq_limit(ref, SQLITE_LIMIT_LENGTH, cap);
+      rc := sqlite3_exec(conn, PAnsiChar(sql), nil, nil, nil);
+      refRc := csq_exec(ref, PAnsiChar(sql), nil, nil, msg);
+      Check(title, (refRc = expect) and (rc = refRc)
+            and (sqlite3_errcode(conn) = csq_errcode(ref))
+            and (AnsiString(sqlite3_errmsg(conn)) = csq_errmsg(ref)));
+      csq_free(msg);
+    end;
+
+  begin
+    col69 := StringOfChar('a', 67);
+    col70 := StringOfChar('b', 68);
+    Run('create tables for formatted SQL',
+        'CREATE TABLE q(x); INSERT INTO q VALUES(2); CREATE TABLE audit(x);' +
+        'CREATE TRIGGER q_ai AFTER INSERT ON q BEGIN INSERT INTO audit VALUES(new.x); END;' +
+        'CREATE TABLE f(' + col69 + ',' + col70 + ',s DEFAULT ''' +
+        StringOfChar('c', 128) + '''); INSERT INTO f DEFAULT VALUES');
+    Run('DROP exceeds the nested SQL limit', 'DROP TABLE q', 30, SQLITE_TOOBIG);
+    Run('ADD COLUMN exceeds the nested SQL limit', addColumn, 128, SQLITE_TOOBIG);
+    Run('CREATE with automatic index', 'CREATE TABLE u(y TEXT PRIMARY KEY)', 128, SQLITE_TOOBIG);
+    Run('CREATE VIEW needs another growth', 'CREATE VIEW v AS SELECT x FROM q', 128, SQLITE_TOOBIG);
+    Run('CREATE INDEX exceeds the nested SQL limit', 'CREATE INDEX tt ON q(x)', 64, SQLITE_TOOBIG);
+    Check('install schema update authorizer',
+          (sqlite3_set_authorizer(conn, @IgnoreSchemaTableName, nil) = SQLITE_OK)
+          and (csq_set_authorizer(ref, @IgnoreSchemaTableName, nil) = SQLITE_OK));
+    Run('ignored schema update rolls back CREATE', 'CREATE TABLE u(y)', limit, SQLITE_CORRUPT);
+    sqlite3_set_authorizer(conn, nil, nil);
+    csq_set_authorizer(ref, nil, nil);
+    Probe('no extra schema rows',
+          'SELECT count(*) FROM sqlite_schema WHERE name IS NULL OR name IN (''u'',''v'',''tt'')');
+    Run('CREATE INDEX with room for schema reload', 'CREATE INDEX tt ON q(x)', 96);
+    Probe('unchanged schema', 'SELECT sql FROM sqlite_schema WHERE name=''q''');
+    Probe('unchanged row', 'SELECT x FROM q');
+    Run('retry ADD COLUMN and fire original trigger', addColumn + '; INSERT INTO q(x) VALUES(3)');
+    Probe('added default', 'SELECT y FROM q WHERE x=2');
+    Probe('trigger after rejected schema changes', 'SELECT x FROM audit');
+    Run('duplicate column needs suffix',
+        'INSERT INTO q(x) SELECT 1 FROM (SELECT 2 AS ' + col70 + ',3 AS ' + col70 + ')', 70, SQLITE_TOOBIG);
+    Probe('no trigger after oversized column suffix', 'SELECT count(*) FROM audit');
+    { build.c:5480. Exceed the cap on the first append, independent
+      of the C library's lookaside slot size. }
+    uniqueTable := StringOfChar('k', 30);
+    Run('long UNIQUE table name', 'CREATE TABLE ' + uniqueTable + '(n UNIQUE)');
+    Run('UNIQUE constraint message without stack buffer',
+        'INSERT INTO ' + uniqueTable + ' VALUES(1)', 30, SQLITE_TOOBIG);
+    Probe('row count after oversized constraint', 'SELECT count(*) FROM ' + uniqueTable);
+    Run('enable full names', 'PRAGMA full_column_names=ON');
+    Probe('full name fits stack buffer', 'SELECT ' + col69 + ' FROM f', 69, SQLITE_OK);
+    Probe('full name needs space for NUL', 'SELECT ' + col70 + ' FROM f', 70, SQLITE_TOOBIG);
+    Probe('full name with space for NUL', 'SELECT ' + col70 + ' FROM f', 71, SQLITE_OK);
+    Probe('text default at length limit', 'SELECT s FROM f', 128, SQLITE_NOMEM);
+    Run('disable full names', 'PRAGMA full_column_names=OFF', 128);
+    acc := sqlite3_str_new(conn);
+    cAcc := csq_str_new(ref);
+    sqlite3_limit(conn, SQLITE_LIMIT_LENGTH, limit);
+    csq_limit(ref, SQLITE_LIMIT_LENGTH, limit);
+    sqlite3_str_appendchar(acc, 128, 'x');
+    csq_str_appendchar(cAcc, 128, 'x');
+    Check('sqlite3_str_new keeps the original limit',
+          (sqlite3_str_errcode(acc) = csq_str_errcode(cAcc))
+          and (sqlite3_str_length(acc) = csq_str_length(cAcc)));
+    sqlite3_free(sqlite3_str_finish(acc));
+    csq_free(csq_str_finish(cAcc));
+  end;
+
+begin
+  oldLimit := sqlite3_limit(conn, SQLITE_LIMIT_LENGTH, -1);
+  oldRefLimit := csq_limit(ref, SQLITE_LIMIT_LENGTH, -1);
+  { ALTER reloads the whole schema. Run before creating len with its
+    deliberately oversized default. }
+  FormatLength;
+  sqlite3_limit(conn, SQLITE_LIMIT_LENGTH, oldLimit);
+  csq_limit(ref, SQLITE_LIMIT_LENGTH, oldRefLimit);
+  name := StringOfChar('n', limit);
+  expr := 'typeof(x''' + StringOfChar('F', limit + 2) + ''')';
+  blob := 'x''' + StringOfChar('F', 2 * (limit + 1)) + '''';
+  ddl := 'CREATE TABLE len(k, b DEFAULT ' + blob + ')';
+  err := nil;
+  Check('prepare length setup', (sqlite3_exec(conn, PAnsiChar(ddl), nil, nil, nil) = SQLITE_OK)
+        and (csq_exec(ref, PAnsiChar(ddl), nil, nil, err) = SQLITE_OK));
+  csq_free(err);
+  Probe('generated name too long', 'SELECT ' + expr);
+  Probe('short alias', 'SELECT ' + expr + ' AS n');
+  Probe('alias at limit', 'SELECT 1 AS ' + name);
+  Probe('alias over limit', 'SELECT 1 AS ' + name + 'n');
+  Probe('nested alias', 'SELECT (SELECT 1 AS ' + name + 'n) AS n');
+  Probe('oversized blob with alias', 'SELECT typeof(' + blob + ') AS n');
+  Probe('blob before lowering limit', 'SELECT typeof(' + blob + ')', oldLimit);
+  Probe('oversized blob default', 'SELECT b FROM len');
+  Probe('RETURNING name too long', 'INSERT INTO len VALUES(1,2) RETURNING ' + expr);
+  Probe('row count after failed RETURNING', 'SELECT count(*) FROM len');
+  Probe('short RETURNING alias', 'INSERT INTO len VALUES(1,2) RETURNING ' + expr + ' AS n');
+  BindLength;
+  sqlite3_limit(conn, SQLITE_LIMIT_LENGTH, oldLimit);
+  csq_limit(ref, SQLITE_LIMIT_LENGTH, oldRefLimit);
 end;
 
 { vdbe.c:1556,8955,8991. Rebinding the scalar arm must clear the old
@@ -260,6 +549,7 @@ var
 begin
   Check('statement status open', sqlite3_open(':memory:', @conn) = SQLITE_OK);
   Check('statement status C open', csq_open(':memory:', ref) = SQLITE_OK);
+  PrepareLengthTest(conn, ref);
   BloomStatusTest(conn, ref);
   Check('register live_value', sqlite3_create_function(conn, 'live_value', 1,
         SQLITE_UTF8, nil, @LiveValue, nil, nil) = SQLITE_OK);
@@ -1120,6 +1410,7 @@ begin
   Check('clientdata destrs fired on close', destrFires = 3);
 
   SchemaStatusTest;
+  SchemaReloadTest;
   StatementStatusTest;
 
   { sqlite3_open16 — UTF-16NATIVE filename. }

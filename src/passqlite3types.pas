@@ -328,6 +328,7 @@ const
   SQLITE_UTF16    = 4; { Use native byte order — SQLITE_UTF16NATIVE below }
   SQLITE_ANY      = 5; { Deprecated }
   SQLITE_UTF16_ALIGNED = 8; { sqlite3_create_collation only }
+  SQLITE_UTF8_ZT  = 16; { sqlite.h.in:5882 — zero-terminated UTF-8 }
   { Native byte order — Pas port targets little-endian (x86/x86_64). }
   SQLITE_UTF16NATIVE = SQLITE_UTF16LE;
 

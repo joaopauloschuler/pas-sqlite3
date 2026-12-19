@@ -5523,6 +5523,10 @@ begin
     is undefined → Tcl reads 0 → expected {4 3} comes back as {4 0}. }
   Tcl_LinkVar(interp, PChar('sqlite_search_count'),
               @sqlite3_search_count, TCL_LINK_INT);
+  {$IFDEF SQLITE_TEST}
+  Tcl_LinkVar(interp, PChar('sqlite_found_count'),
+              @sqlite3_found_count, TCL_LINK_INT);
+  {$ENDIF}
   { test1.c:9376..9377 Tcl_LinkVar( sqlite_interrupt_count ) — test-only
     countdown decremented per VDBE op; fires sqlite3_interrupt(db) at 0.
     interrupt.test section 3 sets it to simulate an interrupt after N steps. }

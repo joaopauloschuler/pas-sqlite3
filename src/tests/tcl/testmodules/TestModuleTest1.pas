@@ -10755,8 +10755,7 @@ type
   end;
 
 const
-  { sqliteInt.h:1902/1933 — not yet mirrored in passqlite3codegen. }
-  SQLITE_FactorOutConst = u32($00000008);
+  { sqliteInt.h:1933 — not yet mirrored in passqlite3codegen. }
   SQLITE_AllOpts        = u32($ffffffff);
 
   aOptCtrl: array[0..17] of TOptCtrlEntry = (

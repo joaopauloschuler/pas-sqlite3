@@ -39,7 +39,7 @@ if [ -f "$TEST_DIR/../manifest" ]; then
     upstream=$(awk '$1 == "F" && $2 ~ /^test\/[^/]*\.test$/ { printf "|%s|", $2 }' "$TEST_DIR/../manifest")
 fi
 
-# Internal-API markers. A file matching ANY of these is tcl-internal.
+# Internal-API markers. Verified exceptions are listed below.
 # Note: the *_common.tcl source-lines are flagged because those harnesses
 # themselves wrap private hooks (malloc fault-injection, lock primitives,
 # incremental-blob test ops).
@@ -94,12 +94,20 @@ for f in "$TEST_DIR"/*.test; do
         tag="tcl-internal"
     fi
 
-    # Keep verified promotions when the bridge supports the test controls.
+    # Keep verified promotions local to the files checked under 9.4.8.f.
     case "$base" in
-        alter.test|altercol.test|altertab.test|returning1.test)
+        alter.test|altercol.test|altertab.test|fkey2.test|returning1.test|\
+        subquery.test|without_rowid3.test)
             tag="tcl-feature" ;; # SQLITE_TESTCTRL_INTERNAL_FUNCTIONS
         date.test)  tag="tcl-feature" ;; # SQLITE_TESTCTRL_LOCALTIME_FAULT
-        selectB.test|window1.test) tag="tcl-feature" ;; # optimization_control
+        orderby1.test|orderby2.test|selectB.test|selectD.test|\
+        tkt-80ba201079.test|triggerC.test|unionall.test|window1.test|\
+        windowpushd.test|with6.test)
+            tag="tcl-feature" ;; # optimization_control
+        dbstatus.test|dbstatus2.test|func.test)
+            tag="tcl-feature" ;; # sqlite3_db_status / sqlite3_stmt_status
+        bloom1.test|schema3.test|withM.test)
+            tag="tcl-feature" ;; # lock_common.tcl / malloc_common.tcl
     esac
 
     case "$tag" in

@@ -742,6 +742,7 @@ function  sqlite3_status(op: i32; pCurrent: Pi32; pHighwater: Pi32;
 
 { Malloc layer (malloc.c + mem1.c) }
 function  sqlite3MallocSize(p: Pointer): i32;
+function  sqlite3MemIsDefault: i32;
 function  sqlite3Malloc(n: i32): Pointer;
 function  sqlite3Realloc(p: Pointer; nBytes: u64): Pointer;
 function  sqlite3MallocZero64(n: u64): Pointer;
@@ -847,6 +848,12 @@ var
     without a circular uses-clause (passqlite3pcache already uses passqlite3util).
     Mirrors C main.c:564..574 — call SetDefault when xInit==0 before copying. }
   gPCacheSetDefaultHook: procedure = nil;
+
+{ util.c:273 — shared by the VDBE and printf. TParse lives in codegen. }
+type
+  TErrorToParserFn = function(db: PTsqlite3; errCode: i32): i32;
+var
+  gErrorToParser: TErrorToParserFn;
 
 { printf hook — installed by passqlite3printf.initialization to break the
   uses cycle (passqlite3printf already imports passqlite3util).  When set,
@@ -2604,6 +2611,12 @@ end;
 
 procedure mem1_xShutdown(pAppData: Pointer); cdecl;
 begin
+end;
+
+function sqlite3MemIsDefault: i32;
+begin
+  Result := Ord((Pointer(sqlite3GlobalConfig.m.xSize) = Pointer(@mem1_xSize))
+            and (Pointer(sqlite3GlobalConfig.m.xRoundup) = Pointer(@mem1_xRoundup)));
 end;
 
 procedure sqlite3MemSetDefault;

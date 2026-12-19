@@ -37,8 +37,8 @@ Important: At the end of this document, please find:
 Correctness is defined **differentially against the C oracle**, not by hand-written
 assertions.  Two gates matter:
 
-* `bin/TestExplainParity` — the **bytecode** gate.  **1026/1026** SQL
-  statements emit byte-identical VDBE vs C as of 2026-05-06 (a3).
+* `bin/TestExplainParity` — the **bytecode** gate. All **1030/1030** SQL
+  statements match C on opcode and P1, P2, P3 and P5 at `63db8a9`.
 * `src/tests/Diag*.pas` (`DiagOps`, `DiagCast`, `DiagFunctions`, `DiagWindow`,
   `DiagTxn`, `DiagFeatureProbe`, …) — the **runtime** gates.  Each probe pins a
   narrow runtime divergence to a numbered "Open Bugs" bullet.  When a Diag
@@ -84,7 +84,7 @@ FPC porting traps that recur often enough to call out up-front:
 
 ## Phase 6 — Code generators (close the EXPLAIN gate)
 
-> TestExplainParity reports **1026 / 1026 PASS** as of 2026-05-06 (a3).
+> TestExplainParity reports **1030 / 1030 PASS** at `63db8a9` (a4).
 
 - [X] **6.8.0..6.8.6** Pragma vtab register, GenerateConstraintChecks
 - [X] **6.8.1** sqlite3Update
@@ -302,20 +302,28 @@ Windows-only entry points (`sqlite3_win32_*`) and pure typedefs are excluded.
   - [X] `strftime` appends literal runs as in date.c:1430–1436,1569.
     `DiagPubApi` checks the length boundary and `sqllimits1.test` passes
     3116/3116, including 5.20–21.
-  - [ ] Propagate SQLITE_TOOBIG to the parser for long result column
-    names (vdbeaux.c:2891–2911, vdbemem.c:1400–1409). After `.limit length 30`,
-    C rejects `SELECT typeof(x'00000000000000000000');` at prepare time.
-    Pascal returns `blob`. Adding `AS b` makes both return `blob`.
-  - [ ] Align default allocator size reporting. The linked C library and
-    shell use `ROUND8` and store the allocation size (mem1.c:129–150,178–186,232).
-    Pascal uses `malloc_usable_size`. At a LENGTH limit of 96, aggregating
-    preloaded 95-byte and 1-byte strings with `group_concat(x,'')` returns
-    96 bytes in Pascal and SQLITE_TOOBIG in C. At limit 100 with 99+1
-    bytes both report 104 bytes of capacity and both succeed.
+  - [X] Oversized result names reach the parser (9.4.8.f.3.ad–ae).
+  - [ ] Align default allocator size reporting globally (mem1.c:129–150,178–186,232).
+    Pascal still uses `malloc_usable_size`. StrAccum now accounts for the
+    reference allocator's ROUND8 locally. All 20 `group_concat` probes
+    match, including rejection at 96 bytes and success at 100.
+  - [ ] Account for lookaside capacity in StrAccum. Create k with one
+    28-byte UNIQUE column name and then lower SQLITE_LIMIT_LENGTH to 30.
+    `INSERT INTO k VALUES(1)` succeeds with the linked C library's default
+    lookaside. With lookaside disabled, C reports SQLITE_TOOBIG, as do
+    the C testfixture and Pascal (build.c:5480, printf.c:1084–1129).
 
 ---
 
 ## Phase 9 — Acceptance: differential + fuzz
+
+> At `63db8a9` on 2026-12-19, all 114 native test binaries exited successfully
+> and 5,903/5,903 assertions passed, including the seven separately built
+> TestTcl programs. TestFuzzDiff had no input in that run. Separately,
+> 392/392 differential inputs matched on all four channels after the database
+> header mask, and DiagPubApi passed 487/487. The selected Tcl sweep covered
+> 720 strict files (679 PASS, 41 SKIP) and 20 additional files (20 PASS),
+> with 241,873 subtests and no failures before the promotions in 9.4.8.f.
 
 > **a4 session 2026-06-04 (pas-soft sweep):** Verified-and-FIXED — `reservebytes` 3→0
 > (full `sqlite3BtreeSetPageSize` port incl. `nReserveWanted`, btree.c:3069..3100; 7b5c5e0);
@@ -407,27 +415,13 @@ regressions without human triage.
 > (this tasklist is the canonical divbug ledger; the old
 > `src/tests/tcl/DIVERGENCES.md` skeleton was removed).
 >
-> **Timing & timeout rules (read before launching a run — 2026-05-16).**
-> The driver applies a **20 s per-test watchdog**; the full MANIFEST
-> (~959 entries) takes ~25 min unsharded and will be killed by any
-> 20-min outer wall-clock (CI, `timeout`, agent harnesses).  Always
-> shard 4-way — but **run the shards sequentially, never in parallel**:
-> concurrent shards OOM-kill each other (silent partial results) due to
-> stacked page caches + per-shard `libpassqlite3tcl.so` + tclsh
-> footprints on a typical workstation.  Sequential 4-shard cost is
-> ~25–60 min wall-clock.  See `README.md` → "Upstream Tcl test suite"
-> for the exact command.  The same rule applies to running multiple
-> `bin/Test*` binaries — `run_regression.sh` is already sequential;
-> keep manual invocations the same way.  Three test files currently exceed the
-> watchdog and **burn the entire shard-2 budget** if left in:
-> `pragma4.test`, `printf.test`, `securedel.test` (tracked as
-> `9.4.divbug.86`; sibling `.84` covers `select4.test` /
-> `writecrash.test` / `securedel2.test`).  Until those are fixed or
-> moved to `src/tests/tcl/SKIP.md`, shard 2 will not complete under
-> 25 min — accept the partial result or skip them.  Most `FAIL` lines
-> in shard logs are `pas-soft` and already cited in `STATUS.txt`; the
-> only signal that matters is `REGRESSION (pas-strict FAIL): <path>`
-> from `src/tests/tcl/check_status_regression.sh`.
+> **Run Tcl shards and native test binaries sequentially.** Concurrent
+> runs can exhaust RAM and leave incomplete logs. The driver allows
+> 30 seconds per file by default and longer for designated tests
+> (see 9.4.divbug.84, 86 and 100). Follow the [shard commands](README.md#running-the-default-feature-sweep)
+> and check the number of results before accepting a sweep. Both
+> `--gate strict` and `check_status_regression.sh` reject `pas-strict`
+> failures and warn about skipped strict files.
 
 - [X] **9.4.1** Inventory
   - [X] **9.4.1.a** Inventory script `src/tests/tcl/inventory.sh`
@@ -656,7 +650,8 @@ regressions without human triage.
   - [X] **9.4.8.c** Strict gate
   - [X] **9.4.8.d** Coverage check
   - [X] **9.4.8.e** Regression archive
-  - [ ] **9.4.8.f** Complete triage of the 223 remaining deferred files in shards 1–5 (206 tcl-internal, 17 tcl-perf). The two tcl-feature timeouts under 9.4.8.f.6 bring the STATUS.txt total to 225 pas-skip rows. Shard ranges refer to the original 229 rows. [Select each group by citation](README.md#selecting-files) with `--category all`. Only spot checks have run through the new selector. Each row still needs pas-strict, pas-soft with a live divbug cite, or pas-skip with a named blocker before closing its group.
+  - [ ] **9.4.8.f** Complete triage of the 206 remaining deferred files in shards 1–5 (189 tcl-internal, 17 tcl-perf). The two tcl-feature timeouts under 9.4.8.f.6 bring the STATUS.txt total to 208 pas-skip rows. Shard ranges refer to the original 229 rows. [Select each group by citation](README.md#selecting-files) with `--category all`. Each row still needs pas-strict, pas-soft with a live divbug cite, or pas-skip with a named blocker before closing its group.
+    - [X] The default sweep now covers 983 tcl-feature files (970 pas-strict, 11 pas-soft and 2 pas-skip). `inventory.sh` preserves the 17 new promotions by filename alongside the seven earlier ones. `windowE.test` was already tcl-feature and now passes 9/9 under pas-strict (9.4.divbug.95). After `0cd933e`, all 18 newly strict files passed twice with the default watchdog, 18,055 subtests per run. The passing performance tests `autoindex1.test`, `in4.test` and `select2.test` remain opt-in.
     - [ ] **9.4.8.f.1** sweep shard 1/5 — alphabetical rows 1–46. `analyze9.test` and `atomic2.test` exit cleanly with zero reported subtests on this build. Recheck with stat4 and atomic batch write support respectively.
       - [X] **9.4.8.f.1.a** `alter.test` passes 119/119 and joins tcl-feature / pas-strict. Fixed internal function visibility (9.3), nested WITH scope during trigger rename (19.1), ORDER BY plan lifetime (19.3) and STRICT default validation (20.2). TestExplainParity 1026/1026.
       - [X] **9.4.8.f.1.b** `autoindex1.test` passes 39/39. CTEs and FROM subqueries derive column names after wildcard expansion and before name resolution (select.c:2260–2285,5810–5831,5892–5893,6010–6016), preserving `sheep_no` in the automatic index plan for 600a. For a fixed CTE width mismatch, setup terms check missing sources before reporting the width and defer nested column resolution (select.c:5796–5831). DiagColName passes 34/34, `colname.test` 67/67 and TestExplainParity 1026/1026.
@@ -713,15 +708,25 @@ regressions without human triage.
         - INSERT on a view skips allocation of table and index record registers (insert.c:1273–1287). TestBytecodeParity passes 34/34 including the INSTEAD OF trigger with and without RETURNING. TestExplainParity passes 1030/1030.
       - [X] **9.4.8.f.3.ac** A partially ordered scan sorts the remaining keys one block at a time (where.c:75, select.c:703–865,1225–1228,1718–1892,8295–8304). With (2,202),(4,−2⁶³),(3,303),(2,201), both the indexed INSERT and the window over an ordered subquery stop before overflow and store (2,201). The trigger and both databases match C byte for byte. All 35,806 focused comparisons and 41 active Tcl files pass, including orderby6.test. TestLimitOffset passes 163/163, TestBytecodeParity 37/37 and TestExplainParity 1030/1030.
         - Of 117 additional Tcl EXPLAIN comparisons, 63 now match. The 54 remaining differences also occurred before block sorting. They include separate Copy instructions after DISTINCT becomes GROUP BY and register allocation for row-value IN subqueries.
+      - [X] **9.4.8.f.3.ad** Both VDBE string setters forward SQLITE_TOOBIG to the current parser (vdbemem.c:1323,1409, util.c:273, vdbeaux.c:2891, select.c:2173–2200). At a 1000-byte limit, `SELECT typeof(x'…')` with 501 BLOB bytes fails at prepare unless given a short alias. All 1,572 focused comparisons match C, including the target and trigger rows after failed RETURNING. DiagPubApi passes 422/422, TestExplainParity 1030/1030 and sqllimits1.test 3116/3116.
+        - Oversized text and blob bindings set the connection error to SQLITE_TOOBIG and clear the parameter (vdbeapi.c:1696–1744). The shared bindText also handles zero-terminated UTF-8. All 321 bind and recovery checks, 96 nested callback and reprepare checks, and 1,120 RETURNING checks match C. DiagPubApi passes 435/435 and all 37 focused Tcl files pass.
+      - [X] **9.4.8.f.3.ae** Internal printf uses StrAccum and reports failed growth to the parser (printf.c:129–133,1084–1129,1347–1362). CREATE uses the nested schema UPDATE and INSERT (build.c:2903,4460, insert.c:1430, vdbe.c:7152). At limit 128 the rejected ADD COLUMN leaves q and its trigger intact. All 2,044 original comparisons and 1,692 additional DDL cases match C. The database is byte-identical after recovery and reopen.
+        - Generated names, duplicate suffixes, text defaults and UNIQUE messages use the reference buffers (select.c:2191,2306, vdbemem.c:1867, build.c:5480). The Tcl oracle agrees on all 312 constraint and 45 duplicate-name probes. DiagPubApi passes 469/469, TestExplainParity 1030/1030 and sqllimits1.test 3116/3116.
+        - A filtered OP_ParseSchema must find a row (vdbe.c:7165–7170). Ignoring sqlite_master.tbl_name during CREATE now rolls back the incomplete schema entry. All 168 authorizer cases and 84 disk recovery cases match C, including main and attached database bytes after reopen. DiagPubApi passes 471/471.
+      - [X] **9.4.8.f.3.af** Use one checkSchema flag for lookup errors and prepare (sqliteInt.h:3906, prepare.c:797–804, update.c:501, select.c:5484, build.c:1392). After another client changes the schema, UPDATE, INDEXED BY and CREATE retry on a stale schema cookie. schema3.test passes 44/44, DiagPubApi 487/487 and TestExplainParity 1030/1030. All 162 reopened databases match C byte for byte.
+        - [ ] Denying every SQLITE_READ on `SELECT * FROM t` for `t(a,b,c)` reports t.c instead of t.a. Pascal's expandStar calls the authorizer for b and c after a is denied (resolve.c:842,2229). This also occurs without a schema change and accounts for six of 162 callback and result comparisons. Both engines reject the statement.
+      - [X] **9.4.8.f.3.ag** The SQLITE_TEST Tcl variable `sqlite_found_count` counts Found, NotFound and IfNoHope probes, excluding NoConflict (vdbe.c:116,5348–5373, test1.c:9368). IfNoHope now skips the lookup when seekHit covers the prefix. On an index over (a,b), a matching first IN value needs zero prefix probes and an initial miss needs one. All 19 EXPLAIN programs, counters and results match C, including the deferred delete in 15.1.7. fkey2.test passes 1216/1216, without_rowid3.test 1197/1197, in6.test 10/10 and TestExplainParity 1030/1030.
     - [ ] **9.4.8.f.4** sweep shard 4/5 — rows 139–184
-      - [ ] **9.4.8.f.4.a** `subquery.test` passes 80/81, including all 13 affinity checks in 11.*. Case 10.2 still differs in EXPLAIN QUERY PLAN. Pascal scans v2 then searches t1 using x12. C searches t1 using x11 then v2 using an automatic covering index.
+      - [X] **9.4.8.f.4.a** `subquery.test` passes 81/81, including all 13 affinity checks in 11.*. In 10.2 EXPLAIN QUERY PLAN now searches t1 using x11 and then v2 using an automatic covering index.
       - [X] **9.4.8.f.4.b** Compound SELECTs preserve compatible column affinities. `sqlite3ExprDataType` now accounts for column and subquery affinities, CASE results, concatenation and numeric operators (expr.c:97–165, select.c:2377–2398). For example, the integer 1 still equals '01' after a UNION with a REAL column. All 372 focused UNION affinity probes match C. TestGroupOrder passes 49/49 and TestExplainParity 1026/1026.
       - [X] **9.4.8.f.4.c** `subquery.test` 10.4 keeps the recursive CTE as the outer loop after the affinity correction. SELECT propagates the planner’s row estimate and reduces it for recursive UNION queues that discard duplicates (select.c:8283–8291). The plan scans deltasof and searches blob by rowid.
       - [X] **9.4.8.f.4.d** `with3.test` 3.1.2–3 and `subquery.test` 10.4 preserve the expected join order. Full scans use the planner’s row estimate and filter adjustments (where.c:3037–3126, 4172, 6417–6440, 7079). The old four-row estimate hid the difference between LIMIT 1 and LIMIT 1000000. All 76 focused recursive plans match C. TestWhereSimple passes 46/46, TestWherePlanner 679/679 and TestExplainParity 1026/1026.
       - [X] **9.4.8.f.4.e** Count pre-bound outer columns in every intervening name context. Nested scalar, IN and EXISTS subqueries see each outer row, independent IN subqueries stay cached and only independent CTEs share materialisations (resolve.c:845–852, 1368–1391, 1929–1938, select.c:8122–8128). TestUpdateCorrelated passes 49/49, TestCteOuterID 30/30, subquery2.test 30/30 and TestExplainParity 1026/1026.
       - [X] **9.4.8.f.4.f** Local and outer SELECTs use the same bare column lookup. Ambiguous references fail at prepare time, including in arguments to table-valued functions. RIGHT and FULL JOIN preserve unmatched keys through nested subqueries (resolve.c:437–469, 752–784). All 90 focused join probes match C. TestUpdateCorrelated passes 53/53 and TestExplainParity 1026/1026.
       - [ ] **9.4.8.f.4.g** For `INSERT INTO dst SELECT (SELECT (SELECT * FROM (SELECT v))) FROM src z ORDER BY z.k`, both scalar subqueries are correlated and the database bytes match C. Tcl EXPLAIN still omits the CO-ROUTINE line and estimates 216 for the subquery scan instead of 64 (select.c:8054–8056).
-    - [ ] **9.4.8.f.5** sweep shard 5/5 — rows 185–229. `windowpushd.test` passes 35/35 under `--category tcl-internal`. Promoted `window1.test` to tcl-feature and pas-strict (see **9.4.divbug.97.a**).
+      - [X] **9.4.8.f.4.h** `sqlite3GetVdbe` checks `SQLITE_FactorOutConst` before enabling constant factoring (select.c:2472–2482, sqliteInt.h:1902). With `optimization_control db factor-constants 0`, all five focused SELECT programs match C. Upstream `tkt-80ba201079.test` now passes 14/14 including the EXPLAIN comparison in 150. `triggerC.test` passes 119/119 including 14.2.
+        - [ ] With `factor-constants 1` the Tcl command disables other optimizations (test1.c:8338–8356). Pascal still emits ReleaseReg for `SELECT n+42 FROM q` on `q(n)` (vdbeaux.c:1508). The trigger program in triggerC-14 also differs in coroutine addresses with either setting. Both engines insert (1,2,3).
+    - [ ] **9.4.8.f.5** sweep shard 5/5 — rows 185–229. `windowpushd.test` passes 35/35 and joins `window1.test` (see **9.4.divbug.97.a**) in tcl-feature and pas-strict.
     - [ ] **9.4.8.f.6** re-probe long-running skips `writecrash.test` + `securedel2.test` — still 240 s watchdog timeouts with 0 subtests in the 2026-06-09 sweep (ex-divbug.84, closed; siblings select4/printf now PASS and were promoted to pas-strict)
   - [ ] **9.4.8.g** PORTED-but-UNTESTED features. The historical `tcl-failed-tests.md` includes 91 pas-strict files with zero reported subtests, now counted as SKIP. Some exit before their first `do_test` because `tester_min.tcl` mirrors an oracle without the matching `ENABLE_*` option. Build oracle and port variants with the option, enable the capability, sweep the gated tests and review their STATUS.txt rows. Engine gaps where the current oracle already has the feature are tracked under **6.41**.
     - [ ] **9.4.8.g.1** **stat4** — opt in with `STAT4=1` in build.sh (10.1.42.b.7). The planner sets SQLITE_BLDF2_2NDPASS when STAT4 revises an equality estimate. sqlite3WhereBegin still needs to rebuild the candidate loops in that case (where.c:3518–3524,7083–7102). Build a `-DSQLITE_ENABLE_STAT4` oracle, flip `stat4=1`, sweep analyze3/5/6/8/D/E/F/G, skipscan5/6, tkt-cbd054fa6b (11 currently-empty files).
