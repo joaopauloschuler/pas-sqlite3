@@ -13026,7 +13026,12 @@ var
         if pLookup <> nil then
         begin
           Inc(pE^.op2, pLookup^.nNestedSelect);
-          pLookup^.ncFlags := pLookup^.ncFlags or NC_HasAgg;
+          { resolve.c:1347..1353. ANYORDER has the same bit as
+            NC_OrderAgg but the opposite meaning. One order-sensitive
+            aggregate requires ordered input for its owning SELECT. }
+          pLookup^.ncFlags := pLookup^.ncFlags or NC_HasAgg
+            or i32((pDef_^.funcFlags xor SQLITE_FUNC_ANYORDER)
+                   and (SQLITE_FUNC_MINMAX or SQLITE_FUNC_ANYORDER));
         end;
       end;
     end;
@@ -13036,12 +13041,14 @@ var
     expression separate, including aggregates bound here from within a
     scalar subquery. }
   function ResolveListExpr(pExpr: PExpr): i32;
+  const
+    aggFlags = NC_HasAgg or NC_MinMaxAgg or NC_HasWin or NC_OrderAgg;
   var
     savedHasAgg: i32;
   begin
     if pExpr = nil then Exit(WRC_Continue);
-    savedHasAgg := sSelectNC.ncFlags and (NC_HasAgg or NC_HasWin);
-    sSelectNC.ncFlags := sSelectNC.ncFlags and not (NC_HasAgg or NC_HasWin);
+    savedHasAgg := sSelectNC.ncFlags and aggFlags;
+    sSelectNC.ncFlags := sSelectNC.ncFlags and not aggFlags;
     Result := ResolveExpr(pExpr);
     ExprSetProperty(pExpr, u32(sSelectNC.ncFlags and (NC_HasAgg or NC_HasWin)));
     sSelectNC.ncFlags := sSelectNC.ncFlags or savedHasAgg;
@@ -13439,8 +13446,9 @@ begin
   { resolve.c:1953..1966 — check NC_HasAgg after the result list,
     including any subqueries that bind an aggregate to this SELECT.
     Later clauses cannot change the number of result rows. }
-  if (sSelectNC.ncFlags and NC_HasAgg) <> 0 then
-    p^.selFlags := p^.selFlags or SF_Aggregate;
+  if (p^.pGroupBy <> nil) or ((sSelectNC.ncFlags and NC_HasAgg) <> 0) then
+    p^.selFlags := p^.selFlags or SF_Aggregate
+      or u32(sSelectNC.ncFlags and (NC_MinMaxAgg or NC_OrderAgg));
   sSelectNC.uNC.pEList := p^.pEList;
   sSelectNC.ncFlags := sSelectNC.ncFlags or NC_UEList;
   { resolve.c:1956..1985. Decide before resolving HAVING, WHERE or ORDER BY.
@@ -35246,6 +35254,10 @@ begin
          and ((pSubFC^.selFlags and SF_Aggregate) = 0)
          { ORDER BY drop preconditions (select.c:7826..7832). }
          and (pSubFC^.pOrderBy <> nil)
+         { C rewrites windows before this pass (select.c:7687). Here
+           defer omission until the rewritten SELECT has SF_OrderByReqd
+           (window.c:1084) and owns the original FROM terms. }
+         and (p^.pWin = nil)
          and ((p^.pOrderBy <> nil) or (pTabList^.nSrc > 1))   { (5) }
          and (pSubFC^.pLimit = nil)                            { (1) }
          and ((pSubFC^.selFlags and (SF_OrderByReqd or SF_Recursive)) = 0) { (2)(6) }
@@ -65622,14 +65634,16 @@ begin
   fd.zName     := nm;
 end;
 begin
-  MakeAgg(aBuiltinAgg[0], 0, AGG_ENC or SQLITE_FUNC_COUNT, @countStep, @countFinal, 'count', @countInverse);
-  MakeAgg(aBuiltinAgg[1], 1, AGG_ENC or SQLITE_FUNC_COUNT, @countStep, @countFinal, 'count', @countInverse);
+  MakeAgg(aBuiltinAgg[0], 0, AGG_ENC or SQLITE_FUNC_COUNT or SQLITE_FUNC_ANYORDER,
+          @countStep, @countFinal, 'count', @countInverse);
+  MakeAgg(aBuiltinAgg[1], 1, AGG_ENC or SQLITE_FUNC_ANYORDER,
+          @countStep, @countFinal, 'count', @countInverse);
   MakeAgg(aBuiltinAgg[2], 1, AGG_ENC, @sumStep,  @sumFinal,   'sum',   @sumInverse);
   MakeAgg(aBuiltinAgg[3], 1, AGG_ENC, @sumStep,  @totalFinal, 'total', @sumInverse);
   MakeAgg(aBuiltinAgg[4], 1, AGG_ENC, @sumStep,  @avgFinal,   'avg',   @sumInverse);
-  MakeAgg(aBuiltinAgg[5], 1, AGG_ENC or SQLITE_FUNC_MINMAX or SQLITE_FUNC_NEEDCOLL,
+  MakeAgg(aBuiltinAgg[5], 1, AGG_ENC or SQLITE_FUNC_MINMAX or SQLITE_FUNC_NEEDCOLL or SQLITE_FUNC_ANYORDER,
           @minStep, @minMaxFinal, 'min', nil, @minMaxValue);
-  MakeAgg(aBuiltinAgg[6], 1, AGG_ENC or SQLITE_FUNC_MINMAX or SQLITE_FUNC_NEEDCOLL,
+  MakeAgg(aBuiltinAgg[6], 1, AGG_ENC or SQLITE_FUNC_MINMAX or SQLITE_FUNC_NEEDCOLL or SQLITE_FUNC_ANYORDER,
           @maxStep, @minMaxFinal, 'max', nil, @minMaxValue);
   MakeAgg(aBuiltinAgg[7], 1, AGG_ENC, @groupConcatStep, @groupConcatFinal, 'group_concat',
           @groupConcatInverse, @groupConcatValue);

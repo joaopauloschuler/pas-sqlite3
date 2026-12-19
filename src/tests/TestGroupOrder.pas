@@ -755,6 +755,57 @@ begin
            'SELECT row_number() OVER () FROM g GROUP BY grp ' +
            'UNION SELECT v+1 FROM a WHERE v<4) SELECT v FROM a RETURNING v,rowid', 2);
 
+  { 9.4.8.f.3.j — the outer ORDER BY sorts results after aggregation.
+    A join can also make the inner sort a candidate for omission. }
+  RjExpect(db, 'T164 preserve input order for group_concat',
+           'SELECT group_concat(a) FROM (SELECT val AS a FROM g ' +
+           'WHERE grp=''a'' ORDER BY a DESC) ORDER BY 1', '2,1', failures);
+  RjExpect(db, 'T165 a filtered aggregate among min, max and count needs ordered input',
+           'SELECT min(a),group_concat(a) FILTER(WHERE a>=2) AS seq,max(a),count(*) ' +
+           'FROM (SELECT val AS a FROM g ORDER BY val DESC) ORDER BY seq',
+           '1|100,20,10,2|100|5', failures);
+  RjExpect(db, 'T166 aggregate ORDER BY changes only its own inputs',
+           'SELECT group_concat(a ORDER BY a),json_group_array(a) ' +
+           'FROM (SELECT val AS a FROM g ORDER BY val DESC) ORDER BY 1',
+           '1,2,10,20,100|[100,20,10,2,1]', failures);
+  RjExpect(db, 'T167 the outer SELECT owns the correlated aggregate',
+           'SELECT (SELECT group_concat(a)) AS seq FROM ' +
+           '(SELECT val AS a FROM g ORDER BY val DESC) ORDER BY seq',
+           '100,20,10,2,1', failures);
+  RjExpect(db, 'T168 preserve input order through a join without outer ORDER BY',
+           'SELECT group_concat(a) FROM (SELECT val AS a FROM g ORDER BY val DESC) ' +
+           'CROSS JOIN (SELECT 1)', '100,20,10,2,1', failures);
+  { An unnecessary sort would evaluate abs() and raise integer overflow.
+    The independent subquery owns its own order-sensitive aggregate. }
+  RjExpect(db, 'T169 both forms of count, min and max can omit the input sort',
+           'SELECT count(*),count(a),min(a),max(a),(SELECT group_concat(val) FROM g) ' +
+           'FROM (SELECT val AS a FROM g ORDER BY abs(-9223372036854775808)) ORDER BY 1',
+           '5|5|1|100|1,2,10,20,100', failures);
+  RjExpect(db, 'T170 ordered summation avoids intermediate integer overflow',
+           'SELECT sum(a) FROM (SELECT column1 AS a FROM ' +
+           '(VALUES(9223372036854775807),(1),(-1)) ORDER BY 1) ORDER BY 1',
+           '9223372036854775807', failures);
+  RjExpect(db, 'T171 the window sees ordered rows before the result sort',
+           'SELECT a,group_concat(a) OVER () FROM (SELECT val AS a FROM g ' +
+           'WHERE grp=''a'' ORDER BY a DESC) ORDER BY a', '1|2,1;2|2,1', failures);
+  RjExpect(db, 'T172 aggregate input order survives the window rewrite',
+           'SELECT group_concat(a),row_number() OVER () FROM (SELECT val AS a FROM g ' +
+           'WHERE grp=''a'' ORDER BY a DESC) ORDER BY 1', '2,1|1', failures);
+  RjRunDdl(db, 'DELETE FROM saved');
+  RjRunDdl(db, 'DELETE FROM audit');
+  RjExpect(db, 'T173 string_agg reads sorted VALUES during INSERT',
+           'INSERT INTO saved SELECT string_agg(a,'':'') FROM ' +
+           '(SELECT column1 AS a FROM (VALUES(1),(2)) ORDER BY 1 DESC) ' +
+           'ORDER BY 1 RETURNING v', '2:1', failures);
+  RjExpect(db, 'T174 grouped INSERT preserves order within JSON arrays',
+           'INSERT INTO saved SELECT json_group_array(a) FROM ' +
+           '(SELECT grp,val AS a FROM g ORDER BY val DESC) ' +
+           'GROUP BY grp ORDER BY grp RETURNING v', '[2,1];[20,10];[100]', failures);
+  RjExpect(db, 'T175 table stores the ordered aggregate results',
+           'SELECT v FROM saved ORDER BY rowid', '2:1;[2,1];[20,10];[100]', failures);
+  RjExpect(db, 'T176 trigger sees the ordered aggregate results',
+           'SELECT v FROM audit ORDER BY rowid', '2:1;[2,1];[20,10];[100]', failures);
+
   sqlite3_close(db);
 
   if failures = 0 then begin
