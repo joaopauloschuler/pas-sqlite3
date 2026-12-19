@@ -344,6 +344,14 @@ begin
         sqlite3_limit(db, 0, 50000) = 1000000000);
   Check('limit LENGTH read back',
         sqlite3_limit(db, 0, -1) = 50000);
+  { ../sqlite3/test/sqllimits1.test 5.20-21 at the limit above. The
+    expanded date and final literal must leave room for the terminator. }
+  Check('strftime literal fits below LENGTH',
+        sqlite3_exec(db, 'SELECT strftime(''%Y-%m-%d '' || printf(''%049988d'',0),''2008-01-02'')',
+                     nil, nil, nil) = SQLITE_OK);
+  Check('strftime literal needs a terminator at LENGTH',
+        sqlite3_exec(db, 'SELECT strftime(''%Y-%m-%d '' || printf(''%049989d'',0),''2008-01-02'')',
+                     nil, nil, nil) = SQLITE_TOOBIG);
   { sqliteLimit.h:26, main.c:3035 — SQLITE_MIN_LENGTH is 30. }
   Check('limit LENGTH set 1 returns previous value',
         sqlite3_limit(db, 0, 1) = 50000);

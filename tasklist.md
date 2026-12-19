@@ -299,6 +299,15 @@ Windows-only entry points (`sqlite3_win32_*`) and pure typedefs are excluded.
 - [X] **8.x.memused** db^.pnBytesFreed dry-run accounting honoured
 - [X] **8.x.limits** `DiagPubApi` checks the 30-byte LENGTH floor and
   `sqlite3_soft_heap_limit(0)` with and without a hard heap limit.
+  - [X] `strftime` appends literal runs as in date.c:1430–1436,1569.
+    `DiagPubApi` checks the length boundary and `sqllimits1.test` passes
+    3116/3116, including 5.20–21.
+  - [ ] Align default allocator size reporting. The linked C library and
+    shell use `ROUND8` and store the allocation size (mem1.c:129–150,178–186,232).
+    Pascal uses `malloc_usable_size`. At a LENGTH limit of 96, aggregating
+    preloaded 95-byte and 1-byte strings with `group_concat(x,'')` returns
+    96 bytes in Pascal and SQLITE_TOOBIG in C. At limit 100 with 99+1
+    bytes both report 104 bytes of capacity and both succeed.
 
 ---
 

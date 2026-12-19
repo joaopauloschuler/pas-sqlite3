@@ -70720,7 +70720,7 @@ var
   buf: array[0..255] of AnsiChar;
   pStr: PSqlite3Str;
   db: PTsqlite3;
-  p: PAnsiChar;
+  p, zLiteral: PAnsiChar;
   c: AnsiChar;
   y2, m2, d2, h2, mn2: i32;
   s2: Double;
@@ -70775,12 +70775,15 @@ begin
   pStr := sqlite3_str_new(db);
   if pStr = nil then begin sqlite3_result_error_nomem(pCtx); Exit; end;
   pStr^.mxAlloc := u32(db^.aLimit[SQLITE_LIMIT_LENGTH]);
-  p  := zFmt;
+  { date.c:1430-1436,1569. Append each literal run in one call. Splitting
+    a run can change which growth request reaches SQLITE_LIMIT_LENGTH. }
+  p := zFmt;
+  zLiteral := p;
   while p^ <> #0 do begin
-    if p^ <> '%' then begin
-      sqlite3_str_appendchar(pStr, 1, p^);
-    end else begin
+    if p^ = '%' then begin
+      if zLiteral < p then sqlite3_str_append(pStr, zLiteral, i32(p - zLiteral));
       Inc(p);
+      zLiteral := p + 1;
       c := p^;
       case c of
         'Y': begin snpFmt(8, buf, '%04d', [y2]); sqlite3_str_append(pStr, buf, StrLen(buf)); end;
@@ -70911,6 +70914,7 @@ begin
     end;
     Inc(p);
   end;
+  if zLiteral < p then sqlite3_str_append(pStr, zLiteral, i32(p - zLiteral));
   { sqlite3ResultStrAccum (printf.c:1223) — finish the accumulator.
     On error emit the code; if a buffer was actually allocated return its
     contents, else (empty/never-allocated) return the empty string. }
