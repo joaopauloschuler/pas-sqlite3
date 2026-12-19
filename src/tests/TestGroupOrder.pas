@@ -549,6 +549,52 @@ begin
            'SELECT sum(val ORDER BY CASE WHEN val=10 THEN abs(-9223372036854775808) END) ' +
            'FILTER(WHERE val<>10) FROM g', '123', failures);
 
+  { select.c:2853..2885 — a multi-row VALUES emits each result list
+    without allocating accumulators for its aggregate expressions. }
+  RjRunDdl(db, 'DELETE FROM saved');
+  RjRunDdl(db, 'DELETE FROM audit');
+  ExpectError('T121 first VALUES row has no accumulator',
+              'INSERT INTO saved VALUES(sum(1 ORDER BY 1) FILTER(WHERE 1)),(7)',
+              'misuse of aggregate: sum()');
+  ExpectError('T122 second VALUES row has no accumulator',
+              'INSERT INTO saved VALUES(7),(count(1 ORDER BY 1) FILTER(WHERE 1))',
+              'misuse of aggregate: count()');
+  ExpectError('T123 unused branch in a VALUES expression still compiles',
+              'INSERT INTO saved VALUES(CASE WHEN 0 THEN ' +
+              'group_concat(1 ORDER BY 1) FILTER(WHERE 1) ELSE 9 END),(7)',
+              'misuse of aggregate: group_concat()');
+  ExpectError('T124 WITH keeps all three rows in the VALUES loop',
+              'INSERT INTO saved WITH a AS (SELECT 1) ' +
+              'VALUES(7),(8),(sum(1 ORDER BY 1) FILTER(WHERE 1))',
+              'misuse of aggregate: sum()');
+  ExpectError('T125 VALUES in FROM also has no accumulator',
+              'INSERT INTO saved SELECT * FROM ' +
+              '(VALUES(sum(1 ORDER BY 1) FILTER(WHERE 1)),(7))',
+              'misuse of aggregate: sum()');
+  RjExpect(db, 'T126 invalid VALUES writes never fire the trigger',
+           'SELECT (SELECT count(*) FROM saved), (SELECT count(*) FROM audit)',
+           '0|0', failures);
+  { insert.c:690..699 — a nonconstant row added to a coroutine starts
+    a regular UNION ALL arm. A scalar SELECT also has its own accumulator. }
+  RjRunDdl(db, 'INSERT INTO saved VALUES(7),(8),(sum(1 ORDER BY 1) FILTER(WHERE 1))');
+  RjRunDdl(db, 'INSERT INTO saved VALUES((SELECT sum(2 ORDER BY 1) FILTER(WHERE 1))),(3)');
+  RjRunDdl(db, 'INSERT INTO saved SELECT sum(4 ORDER BY 1) FILTER(WHERE 1) ' +
+               'UNION ALL SELECT 5');
+  RjExpect(db, 'T127 coroutine fallback, scalar subquery and explicit UNION ALL',
+           'SELECT v FROM saved ORDER BY rowid', '7;8;1;2;3;4;5', failures);
+  RjExpect(db, 'T128 trigger observes each accepted row',
+           'SELECT v FROM audit ORDER BY rowid', '7;8;1;2;3;4;5', failures);
+  RjExpect(db, 'T129 scalar VALUES compiles only the first row',
+           'SELECT (VALUES(9),(sum(1 ORDER BY 1) FILTER(WHERE 1)))', '9', failures);
+  RjExpect(db, 'T130 EXISTS skips VALUES expressions',
+           'SELECT EXISTS(VALUES(sum(1 ORDER BY 1) FILTER(WHERE 1)),(7))', '1', failures);
+  RjExpect(db, 'T131 a window in the first row requires regular compound processing',
+           'SELECT * FROM (VALUES(max(2) OVER ()),(sum(1 ORDER BY 1) FILTER(WHERE 1)))',
+           '2;1', failures);
+  RjExpect(db, 'T132 a window in the last row also affects the first row',
+           'SELECT * FROM (VALUES(sum(1 ORDER BY 1) FILTER(WHERE 1)),(max(2) OVER ()))',
+           '1;2', failures);
+
   sqlite3_close(db);
 
   if failures = 0 then begin

@@ -998,14 +998,7 @@ type
     nVtabLock:       i32;           { 304: virtual tables to lock }
     nHeight:         i32;           { 308: expression tree height }
     addrExplain:     i32;           { 312: address of current OP_Explain }
-    nMultiValueSuppress: i32;       { 316: transient — when >0, suppress the
-                                      compound-dispatch structural EQP nodes and
-                                      per-arm "SCAN CONSTANT ROW" for an
-                                      SF_MultiValue (VALUES) compound; the
-                                      multiSelectValues arm emits one
-                                      "SCAN N CONSTANT ROWS" node instead.
-                                      Reuses the former _pad316 slot (no layout
-                                      change). }
+    nMultiValueSuppress: i32;       { 316: reserved for layout compatibility }
     pVList:          Pointer;       { 320: variable name-number mapping }
     pReprepare:      PVdbe;         { 328: VM being reprepared }
     zTail:           PAnsiChar;     { 336: SQL text past last semicolon }
@@ -24618,8 +24611,7 @@ procedure explainConstantRow(pParse: PParse; p: PSelect);
 var
   v: PVdbe;
 begin
-  if (p = nil) or ((p^.selFlags and SF_MultiValue) <> 0)
-     or (pParse^.nMultiValueSuppress <> 0) then Exit;
+  if (p = nil) or ((p^.selFlags and SF_MultiValue) <> 0) then Exit;
   v := sqlite3GetVdbe(pParse);
   if v = nil then Exit;
   sqlite3VdbeAddOp4(v, OP_Explain, sqlite3VdbeCurrentAddr(v),
@@ -34710,7 +34702,136 @@ var
   msvRow:       i32;        { multiSelectValues — number of CONSTANT ROWS }
   msvShowAll:   i32;        { multiSelectValues — bShowAll (pLimit=0) }
   msvWalk:      PSelect;    { multiSelectValues — pPrior walker }
-  vMsv:         PVdbe;      { multiSelectValues — vdbe handle }
+
+  { select.c:1140..1524 — common inner loop for a VALUES row and
+    a SELECT without a FROM clause. Both use the caller's destination. }
+  procedure EmitNoFromRow(pRow: PSelect; isDistinct, addrEnd: i32);
+  var
+    pEList: PExprList;
+    nResultCol, r1, r2, r3, nKeyNF, addrTestNF, iiNF: i32;
+    pSOItemsNF: PExprListItem;
+  begin
+    pEList := pRow^.pEList;
+    nResultCol := pEList^.nExpr;
+    { selectInnerLoop (select.c:1169..1176,1293..1301).  Skip a qualifying
+      row before evaluating its expressions or writing a scalar result.
+      Even though a single row needs no deduplication, DISTINCT still
+      evaluates its expressions before OFFSET. }
+    if isDistinct = 0 then
+      codeOffset(v, pRow^.iOffset, addrEnd);
+    pDest^.nSdst := nResultCol;
+    if pDest^.iSdst = 0 then
+    begin
+      pDest^.iSdst := pParse^.nMem + 1;
+      pParse^.nMem := pParse^.nMem + nResultCol;
+    end;
+    { Keep the existing register layout for the coroutine started
+      by sqlite3MultiValues on its first pair of constant rows. }
+    if ((pRow^.selFlags and SF_MultiValue) <> 0) and (pRow^.pPrior = nil)
+       and (pDest^.eDest = SRT_Coroutine) then
+      Inc(pParse^.nMem, 3);
+    if pDest^.eDest <> SRT_Exists then
+      sqlite3ExprCodeExprList(pParse, pEList, pDest^.iSdst, 0, SQLITE_ECEL_DUP);
+    if isDistinct <> 0 then
+      codeOffset(v, pRow^.iOffset, addrEnd);
+    if pDest^.eDest = SRT_Output then
+      sqlite3VdbeAddOp2(v, OP_ResultRow, pDest^.iSdst, nResultCol)
+    else if pDest^.eDest = SRT_Coroutine then
+      sqlite3VdbeAddOp1(v, OP_Yield, pDest^.iSDParm)
+    else if pDest^.eDest = SRT_Exists then
+      { selectInnerLoop SRT_Exists arm (select.c:1412..1416): the inner
+        SELECT produced a row, so flip iSDParm to 1.  No need to evaluate
+        the result list (suppressed above). }
+      sqlite3VdbeAddOp2(v, OP_Integer, 1, pDest^.iSDParm)
+    else if pDest^.eDest = SRT_Set then
+    begin
+      { selectInnerLoop SRT_Set arm (select.c:1384..1407): MakeRecord the
+        result columns with the affinity stored in dest.zAffSdst, then
+        IdxInsert into iParm.  Bloom-filter side-write skipped — no-FROM
+        path doesn't allocate iSDParm2.  This closes the codegen gap that
+        prevented `(a,b) IN (VALUES(1,2),(3,4))` from materialising rows
+        into the eph table when the compound UNION ALL recurses into each
+        leaf no-FROM SELECT with SRT_Set. }
+      r1 := sqlite3GetTempReg(pParse);
+      sqlite3VdbeAddOp4(v, OP_MakeRecord, pDest^.iSdst, nResultCol, r1,
+                        pDest^.zAffSdst, nResultCol);
+      sqlite3VdbeAddOp4Int(v, OP_IdxInsert, pDest^.iSDParm, r1,
+                           pDest^.iSdst, nResultCol);
+      sqlite3ReleaseTempReg(pParse, r1);
+    end
+    else if pDest^.eDest = SRT_Mem then
+    begin
+      { DISTINCT with OFFSET uses separate registers (expr.c:3911..3926).
+        Copy only a surviving row to the scalar result (select.c:1429..1434). }
+      if pDest^.iSdst <> pDest^.iSDParm then
+        sqlite3VdbeAddOp3(v, OP_Copy, pDest^.iSdst, pDest^.iSDParm, nResultCol - 1);
+    end
+    else if pDest^.eDest = SRT_Discard then
+    begin
+      { SRT_Discard — `SELECT <expr-list>;` in a trigger body (codeTriggerProgram
+        @ TK_SELECT step).  Result columns were just evaluated above (the
+        evaluation matters for side-effects: RAISE() emits OP_Halt inside
+        ExprCode), but no per-row output is needed.  Mirrors selectInnerLoop's
+        SRT_Discard arm (select.c:1377..1380). }
+    end
+    else if (pDest^.eDest = SRT_Queue) or (pDest^.eDest = SRT_DistQueue) then
+    begin
+      { SRT_Queue / SRT_DistQueue — used by generateWithRecursiveQuery's
+        setup arm when ORDER BY is present (the recursive-CTE Queue is a
+        sorted ephemeral keyed on ORDER BY columns + sequence + payload).
+        Mirrors selectInnerLoop SRT_DistQueue/SRT_Queue arm
+        (select.c:1469..1510, codegen.pas:20146..20179). }
+      Assert(pDest^.pOrderBy <> nil);
+      nKeyNF := pDest^.pOrderBy^.nExpr;
+      r1 := sqlite3GetTempReg(pParse);
+      r2 := sqlite3GetTempRange(pParse, nKeyNF + 2);
+      r3 := r2 + nKeyNF + 1;
+      addrTestNF := 0;
+      if pDest^.eDest = SRT_DistQueue then
+        addrTestNF := sqlite3VdbeAddOp4Int(v, OP_Found, pDest^.iSDParm + 1, 0,
+                                           pDest^.iSdst, nResultCol);
+      sqlite3VdbeAddOp3(v, OP_MakeRecord, pDest^.iSdst, nResultCol, r3);
+      if pDest^.eDest = SRT_DistQueue then
+      begin
+        sqlite3VdbeAddOp2(v, OP_IdxInsert, pDest^.iSDParm + 1, r3);
+        sqlite3VdbeChangeP5(v, OPFLAG_USESEEKRESULT);
+      end;
+      pSOItemsNF := ExprListItems(pDest^.pOrderBy);
+      for iiNF := 0 to nKeyNF - 1 do
+        sqlite3VdbeAddOp2(v, OP_SCopy,
+          pDest^.iSdst + i32(pSOItemsNF[iiNF].u.x.iOrderByCol) - 1, r2 + iiNF);
+      sqlite3VdbeAddOp2(v, OP_Sequence, pDest^.iSDParm, r2 + nKeyNF);
+      sqlite3VdbeAddOp3(v, OP_MakeRecord, r2, nKeyNF + 2, r1);
+      sqlite3VdbeAddOp4Int(v, OP_IdxInsert, pDest^.iSDParm, r1, r2, nKeyNF + 2);
+      if addrTestNF <> 0 then sqlite3VdbeJumpHere(v, addrTestNF);
+      sqlite3ReleaseTempReg(pParse, r1);
+      sqlite3ReleaseTempRange(pParse, r2, nKeyNF + 2);
+    end
+    else
+    begin
+      { SRT_EphemTab / SRT_Table / SRT_Fifo / SRT_DistFifo — append the row
+        to a rowid-keyed eph cursor (selectInnerLoop SRT_Table arm,
+        select.c:1349..1370).  SRT_DistFifo also pre-emits IdxInsert into
+        the dedup cursor at iSDParm+1 (selectInnerLoop:1338..1346). }
+      r1 := sqlite3GetTempReg(pParse);
+      r2 := sqlite3GetTempReg(pParse);
+      sqlite3VdbeAddOp3(v, OP_MakeRecord, pDest^.iSdst, nResultCol, r1);
+      if pDest^.eDest = SRT_DistFifo then
+      begin
+        { select.c:1334..1338 — Found short-circuits IdxInsert + NewRowid +
+          Insert when the row is already present in the dedup index. }
+        sqlite3VdbeAddOp4Int(v, OP_Found, pDest^.iSDParm + 1,
+                             sqlite3VdbeCurrentAddr(v) + 4, r1, 0);
+        sqlite3VdbeAddOp4Int(v, OP_IdxInsert, pDest^.iSDParm + 1, r1,
+          pDest^.iSdst, nResultCol);
+      end;
+      sqlite3VdbeAddOp2(v, OP_NewRowid, pDest^.iSDParm, r2);
+      sqlite3VdbeAddOp3(v, OP_Insert, pDest^.iSDParm, r1, r2);
+      sqlite3VdbeChangeP5(v, OPFLAG_APPEND);
+      sqlite3ReleaseTempReg(pParse, r2);
+      sqlite3ReleaseTempReg(pParse, r1);
+    end;
+  end;
 
   { select.c:8122..8128 — a correlated CTE needs its own materialisation
     at each use, including a use inside another scalar subquery (with3-4.1). }
@@ -35603,44 +35724,37 @@ begin
       Result := SQLITE_OK;
       Exit;
     end;
-    { multiSelectValues (select.c:2853..2885, dispatched at select.c:2963) —
-      a compound that originates from a VALUES clause (SF_MultiValue on the
-      right-most term) is narrated as ONE "SCAN N CONSTANT ROWS" node, NOT
-      as the generic COMPOUND QUERY / LEFT-MOST SUBQUERY / UNION ALL tree
-      with a per-arm "SCAN CONSTANT ROW".  The row-producing bytecode is
-      byte-identical between the generic compound dispatch and C's
-      multiSelectValues for a VALUES clause (no LIMIT → no inter-arm IfNot
-      gate), so rather than re-implement selectInnerLoop here we (a) emit the
-      single SCAN node, then (b) raise pParse^.nMultiValueSuppress so the
-      generic dispatch below skips its structural EQP nodes and each arm's
-      "SCAN CONSTANT ROW", and (c) run the generic dispatch for the codegen.
-      Counting: bShowAll = (pLimit=0); for the scalar `(VALUES(1),(2))` case
-      C adds LIMIT 1 and shows just 1 row.  pParse^.eParseMode<>NORMAL view
-      bodies still carry SF_MultiValue (sqlite3MultiValues:48040). }
-    if ((p^.selFlags and SF_MultiValue) <> 0)
-       and (pParse^.nMultiValueSuppress = 0) then
+    { select.c:2853..2885 — VALUES rows have no aggregate accumulators.
+      Emit their result lists directly unless any row needs a window.
+      A scalar subquery only evaluates the first row. }
+    if (p^.selFlags and SF_MultiValue) <> 0 then
     begin
       msvRow := 1;
       msvShowAll := Ord(p^.pLimit = nil);
       msvWalk := p;
-      while msvWalk^.pPrior <> nil do
+      while (msvWalk^.pWin = nil) and (msvWalk^.pPrior <> nil) do
       begin
         msvWalk := msvWalk^.pPrior;
         Inc(msvRow, msvShowAll);
       end;
-      vMsv := sqlite3GetVdbe(pParse);
-      if vMsv <> nil then
+      if msvWalk^.pWin = nil then
       begin
+        v := sqlite3GetVdbe(pParse);
+        if v = nil then Exit(SQLITE_NOMEM);
         if msvRow = 1 then
           sqlite3VdbeExplain(pParse, 0, 'SCAN %d CONSTANT ROW', [PtrInt(msvRow)])
         else
           sqlite3VdbeExplain(pParse, 0, 'SCAN %d CONSTANT ROWS', [PtrInt(msvRow)]);
+        while msvWalk <> nil do
+        begin
+          EmitNoFromRow(msvWalk, 0, 1);
+          if msvShowAll = 0 then Break;
+          msvWalk^.nSelectRow := i16(msvRow);
+          msvWalk := msvWalk^.pNext;
+        end;
+        if pParse^.nErr <> 0 then Exit(SQLITE_ERROR);
+        Exit(SQLITE_OK);
       end;
-      Inc(pParse^.nMultiValueSuppress);
-      rcSel := sqlite3Select(pParse, p, pDest);
-      Dec(pParse^.nMultiValueSuppress);
-      Result := rcSel;
-      Exit;
     end;
     { Compound-SELECT — UNION ALL arm of multiSelect (select.c:2998..3050).
       TK_ALL / no-ORDER-BY / non-recursive.  Optional LIMIT/OFFSET
@@ -35704,8 +35818,7 @@ begin
         node so every arm's SCAN nests under the compound tree.  The push order
         and the per-arm "UNION ALL" node + final pop mirror C exactly; the
         emission self-gates on EXPLAIN QUERY PLAN mode inside sqlite3VdbeExplain. }
-      if (pPriorSel^.pPrior = nil)
-         and (pParse^.nMultiValueSuppress = 0) then
+      if pPriorSel^.pPrior = nil then
       begin
         sqlite3VdbeExplain(pParse, 1, 'COMPOUND QUERY', []);
         sqlite3VdbeExplain(pParse, 1, 'LEFT-MOST SUBQUERY', []);
@@ -35728,8 +35841,7 @@ begin
         sqlite3Select has no such trailing pop, so it must be issued here.
         Gate on the same condition that pushed LEFT-MOST (pPriorSel^.pPrior =
         nil) so nested multi-arm compounds don't over-pop. }
-      if (pPriorSel^.pPrior = nil)
-         and (pParse^.nMultiValueSuppress = 0) then
+      if pPriorSel^.pPrior = nil then
         sqlite3VdbeExplainPop(pParse);
 
       { Drop the duplicated LIMIT Expr (select.c:3013..3014). }
@@ -35757,8 +35869,7 @@ begin
         { ExplainQueryPlan((pParse, 1, "UNION ALL")) — select.c:3029.  Pushed
           before recursing into the right arm so its SCAN nests under the
           UNION ALL node. }
-        if pParse^.nMultiValueSuppress = 0 then
-          sqlite3VdbeExplain(pParse, 1, 'UNION ALL', []);
+        sqlite3VdbeExplain(pParse, 1, 'UNION ALL', []);
         {$IFDEF SQLITE_DEBUG}
         { 10.1.42.a.1 — TREETRACE(0x200) "multiSelect UNION ALL right..."
           (select.c:3030).  Pairs with the "left" breadcrumb; printed
@@ -35771,8 +35882,7 @@ begin
         { Pop the "UNION ALL" node coded above.  In C this is done by the
           right-arm's own sqlite3Select tail (select.c:8962); replicated here
           because this port's sqlite3Select does not auto-pop. }
-        if pParse^.nMultiValueSuppress = 0 then
-          sqlite3VdbeExplainPop(pParse);
+        sqlite3VdbeExplainPop(pParse);
         if addrLimJmp <> 0 then
         begin
           vdbeUA := sqlite3GetVdbe(pParse);
@@ -35781,8 +35891,7 @@ begin
       end;
       { ExplainQueryPlanPop (select.c:3045..3048) — pop the "COMPOUND QUERY"
         node once the right-most arm has been coded (p^.pNext = nil). }
-      if (p^.pNext = nil)
-         and (pParse^.nMultiValueSuppress = 0) then
+      if p^.pNext = nil then
         sqlite3VdbeExplainPop(pParse);
       p^.selFlags         := savedFlagsP;
       pPriorSel^.selFlags := savedFlagsPP;
@@ -35882,8 +35991,6 @@ begin
     v := sqlite3GetVdbe(pParse);
     if v = nil then begin Result := SQLITE_NOMEM; Exit; end;
     if pDest^.eDest = SRT_Output then sqlite3GenerateColumnNames(pParse, p);
-    pEList := p^.pEList;
-    nResultCol := pEList^.nExpr;
     { LIMIT/OFFSET on no-FROM SELECT (6.10 step 9(e)).  Allocate a tail
       label, run computeLimitRegisters (early-init for constant LIMIT,
       MustBeInt+IfNot for non-constant; OP_OffsetLimit when OFFSET is
@@ -35900,134 +36007,7 @@ begin
     explainConstantRow(pParse, p);
     if p^.pWhere <> nil then
       codeNoFromWhere(pParse, p^.pWhere, addrEndNoFrom);
-    { selectInnerLoop (select.c:1169..1176,1293..1301).  Skip a qualifying
-      row before evaluating its expressions or writing a scalar result.
-      Even though a single row needs no deduplication, DISTINCT still
-      evaluates its expressions before OFFSET. }
-    if sDistinctIsTnct = 0 then
-      codeOffset(v, p^.iOffset, addrEndNoFrom);
-    pDest^.nSdst := nResultCol;
-    if pDest^.iSdst = 0 then
-    begin
-      pDest^.iSdst := pParse^.nMem + 1;
-      pParse^.nMem := pParse^.nMem + nResultCol;
-    end;
-    { Multi-row VALUES coroutine register-numbering parity (Phase 6.8.6
-      step 5).  C's selectInnerLoop / multiSelectValues route allocates a
-      few transient temp regs while emitting the per-row Integer/Yield
-      body; sqlite3GetTempReg bumps pParse^.nMem and ReleaseTempReg
-      returns to the free pool but does NOT decrement nMem.  Our no-FROM
-      fast path bypasses selectInnerLoop entirely and so misses those
-      bumps — the downstream sqlite3Insert aRegIdx allocation then ends
-      up 3 registers below C, surfacing as MakeRecord p3 = 11 vs 14 on
-      `INSERT INTO t VALUES(...),(...)`.  Pre-bump nMem by the same
-      delta when the recursive Select is the body of a multi-row VALUES
-      coroutine (SF_MultiValue + SRT_Coroutine) so the consumer's
-      register layout aligns with C. }
-    if ((p^.selFlags and SF_MultiValue) <> 0)
-       and (pDest^.eDest = SRT_Coroutine) then
-      pParse^.nMem := pParse^.nMem + 3;
-    if pDest^.eDest <> SRT_Exists then
-      sqlite3ExprCodeExprList(pParse, pEList, pDest^.iSdst, 0, SQLITE_ECEL_DUP);
-    if sDistinctIsTnct <> 0 then
-      codeOffset(v, p^.iOffset, addrEndNoFrom);
-    if pDest^.eDest = SRT_Output then
-      sqlite3VdbeAddOp2(v, OP_ResultRow, pDest^.iSdst, nResultCol)
-    else if pDest^.eDest = SRT_Coroutine then
-      sqlite3VdbeAddOp1(v, OP_Yield, pDest^.iSDParm)
-    else if pDest^.eDest = SRT_Exists then
-      { selectInnerLoop SRT_Exists arm (select.c:1412..1416): the inner
-        SELECT produced a row, so flip iSDParm to 1.  No need to evaluate
-        the result list (suppressed above). }
-      sqlite3VdbeAddOp2(v, OP_Integer, 1, pDest^.iSDParm)
-    else if pDest^.eDest = SRT_Set then
-    begin
-      { selectInnerLoop SRT_Set arm (select.c:1384..1407): MakeRecord the
-        result columns with the affinity stored in dest.zAffSdst, then
-        IdxInsert into iParm.  Bloom-filter side-write skipped — no-FROM
-        path doesn't allocate iSDParm2.  This closes the codegen gap that
-        prevented `(a,b) IN (VALUES(1,2),(3,4))` from materialising rows
-        into the eph table when the compound UNION ALL recurses into each
-        leaf no-FROM SELECT with SRT_Set. }
-      r1 := sqlite3GetTempReg(pParse);
-      sqlite3VdbeAddOp4(v, OP_MakeRecord, pDest^.iSdst, nResultCol, r1,
-                        pDest^.zAffSdst, nResultCol);
-      sqlite3VdbeAddOp4Int(v, OP_IdxInsert, pDest^.iSDParm, r1,
-                           pDest^.iSdst, nResultCol);
-      sqlite3ReleaseTempReg(pParse, r1);
-    end
-    else if pDest^.eDest = SRT_Mem then
-    begin
-      { DISTINCT with OFFSET uses separate registers (expr.c:3911..3926).
-        Copy only a surviving row to the scalar result (select.c:1429..1434). }
-      if pDest^.iSdst <> pDest^.iSDParm then
-        sqlite3VdbeAddOp3(v, OP_Copy, pDest^.iSdst, pDest^.iSDParm, nResultCol - 1);
-    end
-    else if pDest^.eDest = SRT_Discard then
-    begin
-      { SRT_Discard — `SELECT <expr-list>;` in a trigger body (codeTriggerProgram
-        @ TK_SELECT step).  Result columns were just evaluated above (the
-        evaluation matters for side-effects: RAISE() emits OP_Halt inside
-        ExprCode), but no per-row output is needed.  Mirrors selectInnerLoop's
-        SRT_Discard arm (select.c:1377..1380). }
-    end
-    else if (pDest^.eDest = SRT_Queue) or (pDest^.eDest = SRT_DistQueue) then
-    begin
-      { SRT_Queue / SRT_DistQueue — used by generateWithRecursiveQuery's
-        setup arm when ORDER BY is present (the recursive-CTE Queue is a
-        sorted ephemeral keyed on ORDER BY columns + sequence + payload).
-        Mirrors selectInnerLoop SRT_DistQueue/SRT_Queue arm
-        (select.c:1469..1510, codegen.pas:20146..20179). }
-      Assert(pDest^.pOrderBy <> nil);
-      nKeyNF := pDest^.pOrderBy^.nExpr;
-      r1 := sqlite3GetTempReg(pParse);
-      r2 := sqlite3GetTempRange(pParse, nKeyNF + 2);
-      r3 := r2 + nKeyNF + 1;
-      addrTestNF := 0;
-      if pDest^.eDest = SRT_DistQueue then
-        addrTestNF := sqlite3VdbeAddOp4Int(v, OP_Found, pDest^.iSDParm + 1, 0,
-                                           pDest^.iSdst, nResultCol);
-      sqlite3VdbeAddOp3(v, OP_MakeRecord, pDest^.iSdst, nResultCol, r3);
-      if pDest^.eDest = SRT_DistQueue then
-      begin
-        sqlite3VdbeAddOp2(v, OP_IdxInsert, pDest^.iSDParm + 1, r3);
-        sqlite3VdbeChangeP5(v, OPFLAG_USESEEKRESULT);
-      end;
-      pSOItemsNF := ExprListItems(pDest^.pOrderBy);
-      for iiNF := 0 to nKeyNF - 1 do
-        sqlite3VdbeAddOp2(v, OP_SCopy,
-          pDest^.iSdst + i32(pSOItemsNF[iiNF].u.x.iOrderByCol) - 1, r2 + iiNF);
-      sqlite3VdbeAddOp2(v, OP_Sequence, pDest^.iSDParm, r2 + nKeyNF);
-      sqlite3VdbeAddOp3(v, OP_MakeRecord, r2, nKeyNF + 2, r1);
-      sqlite3VdbeAddOp4Int(v, OP_IdxInsert, pDest^.iSDParm, r1, r2, nKeyNF + 2);
-      if addrTestNF <> 0 then sqlite3VdbeJumpHere(v, addrTestNF);
-      sqlite3ReleaseTempReg(pParse, r1);
-      sqlite3ReleaseTempRange(pParse, r2, nKeyNF + 2);
-    end
-    else
-    begin
-      { SRT_EphemTab / SRT_Table / SRT_Fifo / SRT_DistFifo — append the row
-        to a rowid-keyed eph cursor (selectInnerLoop SRT_Table arm,
-        select.c:1349..1370).  SRT_DistFifo also pre-emits IdxInsert into
-        the dedup cursor at iSDParm+1 (selectInnerLoop:1338..1346). }
-      r1 := sqlite3GetTempReg(pParse);
-      r2 := sqlite3GetTempReg(pParse);
-      sqlite3VdbeAddOp3(v, OP_MakeRecord, pDest^.iSdst, nResultCol, r1);
-      if pDest^.eDest = SRT_DistFifo then
-      begin
-        { select.c:1334..1338 — Found short-circuits IdxInsert + NewRowid +
-          Insert when the row is already present in the dedup index. }
-        sqlite3VdbeAddOp4Int(v, OP_Found, pDest^.iSDParm + 1,
-                             sqlite3VdbeCurrentAddr(v) + 4, r1, 0);
-        sqlite3VdbeAddOp4Int(v, OP_IdxInsert, pDest^.iSDParm + 1, r1,
-          pDest^.iSdst, nResultCol);
-      end;
-      sqlite3VdbeAddOp2(v, OP_NewRowid, pDest^.iSDParm, r2);
-      sqlite3VdbeAddOp3(v, OP_Insert, pDest^.iSDParm, r1, r2);
-      sqlite3VdbeChangeP5(v, OPFLAG_APPEND);
-      sqlite3ReleaseTempReg(pParse, r2);
-      sqlite3ReleaseTempReg(pParse, r1);
-    end;
+    EmitNoFromRow(p, sDistinctIsTnct, addrEndNoFrom);
     { LIMIT — decrement and break when zero.  No-op when iLimit is unset. }
     if p^.iLimit <> 0 then
       sqlite3VdbeAddOp2(v, OP_DecrJumpZero, p^.iLimit, addrEndNoFrom);
