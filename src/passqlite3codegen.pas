@@ -15093,13 +15093,15 @@ begin
   pParent := p;
   while pParent <> nil do
   begin
+    { select.c:4574,4595..4599,4617. Only enlarging a FROM list
+      changes pSubitem. Rebinding it on every UNION ALL arm would
+      also impose the outer CROSS JOIN on earlier single-source arms. }
+    jointype := pSubitem^.fg.jointype;
     Assert(pSub <> nil);
     pSubSrc := pSub^.pSrc;
     nSubSrc := pSubSrc^.nSrc;
     pSrc := pParent^.pSrc;
     pSrcItems := SrcListItems(pSrc);
-    pSubitem := @pSrcItems[iFrom];
-    jointype := pSubitem^.fg.jointype;
 
     if nSubSrc > 1 then
     begin
