@@ -2462,6 +2462,7 @@ procedure sqlite3DequoteToken(p: PToken);
 { Error reporting }
 procedure sqlite3ErrorMsg(pParse: PParse; zFormat: PAnsiChar);
 procedure sqlite3RecordErrorOffsetOfExpr(db: PTsqlite3; pExpr: PExpr);
+procedure sqlite3ExprOrderByAggregateError(pParse: PParse; pExpr: PExpr);
 
 { Phase-6.5 stubs needed now: AffinityType, ParserAddCleanup, RenameExprUnmap }
 function  sqlite3AffinityType(zIn: PAnsiChar; pColl: Pointer): AnsiChar;
@@ -2474,6 +2475,7 @@ procedure sqlite3VdbeAddDblquoteStr(db: PTsqlite3; pVdbe: PVdbe;
   z: PAnsiChar);
 
 { Phase 6.7 — window.c public API }
+function  exprIsWindowFunc(pE: PExpr): Boolean;
 procedure sqlite3WindowDelete(db: PTsqlite3; p: PWindow);
 procedure sqlite3WindowListDelete(db: PTsqlite3; p: PWindow);
 function  sqlite3WindowDup(db: PTsqlite3; pOwner: PExpr;
@@ -4298,7 +4300,8 @@ end;
   so callers (sqlite3NestedParse, sqlite3_prepare_v2) can surface
   the exact failure reason instead of a bare nErr=1.  No %T fidelity
   yet; that remains a deferred reduced-fidelity item. }
-procedure sqlite3ErrorMsg(pParse: PParse; zFormat: PAnsiChar);
+procedure sqlite3ErrorMsgArgs(pParse: PParse; zFormat: PAnsiChar;
+  const args: array of const);
 var
   zMsg: PAnsiChar;
   db: PTsqlite3;
@@ -4310,7 +4313,7 @@ begin
     during message formatting can stamp the real byte offset. }
   if db <> nil then db^.errByteOffset := -2;
   if zFormat <> nil then
-    zMsg := sqlite3MPrintf(db, zFormat, [])
+    zMsg := sqlite3MPrintf(db, zFormat, args)
   else
     zMsg := nil;
   { util.c:252 — if nothing recorded a real offset, clamp -2 back to -1. }
@@ -4334,6 +4337,11 @@ begin
   pParse^.zErrMsg := zMsg;
 end;
 
+procedure sqlite3ErrorMsg(pParse: PParse; zFormat: PAnsiChar);
+begin
+  sqlite3ErrorMsgArgs(pParse, zFormat, []);
+end;
+
 { printf.c:1066..1075 — record the start-byte offset of pExpr (or its
   left-most descendant carrying a real offset) on db^.errByteOffset, so
   that a downstream parse-error message can point at the right column. }
@@ -4346,6 +4354,15 @@ begin
   if pExpr = nil then Exit;
   if (pExpr^.flags and EP_FromDDL) <> 0 then Exit;
   db^.errByteOffset := pExpr^.w.iOfst;
+end;
+
+{ expr.c:1203..1207 — shared by the parser for OVER and the resolver
+  for scalar calls. }
+procedure sqlite3ExprOrderByAggregateError(pParse: PParse; pExpr: PExpr);
+begin
+  sqlite3ErrorMsgArgs(pParse,
+    'ORDER BY may not be used with non-aggregate %s()', [pExpr^.u.zToken]);
+  sqlite3RecordErrorOffsetOfExpr(pParse^.db, pExpr);
 end;
 
 procedure sqlite3DequoteExpr(p: PExpr);
@@ -9716,7 +9733,24 @@ begin
           and ((db^.mDbFlags and DBFLAG_InternalFunc) = 0) then
     Result := nil
   else
+  begin
+    { resolve.c:1280..1290 — check scalar functions in both SELECT
+      and standalone expressions (VALUES, UPDATE and DELETE). FILTER
+      takes precedence over ORDER BY. OVER has its own diagnostic. }
+    if not Assigned(Result^.xFinalize) and not InRenameObject(pParse)
+       and not exprIsWindowFunc(pExpr) then
+    begin
+      if ExprHasProperty(pExpr, EP_WinFunc) then
+      begin
+        sqlite3ErrorMsgArgs(pParse,
+          'FILTER may not be used with non-aggregate %s()', [zName]);
+        sqlite3RecordErrorOffsetOfExpr(db, pExpr);
+      end
+      else if pExpr^.pLeft <> nil then
+        sqlite3ExprOrderByAggregateError(pParse, pExpr);
+    end;
     Exit;
+  end;
 
   { The rename pass only needs token positions (resolve.c:1234). }
   if InRenameObject(pParse) then Exit;
@@ -9749,6 +9783,7 @@ procedure flagUnresolvedTKID(pParse: PParse; pE: PExpr; ncIsDDL: Boolean);
 var
   i:      i32;
   pList_: PExprList;
+  pDef:   PTFuncDef;
   dqsOK:  Boolean;
   dbFlags: u64;
 begin
@@ -9870,8 +9905,21 @@ begin
     if (pE^.u.zToken <> nil) and ExprUseXList(pE) then
     begin
       if pE^.x.pList <> nil then i := pE^.x.pList^.nExpr else i := 0;
-      resolveFunctionName(pParse, pE, i);
+      pDef := resolveFunctionName(pParse, pE, i);
       if pParse^.nErr <> 0 then Exit;
+      { resolve.c:1245..1257 — standalone expressions do not allow
+        ordered or filtered aggregates, even in an unused branch. }
+      if (pDef <> nil) and Assigned(pDef^.xFinalize)
+         and ((pE^.pLeft <> nil) or ExprHasProperty(pE, EP_WinFunc))
+         and not exprIsWindowFunc(pE) and not InRenameObject(pParse) then
+      begin
+        if (pDef^.funcFlags and SQLITE_FUNC_WINDOW) <> 0 then
+          sqlite3ErrorMsgArgs(pParse, 'misuse of window function %s()', [pE^.u.zToken])
+        else
+          sqlite3ErrorMsgArgs(pParse, 'misuse of aggregate function %s()', [pE^.u.zToken]);
+        sqlite3RecordErrorOffsetOfExpr(pParse^.db, pE);
+        Exit;
+      end;
     end;
   end;
   if ExprHasProperty(pE, EP_TokenOnly or EP_Leaf) then Exit;
@@ -12964,20 +13012,6 @@ var
         end;
         if (pDef_ <> nil) and (not InRenameObject(pParse)) then
         begin
-          { resolve.c:1280..1286 — FILTER may not be used with a non-aggregate
-            function.  Fires when is_agg=0 (pDef^.xFinalize nil) and the
-            parser attached a FILTER clause (EP_WinFunc set).  Required for
-            filter1-2.1: `SELECT upper(a) FILTER (WHERE a=1) FROM t1` must
-            error rather than silently dropping the FILTER and returning
-            all rows. }
-          if (not Assigned(pDef_^.xFinalize))
-             and ExprHasProperty(pE, EP_WinFunc) then
-          begin
-            sqlite3ErrorMsg(pParse, sqlite3MPrintf(pParse^.db,
-              'FILTER may not be used with non-aggregate %s()',
-              [pE^.u.zToken]));
-            sqlite3RecordErrorOffsetOfExpr(pParse^.db, pE);
-          end;
           { resolve.c:1314..1325. Resolve the window in its SELECT's
             name context, while enclosing WITH scopes are still visible.
             WindowUpdate first copies a named window's expression lists.
@@ -13016,19 +13050,6 @@ var
               pLookup^.ncFlags := pLookup^.ncFlags or NC_HasAgg;
             end;
           end;
-        end;
-        { divbug.14 (residual aggorderby-1.3) — resolve.c:1288..1290.  If
-          the resolved FuncDef is NOT an aggregate (xFinalize nil) and the
-          TK_FUNCTION node carries an attached ORDER BY (parser put it in
-          pLeft as a TK_ORDER node), raise
-            "ORDER BY may not be used with non-aggregate <name>()". }
-        if (pDef_ <> nil) and (not Assigned(pDef_^.xFinalize))
-           and (pE^.pLeft <> nil) then
-        begin
-          sqlite3ErrorMsg(pParse, sqlite3MPrintf(pParse^.db,
-            'ORDER BY may not be used with non-aggregate %s()',
-            [pE^.u.zToken]));
-          sqlite3RecordErrorOffsetOfExpr(pParse^.db, pE);
         end;
       end;
     end;

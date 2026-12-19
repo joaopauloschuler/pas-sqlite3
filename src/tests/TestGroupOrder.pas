@@ -490,6 +490,65 @@ begin
               'SELECT 99 AS k FROM g GROUP BY 99',
               '1st GROUP BY term out of range - should be between 1 and 1');
 
+  { 9.4.divbug.17.e — FILTER and OVER share EP_WinFunc. An aggregate
+    with just FILTER can still sort the rows that pass its predicate. }
+  RjExpect(db, 'T105 ordered sum filters the input rows',
+           'SELECT sum(1 ORDER BY val) FILTER(WHERE val=2) FROM g',
+           '1', failures);
+  RjExpect(db, 'T106 filtered ordered aggregates with no matching rows',
+           'SELECT sum(val ORDER BY grp) FILTER(WHERE 0), ' +
+           'count(val ORDER BY grp) FILTER(WHERE 0) FROM g',
+           'NULL|0', failures);
+  RjExpect(db, 'T107 DISTINCT removes repeated keys after filtering',
+           'SELECT group_concat(DISTINCT grp ORDER BY grp DESC) ' +
+           'FILTER(WHERE val<100) FROM g', 'b,a', failures);
+  RjExpect(db, 'T108 HAVING subquery reads the ordered aggregate alias',
+           'SELECT sum(val ORDER BY val) FILTER(WHERE val<20) AS s ' +
+           'FROM g HAVING (SELECT s)=13', '13', failures);
+  RjRunDdl(db, 'DELETE FROM saved');
+  RjRunDdl(db, 'DELETE FROM audit');
+  RjRunDdl(db, 'INSERT INTO saved SELECT group_concat(val,'':'' ORDER BY val DESC) ' +
+               'FILTER(WHERE val<>10) AS s FROM g GROUP BY grp ' +
+               'HAVING s IS NOT NULL ORDER BY grp');
+  RjExpect(db, 'T109 grouped insert and trigger preserve the ordered values',
+           'SELECT saved.v,audit.v FROM saved JOIN audit USING(v) ORDER BY saved.rowid',
+           '2:1|2:1;20|20;100|100', failures);
+  ExpectError('T110 scalar FILTER takes precedence over ORDER BY',
+              'INSERT INTO saved SELECT abs(val ORDER BY grp) FILTER(WHERE val>1) FROM g',
+              'FILTER may not be used with non-aggregate abs()');
+  ExpectError('T111 scalar ORDER BY identifies the function',
+              'SELECT abs(val ORDER BY grp) FROM g',
+              'ORDER BY may not be used with non-aggregate abs()');
+  ExpectError('T112 an ordered aggregate cannot use FILTER with OVER',
+              'INSERT INTO saved SELECT sum(val ORDER BY grp) ' +
+              'FILTER(WHERE val>1) OVER () FROM g',
+              'ORDER BY may not be used with non-aggregate sum()');
+  ExpectError('T113 named window reports the original function name',
+              'SELECT sUm(val ORDER BY grp) OVER w FROM g WINDOW w AS ()',
+              'ORDER BY may not be used with non-aggregate sUm()');
+  ExpectError('T114 ordered FILTER rejects an aggregate alias',
+              'INSERT INTO saved SELECT count(*) AS s FROM g ' +
+              'ORDER BY sum(val ORDER BY grp) FILTER(WHERE s>1)',
+              'misuse of aliased aggregate s');
+  ExpectError('T115 quoted window function name is literal',
+              'SELECT "x%sf"(val ORDER BY grp) OVER () FROM g',
+              'ORDER BY may not be used with non-aggregate x%sf()');
+  ExpectError('T116 VALUES rejects a scalar with FILTER and ORDER BY',
+              'INSERT INTO saved VALUES(abs(1 ORDER BY 1) FILTER(WHERE 1))',
+              'FILTER may not be used with non-aggregate abs()');
+  ExpectError('T117 UPDATE cannot use an ordered aggregate directly',
+              'UPDATE g SET val=sum(val ORDER BY grp) FILTER(WHERE val>1)',
+              'misuse of aggregate function sum()');
+  ExpectError('T118 DELETE validates a short-circuited scalar call',
+              'DELETE FROM g WHERE 1 OR abs(val ORDER BY grp) FILTER(WHERE val>1)',
+              'FILTER may not be used with non-aggregate abs()');
+  RjExpect(db, 'T119 invalid calls leave both tables unchanged',
+           'SELECT (SELECT count(*) FROM saved), (SELECT count(*) FROM audit)',
+           '3|3', failures);
+  RjExpect(db, 'T120 skipped rows never evaluate the sort key',
+           'SELECT sum(val ORDER BY CASE WHEN val=10 THEN abs(-9223372036854775808) END) ' +
+           'FILTER(WHERE val<>10) FROM g', '123', failures);
+
   sqlite3_close(db);
 
   if failures = 0 then begin

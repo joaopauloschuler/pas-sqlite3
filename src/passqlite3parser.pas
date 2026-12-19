@@ -1835,7 +1835,7 @@ begin
 end;
 
 { ---- sqlite3ExprAddFunctionOrderBy (expr.c:1219) ------------------------- }
-{ Attach an ORDER BY clause to a (non-window, non-aggregate) function call. }
+{ FILTER alone also sets EP_WinFunc. Only OVER rules out ORDER BY here. }
 procedure sqlite3ExprAddFunctionOrderBy(pPse: PParse; pExpr: PExpr;
                                         pOrderBy: PExprList);
 var
@@ -1852,9 +1852,8 @@ begin
     sqlite3ParserAddCleanup(pPse, @sqlite3ExprListDeleteGeneric, pOrderBy);
     Exit;
   end;
-  if (pExpr^.flags and EP_WinFunc) <> 0 then begin
-    sqlite3ErrorMsg(pPse,
-      'ORDER BY may not be used with non-aggregate function');
+  if exprIsWindowFunc(pExpr) then begin
+    sqlite3ExprOrderByAggregateError(pPse, pExpr);
     sqlite3ExprListDelete(db, pOrderBy);
     Exit;
   end;
