@@ -25295,85 +25295,9 @@ begin
     Exit(1);
   end;
 
-  { Phase 6.9-bis 11g.2.f sub-progress 9 — full-table-scan fallback.
-
-    Sub-progress 8 gated this on `pWC^.nBase = 0` (no residual WHERE) so
-    that unsatisfied terms could not silently disappear into an
-    unfiltered scan.  Sub-progress 9 lifts that guard: sqlite3WhereBegin
-    now emits per-row residual filter terms (sqlite3ExprIfFalse →
-    addrCont) for every base WHERE term that the planner pick did not
-    consume, so SCAN-with-residual produces correct results.
-
-    Plain SCAN: open the table cursor with OP_OpenRead, OP_Rewind seeds
-    the iteration head, and sqlite3WhereEnd emits OP_Next at the iBreak
-    label.  pLoop^.wsFlags = 0 (no IPK/INDEX/ONEROW hints) gates the
-    Case-2 SeekRowid arm in sqlite3WhereBegin's tail off, so the tail
-    emits the OP_Rewind seed instead and the per-row body is appended
-    directly by the caller, with residuals interleaved. }
-  if (pWInfo^.wctrlFlags and WHERE_OR_SUBCLAUSE) = 0 then
-  begin
-    { Phase 6.10 step 6 — defer to the cost-based planner when the table has
-      a non-partial index whose key is narrower than the table.  Lets a
-      no-WHERE `SELECT col FROM tab` pick a covering index scan
-      (e.g. the autoindex on `u(p PRIMARY KEY)`), matching the C reference's
-      whereLoopAddBtree path 2 selection.  Without this, the synthetic
-      table-scan stand-in below would short-circuit the planner and pin the
-      plan to an OP_OpenRead on the heap, diverging from the C oracle. }
-    { Defer to the cost-based planner whenever the table has ANY index,
-      partial or not, that could plausibly compete with a heap SCAN.  The
-      synthetic SCAN below is a fallback only for tables with no index at
-      all; when an index exists, whereLoopAddBtree / wherePathSolver must
-      rank covering / range scans against the SCAN baseline.  Tasklist
-      6.8.4 covering-index arm.
-      9.4.divbug.87.029 (indexA-1.2): a partial index whose WHERE clause is
-      implied by the query's WHERE is a valid covering plan.  Previously the
-      guard only deferred on a NON-partial index, so a table with only
-      partial indexes fell through to this SCAN stand-in and never reached
-      whereLoopAddBtree → whereUsablePartialIndex (where.c:6389/3699..3728),
-      so `SELECT * FROM t1 WHERE a='abc'` with `INDEX i1(b,c) WHERE a='abc'`
-      always SCANned.  C's whereShortCut returns 0 here (it only succeeds on
-      WHERE_ONEROW), so deferring on any index is faithful. }
-    pIdx := pTab^.pIndex;
-    if pIdx <> nil then Exit(0);
-    { 9.4.divbug.30 — when caller passed an ORDER BY / GROUP BY / DISTINCT,
-      the fallback SCAN below bypasses wherePathSolver and therefore the
-      wherePathSatisfiesOrderBy gate.  That means a plain `SELECT * FROM t
-      ORDER BY rowid` on a table with no usable index is forced through an
-      unnecessary external sorter (collate4-6.1/6.2 regression).  Defer to
-      the planner so the WHERE_IPK + rowid-order analysis can short-circuit
-      the sorter.  The C reference's whereShortCut never returns success on
-      a plain heap walk (where.c:6350..6417 only succeeds on WHERE_ONEROW),
-      so this matches upstream behaviour for the ORDER BY case. }
-    if (pWInfo^.pOrderBy <> nil)
-       or ((pWInfo^.wctrlFlags
-            and (WHERE_GROUPBY or WHERE_DISTINCTBY or WHERE_WANT_DISTINCT)) <> 0)
-    then
-      Exit(0);
-    { Mirror where.c:4150 — a full rowid heap walk is WHERE_IPK (the IPK
-      pseudo-index branch).  wsFlags=0 was Pas-only and left
-      sqlite3WhereAddExplainText looking for a non-existent btree.pIndex on
-      the non-IPK/non-vtab branch.  WHERE_IPK alone (no WHERE_COLUMN_EQ /
-      WHERE_COLUMN_IN / WHERE_COLUMN_RANGE / WHERE_CONSTRAINT) falls through
-      Cases 2/3 in sqlite3WhereCodeOneLoopStart and lands in Case 6 (full
-      scan), so the runtime shape is unchanged.  Closes 6.10 step 8. }
-    pLoop^.wsFlags := WHERE_IPK;
-    pLoop^.nLTerm := 0;
-    pLoop^.u.btree.nEq := 0;
-    pLoop^.u.btree.pIndex := nil;
-    { TUNING — full scan cost mirrors C's whereLoopAddBtree
-      `pNew->rRun = rSize + 16` (where.c around the no-index tail), where
-      rSize = pTab->nRowLogEst (default 200 for an unanalyzed table).
-      Drives OP_Explain p3 to match the C oracle on single-table scans. }
-    pLoop^.rRun := i16(pTab^.nRowLogEst + 16);
-    pLoop^.nOut := i16(20);
-    whereInfoLevels(pWInfo)[0].pWLoop := pLoop;
-    Assert((pWInfo^.sMaskSet.n = 1) and (iCur = pWInfo^.sMaskSet.ix[0]));
-    pLoop^.maskSelf := 1;
-    whereInfoLevels(pWInfo)[0].iTabCur := iCur;
-    pWInfo^.nRowOut := i16(20);
-    Exit(1);
-  end;
-
+  { where.c:6417..6440,7079 — a full scan needs the planner's row
+    estimate. In particular, a recursive CTE's output count feeds the
+    join order of the query that consumes it (select.c:8283..8291). }
   Result := 0;
 end;
 
