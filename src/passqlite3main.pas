@@ -3142,16 +3142,6 @@ end;
   caller-supplied WHERE clause, runs it via sqlite3_exec under
   init.busy=1, and dispatches each schema row to sqlite3InitCallback.
 
-  Step 11g.1 ships the structural skeleton: the InitData record, the
-  init.busy gating, the SQL build/exec/free dance, and the nInitRow
-  corruption check are all in place.  sqlite3InitCallback is the
-  *minimal* re-entrant dispatcher — it bumps nInitRow so the
-  corruption check passes, but does NOT yet re-prepare the row's CREATE
-  statement under init.busy=1 to publish to pSchema^.tblHash (that
-  re-prepare lands in step 11g.1+, since the codegen-side init.busy=1
-  path in sqlite3EndTable / sqlite3CreateIndex still needs verification
-  end-to-end against TestExplainParity's CREATE INDEX/DROP TABLE rows).
-
   Source map:
     InitData     — sqliteInt.h:struct InitData
     sqlite3InitCallback — prepare.c:96..189
@@ -3476,36 +3466,11 @@ begin
   db^.init.busy    := savedBusy;
 
   if rc = SQLITE_OK then rc := initData.rc;
-  { vdbe.c:7165..7170 raises SQLITE_CORRUPT when nInitRow==0 (a non-NULL
-    P4 must hit at least one schema row, otherwise sqlite_master is
-    corrupt).  We DELIBERATELY skip that check while the schema-row
-    INSERT in sqlite3Insert (codegen.pas) is still a structural skeleton
-    that emits zero ops — every fresh CREATE TABLE today reaches
-    OP_ParseSchema *before* a row is actually present in sqlite_master,
-    so a faithful corruption check would convert every CREATE TABLE to
-    SQLITE_CORRUPT and regress the entire test corpus.  Re-enable this
-    check the moment sqlite3Insert (step 11e) starts writing real rows;
-    that's tracked in Phase 6.9-bis under the productive-emission tail
-    of step 11g.1+. }
-  // if (rc = SQLITE_OK) and (initData.nInitRow = 0) then
-  //   rc := SQLITE_CORRUPT;
-  { Port-local NoSchemaError swallow — see prepare.c:393 in sqlite3InitOne.
-    Because we drop the WHERE/ORDER BY filter on the schema-cache SELECT
-    (banner above), this OP_ParseSchema iterates every sqlite_schema row
-    on every fire — including rows whose CREATE text is corrupt (e.g.
-    after PRAGMA writable_schema=ON; UPDATE sqlite_master...; VACUUM in
-    misc4-7.2).  C's vdbe.c:7152..7154 filters by the caller-supplied
-    "tbl_name=... AND type!=..." predicate so a corrupt unrelated row is
-    never touched.  Until the productive Select-with-WHERE arm is wired
-    here, mirror sqlite3InitOne's writable_schema lenience: when
-    SQLITE_NoSchemaError is set, swallow non-NOMEM failures.  This keeps
-    misc4-7.2 (and any later writable_schema/VACUUM corruption tests)
-    aligned with the C reference. }
-  if (rc <> SQLITE_OK)
-     and ((db^.flags and SQLITE_NoSchemaError_Bit) <> 0)
-     and (rc <> SQLITE_NOMEM) then begin
-    rc := SQLITE_OK;
-  end;
+  { vdbe.c:7165..7170. A filtered OP_ParseSchema must find the
+    newly written schema entry. For example, an authorizer may have
+    ignored a column of the nested UPDATE, leaving a placeholder. }
+  if (rc = SQLITE_OK) and (initData.nInitRow = 0) then
+    rc := SQLITE_CORRUPT;
   sqlite3DbFree(db, zSql);
   Result := rc;
 end;

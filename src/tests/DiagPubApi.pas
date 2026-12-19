@@ -197,6 +197,17 @@ begin
     sqlite3_result_int(ctx, cur);
 end;
 
+{ build.c:2903 and vdbe.c:7165. Ignore the assignment used by
+  OP_ParseSchema to find a newly created table. }
+function IgnoreSchemaTableName(p: Pointer; code: i32; tab, col, db, ctx: PAnsiChar): i32; cdecl;
+begin
+  if (code = SQLITE_UPDATE_AUTH) and (AnsiString(tab) = 'sqlite_master')
+     and (AnsiString(col) = 'tbl_name') then
+    Result := SQLITE_IGNORE
+  else
+    Result := SQLITE_OK;
+end;
+
 { vdbemem.c:1323,1409 and select.c:2173–2200. A column name can
   exceed the length limit even when the value fits. }
 procedure PrepareLengthTest(conn: PTsqlite3; ref: Pcsq_db);
@@ -333,8 +344,14 @@ var
     Run('CREATE with automatic index', 'CREATE TABLE u(y TEXT PRIMARY KEY)', 128, SQLITE_TOOBIG);
     Run('CREATE VIEW needs another growth', 'CREATE VIEW v AS SELECT x FROM q', 128, SQLITE_TOOBIG);
     Run('CREATE INDEX exceeds the nested SQL limit', 'CREATE INDEX tt ON q(x)', 64, SQLITE_TOOBIG);
+    Check('install schema update authorizer',
+          (sqlite3_set_authorizer(conn, @IgnoreSchemaTableName, nil) = SQLITE_OK)
+          and (csq_set_authorizer(ref, @IgnoreSchemaTableName, nil) = SQLITE_OK));
+    Run('ignored schema update rolls back CREATE', 'CREATE TABLE u(y)', limit, SQLITE_CORRUPT);
+    sqlite3_set_authorizer(conn, nil, nil);
+    csq_set_authorizer(ref, nil, nil);
     Probe('no extra schema rows',
-          'SELECT count(*) FROM sqlite_schema WHERE name IN (''u'',''v'',''tt'')');
+          'SELECT count(*) FROM sqlite_schema WHERE name IS NULL OR name IN (''u'',''v'',''tt'')');
     Run('CREATE INDEX with room for schema reload', 'CREATE INDEX tt ON q(x)', 96);
     Probe('unchanged schema', 'SELECT sql FROM sqlite_schema WHERE name=''q''');
     Probe('unchanged row', 'SELECT x FROM q');
