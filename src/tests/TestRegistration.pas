@@ -209,6 +209,51 @@ begin
   sqlite3_finalize(stmt);
 end;
 
+procedure TestQuoteReal(db: PTsqlite3);
+
+  procedure CheckReal(const expr, literal, display: AnsiString);
+  var
+    sql, quoted: AnsiString;
+    stmt: Pointer;
+    rc: i32;
+  begin
+    sql := 'SELECT quote(x), unistr_quote(x), CAST(x AS TEXT) FROM (SELECT ' +
+           expr + ' AS x)';
+    rc := sqlite3_prepare_v2(db, PAnsiChar(sql), -1, @stmt, nil);
+    if rc = SQLITE_OK then rc := sqlite3_step(stmt);
+    if rc <> SQLITE_ROW then begin
+      Expect(False, sql + ' -> ' + AnsiString(sqlite3_errmsg(db)));
+      sqlite3_finalize(stmt);
+      Exit;
+    end;
+    quoted := AnsiString(sqlite3_column_text(stmt, 0));
+    Expect((quoted = literal) and
+      (AnsiString(sqlite3_column_text(stmt, 1)) = literal) and
+      (AnsiString(sqlite3_column_text(stmt, 2)) = display),
+      'quote and unistr_quote of ' + expr + ' -> ' + literal + ', text -> ' + display);
+    sqlite3_finalize(stmt);
+
+    sql := 'SELECT typeof(x) = ''real'' AND x IS (' + expr + ') FROM (SELECT ' +
+           quoted + ' AS x)';
+    rc := sqlite3_prepare_v2(db, PAnsiChar(sql), -1, @stmt, nil);
+    if rc = SQLITE_OK then rc := sqlite3_step(stmt);
+    Expect((rc = SQLITE_ROW) and (sqlite3_column_int(stmt, 0) = 1),
+      'reparse ' + quoted + ' as the real value of ' + expr);
+    sqlite3_finalize(stmt);
+  end;
+
+begin
+  { func.test 16.2. Infinity needs a numeric SQL literal even though
+    ordinary text conversion still displays Inf. }
+  CheckReal('4.2e+859', '9.0e+999', 'Inf');
+  CheckReal('-7.8e+904', '-9.0e+999', '-Inf');
+  CheckReal('1e999+0.0', '9.0e+999', 'Inf');
+  CheckReal('0.0', '0.0', '0.0');
+  CheckReal('-0.0', '0.0', '0.0');
+  CheckReal('5e-324', '4.9406564584124654e-324', '4.9406564584124654e-324');
+  CheckReal('1.7976931348623157e308', '1.7976931348623157e+308', '1.7976931348623157e+308');
+end;
+
 {$ifndef SQLITE_UNTESTABLE}
 procedure TestInternalAffinity(db: PTsqlite3);
 const
@@ -301,6 +346,7 @@ begin
 
   TestFunctionArgs(db);
   TestLikelihood(db);
+  TestQuoteReal(db);
 {$ifndef SQLITE_UNTESTABLE}
   TestInternalAffinity(db);
 {$endif}

@@ -63667,6 +63667,7 @@ var
   z, zOut, p: PAnsiChar;
   zBlob: Pu8;
   n, i, nQuotes: i32;
+  literal: AnsiString;
 begin
   pVal := argv^;
   case sqlite3_value_type(Psqlite3_value(pVal)) of
@@ -63681,14 +63682,10 @@ begin
         sqlite3_free(zOut);
       end;
     SQLITE_REAL: begin
-        { C: sqlite3_str_appendf(pStr, "%!0.17g", ...) — altform2,
-          17-precision round-trip, via sqlite3RenderNumF. }
-        zOut := sqlite3_malloc(32);
-        if zOut = nil then begin sqlite3_result_error_nomem(pCtx); Exit; end;
-        n := sqlite3RenderNumF(sqlite3_value_double(Psqlite3_value(pVal)),
-                               17, True, zOut, 32);
-        sqlite3_result_text(pCtx, zOut, n, SQLITE_TRANSIENT);
-        sqlite3_free(zOut);
+        { func.c:1100..1105. The 0 flag renders infinity as the SQL
+          literal ±9.0e+999. The 17 digits preserve finite values. }
+        literal := sqlite3FormatStr('%!0.17g', [sqlite3_value_double(Psqlite3_value(pVal))]);
+        sqlite3_result_text(pCtx, PAnsiChar(literal), i32(Length(literal)), SQLITE_TRANSIENT);
       end;
     SQLITE_NULL:
       sqlite3_result_text(pCtx, 'NULL', 4, SQLITE_STATIC);
