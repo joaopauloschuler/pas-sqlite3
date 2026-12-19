@@ -666,6 +666,22 @@ begin
            'WHERE a>20 GROUP BY a ORDER BY 1', '30;50', failures);
   db^.dbOptFlags := 0;
 
+  { widetab1-110 checks the plan. Exercise the flattened LEFT JOIN with
+    matching, duplicate and null-extended rows and a filtered-out key. }
+  RjRunDdl(db, 'CREATE TABLE ga(pd,bn,vb,bc,cn)');
+  RjRunDdl(db, 'CREATE INDEX ga1 ON ga(pd,bn,vb,bc,cn)');
+  RjRunDdl(db, 'CREATE TABLE gb(bg,bn,iv)');
+  RjRunDdl(db, 'CREATE INDEX gb1 ON gb(bn,iv,bg)');
+  RjRunDdl(db, 'INSERT INTO ga VALUES(3,2,1,100,1),(4,1,NULL,200,NULL),' +
+           '(5,1,0,100,3),(3,3,1,300,4),(20,2,NULL,500,5)');
+  RjRunDdl(db, 'INSERT INTO gb VALUES(10,2,1),(10,1,1),(20,1,0),(30,1,0)');
+  RjExpect(db, 'T152 GROUP BY uses the projected key of a flattened LEFT JOIN',
+           'SELECT dc,count(cn) FROM (SELECT coalesce(gb.bg,ga.bc) AS dc,cn ' +
+           'FROM ga LEFT JOIN gb ON ga.bn=gb.bn AND ' +
+           'CASE WHEN ga.vb IS NOT NULL THEN 1 ELSE 0 END=gb.iv ' +
+           'WHERE pd BETWEEN 0 AND 10) GROUP BY dc ORDER BY dc',
+           '10|2;20|0;30|0;300|1', failures);
+
   sqlite3_close(db);
 
   if failures = 0 then begin

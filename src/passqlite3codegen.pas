@@ -35283,18 +35283,13 @@ begin
         pSubFC^.pOrderBy := nil;
       end;
 
-      { tag-select-0240 — attempt to flatten a multi-source FROM subquery
-        (select.c:7866..7871).  The single-source (nSrc=1) flatten is handled
-        later in the per-FROM-item codegen path (the Phase 6.13(b)-fl wiring),
-        which TestExplainParity already pins byte-for-byte; only the
-        multi-source outer query (nSrc>1) was never offered to the flattener,
-        so its FROM subqueries were always materialised into ephemeral tables
-        (select6-8.3 / 8.6).  Mirror C: skip MATERIALIZED-CTE fences
-        (select.c:7785) and aggregate subqueries (select.c:7796), apply the
-        complex-result ORDER BY guard (select.c:7857..7864), then call
-        flattenSubquery and, on success, restart the FROM scan (i := -1, C
-        select.c:7870) because cursor numbering and the FROM list changed. }
-      if (pTabList^.nSrc > 1)
+      { tag-select-0240 — select.c:7866..7871. Offer aggregate parents to
+        flattenSubquery even when the subquery is the only FROM term.
+        The later single-source pass only handles non-aggregate parents.
+        Pass isAgg below so the flattener enforces the aggregate restrictions
+        on inner ORDER BY, LIMIT and compound SELECTs. Restart the scan on
+        success because the FROM list and cursor numbers have changed. }
+      if ((pTabList^.nSrc > 1) or ((p^.selFlags and SF_Aggregate) <> 0))
          and SrcItemIsSubquery(pItem^.fg) and (pItem^.u4.pSubq <> nil)
          and (pItem^.u4.pSubq^.pSelect <> nil)
          { whereL-110 — compound (UNION ALL) FROM subqueries DO flatten in this
