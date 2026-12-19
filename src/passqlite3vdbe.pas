@@ -12221,7 +12221,11 @@ begin
           PPMem(PByte(pCtxAgg) + ((SizeOf(Tsqlite3_context)+7) and not 7)));
       if pCtxAgg^.isError <> 0 then begin
         if pCtxAgg^.isError > 0 then begin
-          sqlite3VdbeError(v, sqlite3_value_text(Psqlite3_value(pOut)));
+          { vdbe.c:8884, printf.c:794–807. "%s" renders NULL as an
+            empty string, distinct from an absent VDBE error message. }
+          zErr := sqlite3_value_text(Psqlite3_value(pOut));
+          if zErr = nil then zErr := PAnsiChar('');
+          sqlite3VdbeError(v, zErr);
           rc := pCtxAgg^.isError;
         end;
         pCtxAgg^.isError := 0;

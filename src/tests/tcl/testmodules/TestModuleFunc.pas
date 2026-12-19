@@ -17,6 +17,7 @@
     * test_extract          — test_extract        (test_func.c:441)
     * test_decode           — test_decode         (test_func.c:489)
     * test_zeroblob         — test_zeroblob       (test_func.c:566)
+    * test_frombind         — test_frombind       (test_func.c:636)
     * hex_to_utf16be        — testHexToUtf16be    (test_func.c:350)
     * hex_to_utf16le        — testHexToUtf16le    (test_func.c:404)
   Aggregate:
@@ -34,7 +35,7 @@
   sqlite3VdbeSerialTypeLen + sqlite3GetVarint, all exported from the
   engine (passqlite3vdbe / passqlite3util).
 
-  Not ported: test_destructor16, test_auxdata, test_frombind,
+  Not ported: test_destructor16, test_auxdata,
   install_fts3_rank_function.  test_getsubtype/test_setsubtype ported
   (task 6.40.8).
   Md5_Register is registered as an auto-extension elsewhere is N/A here.
@@ -518,6 +519,22 @@ begin
   sqlite3_result_int(context, cint(sqlite3_value_subtype(pArg[0])));
 end;
 
+{ test_func.c:636–648 test_frombind — one bit per parameter among
+  the first 63 arguments. }
+procedure test_frombind(context: Psqlite3_context; argc: cint;
+  argv: PPsqlite3_value); cdecl;
+var
+  mask: Int64;
+  i: cint;
+begin
+  mask := 0;
+  if argc > 63 then argc := 63;
+  for i := 0 to argc - 1 do
+    if sqlite3_value_frombind(argv[i]) <> 0 then
+      mask := mask or (Int64(1) shl i);
+  sqlite3_result_int64(context, mask);
+end;
+
 { test_func.c:649 test_setsubtype — return the value V with its subtype
   changed to T. }
 procedure test_setsubtype(context: Psqlite3_context; argc: cint;
@@ -546,7 +563,7 @@ type
 function registerTestFunctions(db: PTsqlite3; pzErrMsg: PPAnsiChar;
   pThunk: Pointer): cint; cdecl;
 const
-  aFuncs: array[0..14] of TTestFuncDef = (
+  aFuncs: array[0..15] of TTestFuncDef = (
     (zName: 'randstr';               nArg: 2;
        eTextRep: SQLITE_UTF8; xFunc: @randStr),
     (zName: 'hex_to_utf16be';         nArg: 1;
@@ -577,7 +594,9 @@ const
        eTextRep: SQLITE_UTF8; xFunc: @test_getsubtype),
     (zName: 'test_setsubtype';         nArg: 2;
        eTextRep: SQLITE_UTF8 or SQLITE_RESULT_SUBTYPE;
-       xFunc: @test_setsubtype)
+       xFunc: @test_setsubtype),
+    (zName: 'test_frombind';           nArg: -1;
+       eTextRep: SQLITE_UTF8; xFunc: @test_frombind)
   );
 var
   i: cint;

@@ -22,7 +22,8 @@ program TestTclSqliteFunction;
        db1 eval {select tcl_det(7)} -> "49"  (just confirms the
        flag parser accepts -deterministic; we don't probe the
        function-flags bitmask explicitly).
-    7. db1 close.  Halt(0).
+    7. Check test_error messages and test_frombind masks.
+    8. db1 close.  Halt(0).
 }
 
 {$mode objfpc}{$H+}
@@ -125,6 +126,23 @@ begin
   if rc <> TCL_OK then Die('register tcl_det rc=' + IntToStr(rc) + ' err=' + sRes);
   Writeln('PASS: db1 function tcl_det -deterministic registered');
   ExpectOk('db1 eval {select tcl_det(7)}', '49', 'tcl_det(7)');
+
+  { func.test 15.1–4. A NULL message formats as empty text. }
+  ExpectOk('list [catch {db1 eval {SELECT test_error(NULL)}} msg] $msg [db1 errorcode]',
+    '1 {} 1', 'NULL error message');
+  ExpectOk('list [catch {db1 eval {SELECT test_error('''')}} msg] $msg [db1 errorcode]',
+    '1 {} 1', 'empty error message');
+  ExpectOk('list [catch {db1 eval {SELECT test_error(''bad %s'',12)}} msg] $msg [db1 errorcode]',
+    '1 {bad %s} 12', 'literal error message and custom error code');
+
+  { func.test 32. A direct parameter counts even when unbound or NULL.
+    Only the first 63 argument positions can contribute to the mask. }
+  ExpectOk('db1 eval {SELECT test_frombind()}', '0', 'no arguments');
+  ExpectOk('set v 123; set txt abc; db1 eval {' +
+    'SELECT test_frombind(1,$v,$v+2,($v),?+2,$txt||$txt,NULL,?)}',
+    '138', 'direct parameters and expressions');
+  ExpectOk('db1 eval "SELECT test_frombind([join [lrepeat 64 ?] ,])"',
+    '9223372036854775807', '63-bit mask');
 
   sRes := EvalGet('db1 close', rc);
   if rc <> TCL_OK then Die('db1 close rc=' + IntToStr(rc) + ' err=' + sRes);
