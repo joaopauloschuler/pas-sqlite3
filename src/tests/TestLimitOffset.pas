@@ -308,6 +308,23 @@ begin
   ExpectCalls('window result supplies the key',
     'SELECT call_number(y) AS k,row_number() OVER () FROM q ORDER BY k DESC LIMIT 2',
     '4|4;3|3', 4);
+  { select.c:1210..1285,1817..1823,8304..8331. The window output
+    subroutine sorts the referenced expressions in ORDER BY order. }
+  ExpectCalls('window IN evaluates the sort expression before the key',
+    'SELECT 2 IN (SELECT call_number(row_number() OVER ()) AS k FROM q ' +
+    'WHERE y<3 ORDER BY call_number(3),k)', '1', 4);
+  ExpectCalls('window NOT IN uses the last occurrence of the key',
+    'SELECT 3 NOT IN (SELECT call_number(row_number() OVER ()) AS k FROM q ' +
+    'ORDER BY k,k)', '1', 8);
+  ExpectCalls('window IN combines a sort key with its payload after OFFSET',
+    'SELECT (6,1) IN (SELECT call_number(row_number() OVER ()) AS k,y FROM q ' +
+    'ORDER BY k DESC,k LIMIT 1 OFFSET 1)', '1', 8);
+  ExpectCalls('window LIMIT skips the payload for rejected rows',
+    'SELECT call_number(row_number() OVER ()) AS k,call_number(y) FROM q ' +
+    'ORDER BY k LIMIT 1', '1|2', 5);
+  ExpectCalls('window DISTINCT preserves the complete row',
+    'SELECT DISTINCT call_number(row_number() OVER ()) AS k FROM q ORDER BY k,k',
+    '1;2;3;4', 4);
   ExpectCalls('VALUES coroutine supplies the key',
     'SELECT call_number(column1) AS k FROM (VALUES(3),(2),(1),(4)) ORDER BY k DESC LIMIT 2',
     '4;3', 4);
