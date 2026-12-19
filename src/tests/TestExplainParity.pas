@@ -89,7 +89,7 @@ var
 { -------------------------------------------------------------------------- }
 
 const
-  N_CORPUS = 983 + 3 + 4 + 15 + 21;
+  N_CORPUS = 983 + 3 + 4 + 15 + 21 + 2;
 
 var
   CORPUS: array[0..N_CORPUS - 1] of TCorpusRow;
@@ -1224,6 +1224,11 @@ begin
   Add(i, 'DELETE WHERE a=5',            'DELETE FROM t WHERE a=5;');                    Inc(i);
   Add(i, 'INSERT IPK alias u',          'INSERT INTO u VALUES(1, 2);');                 Inc(i);
   Add(i, 'SELECT IPK alias u',          'SELECT p FROM u;');                            Inc(i);
+
+  { select.c:6682,6714,8420..8421. Both temporary indexes need
+    OP_Explain, including the aggregate found only in ORDER BY. }
+  Add(i, 'count DISTINCT index', 'SELECT count(DISTINCT b) FROM t WHERE rowid<=6;'); Inc(i);
+  Add(i, 'ORDER BY aggregate index', 'SELECT count(*) FROM t ORDER BY group_concat(c ORDER BY c);'); Inc(i);
 
   if i <> N_CORPUS then begin
     WriteLn('FATAL: corpus row count mismatch: filled=', i, ' decl=', N_CORPUS);

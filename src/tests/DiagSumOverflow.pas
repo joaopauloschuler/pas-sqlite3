@@ -176,6 +176,19 @@ begin
   Probe('total int overflow', SETUP_INT, 'SELECT total(x) FROM t');
   Probe('avg int overflow',   SETUP_INT, 'SELECT avg(x) FROM t');
 
+  { select.c:8420..8438,8758,8896. ORDER BY contributes aggregate
+    steps and finals even when the result is a single unsorted row. }
+  Probe('count with overflowing ORDER BY sum', SETUP_INT,
+        'SELECT count(*) FROM t ORDER BY sum(x)');
+  Probe('ORDER BY sum finalizes before HAVING', SETUP_INT,
+        'SELECT max(x) FROM t HAVING 0 ORDER BY sum(x)');
+  Probe('ORDER BY aggregate still validates DISTINCT', SETUP_INT,
+        'SELECT count(*) FROM t ORDER BY group_concat(DISTINCT x,x)');
+  Probe('scalar around ORDER BY aggregate is skipped', SETUP_INT,
+        'SELECT min(x) FROM t ORDER BY min(x)+abs(-9223372036854775808)');
+  Probe('LIMIT 0 skips ORDER BY sum', SETUP_INT,
+        'SELECT count(*) FROM t ORDER BY sum(x) LIMIT 0');
+
   { Mixed integer + real — promotes to REAL throughout. }
   Probe('sum mixed',   SETUP_MIX, 'SELECT sum(x) FROM t');
   Probe('total mixed', SETUP_MIX, 'SELECT total(x) FROM t');

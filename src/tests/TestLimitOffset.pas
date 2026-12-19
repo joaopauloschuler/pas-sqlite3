@@ -38,6 +38,8 @@ uses
 const
   FailingSource = '(SELECT abs(-9223372036854775808) AS n FROM t LIMIT 2)';
   CountingSource = '(SELECT call_number(a) AS n FROM t LIMIT 2)';
+  FilteredSum =
+    'SELECT sum(y) FILTER(WHERE (SELECT call_number(a)%2 FROM t WHERE a=q.y)) AS k FROM q ';
   RepeatedAggregate =
     'SELECT (SELECT sum(n) FROM (SELECT call_number(a) AS n FROM t LIMIT 2) ' +
     'WHERE n>=o.a) FROM t o WHERE o.a<=2 ORDER BY o.a';
@@ -288,6 +290,34 @@ begin
   RcRunDdl(db, 'CREATE TABLE saved(v)');
   RcRunDdl(db, 'CREATE TABLE audit(v)');
   RcRunDdl(db, 'CREATE TRIGGER tr AFTER INSERT ON saved BEGIN INSERT INTO audit VALUES(new.v); END');
+
+  { select.c:8420..8438,8896..8899 and expr.c:7454..7475. The C
+    oracle reuses a plain aggregate alias. A FILTER with a subquery
+    has separate accumulators for the result, ORDER BY and HAVING.
+    Alternating the predicate makes the evaluation order observable. }
+  ExpectCalls('plain aggregate alias reuses the result',
+    'SELECT sum(call_number(y)) AS k FROM q ORDER BY k', '10', 4);
+  ExpectCalls('ORDER BY aggregate prevents the min shortcut',
+    'SELECT min(a) FROM t ORDER BY sum(call_number(a))+call_number(0)', '1', 10);
+  ExpectCalls('LIMIT 0 skips the single count row',
+    'SELECT count(*) FROM q ORDER BY count(*)+call_number(0) LIMIT 0', '', 0);
+  ExpectCalls('LIMIT 0 skips the ORDER BY steps',
+    'SELECT count(*) FROM q ORDER BY sum(call_number(y)) LIMIT 0', '', 0);
+  RjExpect(db, 'overflow in an ORDER BY aggregate aborts INSERT',
+    'INSERT INTO saved SELECT sum(y) FROM q ORDER BY sum(abs(-9223372036854775808))',
+    '<step-failed rc=' + IntToStr(SQLITE_ERROR) + '>', failures);
+  ExpectCalls('ORDER BY evaluates its copy of a filtered aggregate',
+    'INSERT INTO saved ' + FilteredSum + 'ORDER BY k RETURNING v', '10', 8);
+  ExpectCalls('grouped ORDER BY steps precede HAVING steps',
+    'INSERT INTO saved ' + FilteredSum +
+    'GROUP BY (y-1)/2 HAVING k>0 ORDER BY k RETURNING v', '1;4', 12);
+  RjExpect(db, 'only successful aggregates reach the target',
+    'SELECT v FROM saved ORDER BY rowid', '10;1;4', failures);
+  RjExpect(db, 'trigger sees each successful aggregate',
+    'SELECT v FROM audit ORDER BY rowid', '10;1;4', failures);
+  RcRunDdl(db, 'DELETE FROM saved');
+  RcRunDdl(db, 'DELETE FROM audit');
+
   ExpectCalls('INSERT coroutine yields sorted keys',
     'INSERT INTO saved SELECT call_number(y) AS k FROM q ORDER BY k DESC', '', 4);
   RjExpect(db, 'stored keys', 'SELECT v FROM saved ORDER BY rowid', '4;3;2;1', failures);

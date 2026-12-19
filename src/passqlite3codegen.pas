@@ -33262,7 +33262,7 @@ begin
 
   Assert(ppMinMax^ = nil);
   Assert(pFunc^.op = TK_AGG_FUNCTION);
-  Assert(not ExprHasProperty(pFunc, EP_WinFunc));
+  Assert(not exprIsWindowFunc(pFunc));
   Assert(ExprUseXList(pFunc));
   pEList := pFunc^.x.pList;
   if (pEList = nil)
@@ -33295,6 +33295,34 @@ begin
   if pOrderBy <> nil then
     ExprListItems(pOrderBy)[0].fg.sortFlags := sortFlags;
   Result := eRet;
+end;
+
+{ select.c:5432..5463. Only a single, unfiltered count(*) can use
+  OP_Count. Other aggregates can also come from ORDER BY. }
+function isSimpleCount(p: PSelect; pAggInfo: PAggInfo): PTable2;
+var
+  pTab: PTable2;
+  pE: PExpr;
+begin
+  Assert(p^.pGroupBy = nil);
+  Result := nil;
+  if (p^.pWhere <> nil) or (p^.pEList^.nExpr <> 1)
+     or (p^.pSrc^.nSrc <> 1)
+     or ((SrcListItems(p^.pSrc)[0].fg.fgBits and SRCITEM_FG_IS_SUBQUERY) <> 0)
+     or (pAggInfo^.nFunc <> 1) or (p^.pHaving <> nil) then Exit;
+  pTab := SrcListItems(p^.pSrc)[0].pSTab;
+  Assert(pTab <> nil);
+  Assert(pTab^.eTabType <> TABTYP_VIEW);
+  if pTab^.eTabType <> TABTYP_NORM then Exit;
+  pE := ExprListItems(p^.pEList)[0].pExpr;
+  Assert(pE <> nil);
+  if (pE^.op <> TK_AGG_FUNCTION) or (pE^.pAggInfo <> pAggInfo) then Exit;
+  if (pAggInfo^.aFunc[0].pFunc = nil)
+     or ((PTFuncDef(pAggInfo^.aFunc[0].pFunc)^.funcFlags and SQLITE_FUNC_COUNT) = 0)
+     then Exit;
+  Assert(pAggInfo^.aFunc[0].pFExpr = pE);
+  if ExprHasProperty(pE, EP_Distinct or EP_WinFunc) then Exit;
+  Result := pTab;
 end;
 
 function markAggregateExprNode(pWalker: PWalker; pExpr: PExpr): i32; cdecl;
@@ -33609,6 +33637,19 @@ var
   pKI:      PKeyInfo2;
   pOBList:  PExprList;
   nExtra:   i32;
+
+  { select.c:6682,6715. As for the grouping sorter, the debug oracle
+    also includes the temporary B-tree in ordinary EXPLAIN. }
+  procedure ExplainAggregate(zClause: PAnsiChar);
+  begin
+    if pF^.pFunc = nil then Exit;
+    sqlite3VdbeAddOp4(v, OP_Explain, sqlite3VdbeCurrentAddr(v),
+                      pParse^.addrExplain, 0,
+                      sqlite3MPrintf(pParse^.db, 'USE TEMP B-TREE FOR %s(%s)',
+                                     [PTFuncDef(pF^.pFunc)^.zName, zClause]),
+                      P4_DYNAMIC);
+  end;
+
 begin
   v    := pParse^.pVdbe;
   nReg := pAggInfo^.nFunc + pAggInfo^.nColumn;
@@ -33635,6 +33676,7 @@ begin
         pKI := sqlite3KeyInfoFromExprList(pParse, pE^.x.pList, 0, 0);
         pF^.iDistAddr := sqlite3VdbeAddOp4(v, OP_OpenEphemeral,
           pF^.iDistinct, 0, 0, PAnsiChar(pKI), P4_KEYINFO);
+        ExplainAggregate('DISTINCT');
       end;
     end;
     if pF^.iOBTab >= 0 then
@@ -33660,6 +33702,7 @@ begin
       sqlite3VdbeAddOp4(v, OP_OpenEphemeral,
         pF^.iOBTab, pOBList^.nExpr + nExtra, 0,
         PAnsiChar(pKI), P4_KEYINFO);
+      ExplainAggregate('ORDER BY');
     end;
   end;
 end;
@@ -34405,9 +34448,7 @@ var
   regAgg:      i32;
   regCount:    i32;
   regAcc:      i32;        { "have-we-populated-bare-cols" flag (select.c:8836). }
-  { Aggregate-no-GROUP-BY locals — populated only when the SF_Aggregate
-    path at codegen.pas:18696 lifts off (count(*) / sum / min / max with
-    no GROUP BY / HAVING / DISTINCT / FILTER / ORDER-in-arg / NEEDCOLL). }
+  { Shared aggregate analysis and scan state. }
   pAggI2:      PAggInfo;
   sNCAgg:      TNameContext;
   canUseAgg:   Boolean;
@@ -34446,7 +34487,6 @@ var
   pCollTnct:   PCollSeq;
   { GROUP BY aggregate locals — select.c:8454..8669 (groupBySort=1 only). }
   pGroupByLoc: PExprList;
-  pHavingLoc:  PExpr;
   pKeyInfoGB:  PKeyInfo2;
   orderByGrp:  i32;
   iUF2:        i32;
@@ -34544,7 +34584,6 @@ var
   regGosubW:    i32;
   { A GROUP BY scan may also satisfy ORDER BY (select.c:8624). }
   needSortOB:    Boolean;
-  obCandidate:   Boolean;
   groupBySortLoc:i32;            { select.c:8533 — 0 when WhereIsOrdered
                                     delivers full GROUP BY order via index }
   zGroupSort:    PAnsiChar;
@@ -34664,8 +34703,7 @@ var
     sqlite3ReleaseTempReg(pParse, r1);
   end;
 
-  { select.c:8200..8249. Group and window results can need a second
-    sort. Open its index before computing the LIMIT registers. }
+  { select.c:8200..8249. Open the ORDER BY index before computing LIMIT. }
   function OpenOrderBySorter(needed: Boolean): i32;
   begin
     nOBSat := 0;
@@ -35196,6 +35234,82 @@ var
     end;
   end;
 
+  { select.c:8206..8249,8374..8438. Even a single aggregate row can
+    have extra accumulators in ORDER BY. Their position relative to
+    HAVING determines the order in which the aggregate steps run. }
+  function PrepareAggregate(var iEnd: i32): i32;
+  var
+    pFunc: PExpr;
+    j: i32;
+  begin
+    Result := CodeFromSubqueries(p^.pSrc);
+    if Result <> SQLITE_OK then Exit;
+    addrSorter := OpenOrderBySorter(p^.pOrderBy <> nil);
+    iEnd := sqlite3VdbeMakeLabel(pParse);
+    if (p^.selFlags and SF_FixedLimit) = 0 then p^.nSelectRow := 320;
+    if p^.pLimit <> nil then computeLimitRegisters(pParse, p, iEnd);
+    ConfigureOrderBySorter;
+    if p^.pGroupBy = nil then p^.nSelectRow := 0
+    else if p^.nSelectRow > 66 then p^.nSelectRow := 66;
+
+    pAggI2 := PAggInfo(sqlite3DbMallocZero(pParse^.db, SizeOf(TAggInfo)));
+    if pAggI2 = nil then Exit(SQLITE_NOMEM);
+    if sqlite3ParserAddCleanup(pParse, @agginfoFreeCleanup, pAggI2) = nil then
+      Exit(SQLITE_NOMEM);
+    pAggI2^.selId := p^.selId;
+    pAggI2^.pGroupBy := p^.pGroupBy;
+    if p^.pGroupBy <> nil then pAggI2^.nSortingColumn := p^.pGroupBy^.nExpr;
+    FillChar(sNCAgg, SizeOf(sNCAgg), 0);
+    sNCAgg.pParse := pParse;
+    sNCAgg.pSrcList := p^.pSrc;
+    sNCAgg.uNC.pAggInfo := pAggI2;
+    sNCAgg.ncFlags := NC_UAggInfo;
+
+    { Mark any ordinary aggregates still represented by TK_FUNCTION
+      before comparing expressions for reuse in analyzeAggregate. }
+    markAggregateInExprList(pParse, pEList);
+    markAggregateInExprList(pParse, p^.pOrderBy);
+    markAggregateInExpr(pParse, p^.pHaving);
+    sqlite3ExprAnalyzeAggList(@sNCAgg, pEList);
+    sqlite3ExprAnalyzeAggList(@sNCAgg, p^.pOrderBy);
+    if p^.pHaving <> nil then
+    begin
+      if p^.pGroupBy <> nil then havingToWhere(pParse, p);
+      sqlite3ExprAnalyzeAggregates(@sNCAgg, p^.pHaving);
+    end;
+    pAggI2^.nAccumulator := pAggI2^.nColumn;
+
+    { Probe before analyzeAggFuncArgs converts TK_COLUMN and obscures
+      the NOT NULL property used by minMaxQuery. }
+    if (p^.pGroupBy = nil) and (p^.pHaving = nil) and (pAggI2^.nFunc = 1) then
+    begin
+      minMaxFlag := minMaxQuery(pParse^.db, pAggI2^.aFunc[0].pFExpr,
+                                @pMinMaxOrderBy);
+      if (pMinMaxOrderBy <> nil) and (sqlite3ParserAddCleanup(pParse,
+          @sqlite3ExprListDeleteGeneric, pMinMaxOrderBy) = nil) then Exit(SQLITE_NOMEM);
+    end;
+    analyzeAggFuncArgs(pAggI2, @sNCAgg);
+    if pParse^.db^.mallocFailed <> 0 then Exit(SQLITE_NOMEM);
+    if pParse^.nErr <> 0 then Exit(SQLITE_ERROR);
+    {$IFDEF SQLITE_DEBUG}
+    if (sqlite3TreeTrace and $20) <> 0 then
+      sqlite3DebugPrintf('After aggregate analysis %p:'#10, [Pointer(pAggI2)]);
+    {$ENDIF}
+
+    { Window functions use the window rewrite. A bare FILTER belongs
+      to its ordinary aggregate. }
+    for j := 0 to pAggI2^.nFunc - 1 do
+    begin
+      pFunc := pAggI2^.aFunc[j].pFExpr;
+      if ExprHasProperty(pFunc, EP_WinFunc) and
+         ((pFunc^.y.pWin = nil) or (pFunc^.y.pWin^.eFrmType <> TK_FILTER)) then
+      begin
+        canUseAgg := False;
+        break;
+      end;
+    end;
+  end;
+
 begin
   if (pParse = nil) or (p = nil) then begin Result := SQLITE_MISUSE; Exit; end;
   { select.c:7603 — create (or fetch) the VDBE before name resolution so
@@ -35203,7 +35317,8 @@ begin
     sqlite3SelectPrep -> lookupName) has a non-nil pParse^.pVdbe to append
     to.  Mirrors C, where `v = sqlite3GetVdbe(pParse)` runs at the top of
     sqlite3Select, before sqlite3SelectPrep. }
-  sqlite3GetVdbe(pParse);
+  v := sqlite3GetVdbe(pParse);
+  if v = nil then Exit(SQLITE_NOMEM);
   { select.c:7608 — top-of-sqlite3Select authorizer check.  Fires
     SQLITE_SELECT with an empty 6th-arg context for the outer query (and,
     via the recursive sqlite3Select calls, with the FROM-item name for
@@ -35221,6 +35336,9 @@ begin
     NULL init via SelectInit; Pas locals start as garbage, so we initialise
     explicitly. }
   pAggI2 := nil;
+  pMinMaxOrderBy := nil;
+  minMaxFlag := WHERE_ORDERBY_NORMAL;
+  addrSorter := -1;
   {$IFDEF SQLITE_DEBUG}
   { 10.1.42.a — TREETRACE(0x1) "begin processing" (select.c:7610).
     Verbatim: `TREETRACE(0x1,pParse,p,("begin processing:\n",
@@ -36123,6 +36241,11 @@ begin
     Exit;
   end;
 
+  pEList := p^.pEList;
+  if (pEList = nil) or (pEList^.nExpr < 1) then Exit(SQLITE_OK);
+  nResultCol := pEList^.nExpr;
+  canUseAgg := True;
+
   { GROUP BY aggregate path — select.c:8454..8669 (groupBySort=1 only).
     Single source table; no DISTINCT/Compound/Window; HAVING supported via
     post-finalize ExprIfFalse; ORDER BY supported only when it matches
@@ -36152,7 +36275,6 @@ begin
      and bDistinctOverGroupOK
      and (p^.pWin = nil)
      and (p^.pSrc <> nil) and (p^.pSrc^.nSrc >= 0)
-     and (p^.pEList <> nil) and (p^.pEList^.nExpr >= 1)
      and ((pDest^.eDest = SRT_Output) or (pDest^.eDest = SRT_Mem)
           or (pDest^.eDest = SRT_Coroutine)
           or (pDest^.eDest = SRT_EphemTab) or (pDest^.eDest = SRT_Table)
@@ -36213,7 +36335,6 @@ begin
     end;
 
     pGroupByLoc := p^.pGroupBy;
-    pHavingLoc  := p^.pHaving;
     nGroupBy    := pGroupByLoc^.nExpr;
 
     { ORDER BY handling — orderByGrp arm.  Mirror sqlite3CopySortOrder
@@ -36221,7 +36342,6 @@ begin
       onto pGroupBy then ExprListCompare to confirm structural equality. }
     orderByGrp  := 0;
     needSortOB  := False;
-    obCandidate := False;
     if p^.pOrderBy <> nil then
     begin
       copyOK := False;
@@ -36239,117 +36359,12 @@ begin
       begin
         orderByGrp := 1;
       end;
-      { Bug 10.1.bug.12 — when the ORDER BY ends up not satisfied by the
-        GROUP BY ordering, push per-group output rows into a secondary
-        sorter keyed by pOrderBy and drain it after the group scan.  Only
-        SRT_Output is supported; other destinations stay on the old bail
-        path.  Whether the secondary sort is actually NEEDED depends on
-        select.c:8624 — orderByGrp && (groupBySort || WhereIsSorted) — and
-        groupBySort is not known until after sqlite3WhereBegin, so finalize
-        needSortOB there.  obCandidate just records that pOrderBy must be
-        aggregate-analyzed up front (harmless when orderByGrp=1 since those
-        exprs equal the already-analyzed GROUP BY terms). }
-      { When the ORDER BY is not satisfied by the GROUP BY ordering the
-        per-group rows must be pushed into a secondary sorter and drained
-        afterwards (needSortOB).  C runs this for every destination via
-        generateSortTail; the Pas drain at the tail dispatches by eDest.
-        SRT_Coroutine is reached when this GROUP BY query is the LEFT/RIGHT
-        arm of a compound EXCEPT/INTERSECT/UNION coded through
-        multiSelectByMerge: multiSelectByMerge invents an ORDER BY over
-        column 1 (not structurally equal to the GROUP BY key, so
-        orderByGrp=0) and codes each arm as an SRT_Coroutine producer.
-        Without obCandidate the arm bailed here producing zero rows, so
-        `INSERT INTO t SELECT ... GROUP BY ... EXCEPT SELECT ...` inserted
-        nothing (insert2-1.2.x / 1.3.x). }
-      if (pDest^.eDest = SRT_Output) or (pDest^.eDest = SRT_Coroutine)
-         or (pDest^.eDest = SRT_EphemTab) or (pDest^.eDest = SRT_Table)
-         or (pDest^.eDest = SRT_Mem) or (pDest^.eDest = SRT_Set)
-         or (pDest^.eDest = SRT_Upfrom) then
-        obCandidate := True
-      else if orderByGrp = 0 then
-      begin
-        Result := SQLITE_OK; Exit;
-      end;
     end;
 
-    v := sqlite3GetVdbe(pParse);
-    if v = nil then begin Result := SQLITE_NOMEM; Exit; end;
-
-    pAggI2 := PAggInfo(sqlite3DbMallocZero(pParse^.db, SizeOf(TAggInfo)));
-    if pAggI2 = nil then begin Result := SQLITE_NOMEM; Exit; end;
-    sqlite3ParserAddCleanup(pParse, @agginfoFreeCleanup, pAggI2);
-    pAggI2^.selId          := p^.selId;
-    pAggI2^.pGroupBy       := pGroupByLoc;
-    pAggI2^.nSortingColumn := u32(nGroupBy);
-
-    FillChar(sNCAgg, SizeOf(sNCAgg), 0);
-    sNCAgg.pParse        := pParse;
-    sNCAgg.pSrcList      := p^.pSrc;
-    sNCAgg.uNC.pAggInfo  := pAggI2;
-    sNCAgg.ncFlags       := NC_UAggInfo;
-
-    markAggregateInExprList(pParse, p^.pEList);
-    if pHavingLoc <> nil then
-      markAggregateInExpr(pParse, pHavingLoc);
-    if obCandidate then
-      markAggregateInExprList(pParse, p^.pOrderBy);
-    sqlite3ExprAnalyzeAggList(@sNCAgg, p^.pEList);
-    if pHavingLoc <> nil then
+    Result := PrepareAggregate(addrSortBrk);
+    if Result <> SQLITE_OK then Exit;
+    if canUseAgg then
     begin
-      { 10.1.42.a.6.1 — havingToWhere (select.c:8422..8431).  Promote
-        eligible HAVING sub-expressions (constants / BINARY GROUP BY
-        refs) into pWhere before HAVING is analyzed for aggregates.
-        Only runs when a GROUP BY clause is present — that's already
-        the gate for this whole pAggI2 setup block. }
-      if pGroupByLoc <> nil then
-      begin
-        havingToWhere(pParse, p);
-        pHavingLoc := p^.pHaving;
-      end;
-      sqlite3ExprAnalyzeAggregates(@sNCAgg, pHavingLoc);
-    end;
-    if obCandidate then
-      sqlite3ExprAnalyzeAggList(@sNCAgg, p^.pOrderBy);
-    pAggI2^.nAccumulator := pAggI2^.nColumn;
-    analyzeAggFuncArgs(pAggI2, @sNCAgg);
-    {$IFDEF SQLITE_DEBUG}
-    { 10.1.42.a.3 — TREETRACE(0x20) "After aggregate analysis %p"
-      (select.c:8440..8448).  Lands at the tail of the main GROUP BY
-      aggregate-analysis pass, right after analyzeAggFuncArgs.  The
-      sister 0x20 arms upstream (select.c:6572 "AggInfo adjusted for
-      Indexed Exprs", 8609 "AggInfo function expressions converted to
-      reference index", 8937 "Finished with AggInfo") don't have a
-      Pas counterpart yet (no optimizeAggregateUseOfIndexedExpr /
-      aggregateConvertIndexedExprRefToColumn / late-select-end teardown
-      ported) — they remain on the deferred sub-arm note below. }
-    if (sqlite3TreeTrace and $20) <> 0 then
-      sqlite3DebugPrintf('After aggregate analysis %p:'#10, [Pointer(pAggI2)]);
-    {$ENDIF}
-
-    { Bail on iOBTab / EP_WinFunc (non-FILTER) aggregates — those need
-      additional plumbing not in scope here.  DISTINCT aggregates are
-      handled: resetAccumulatorSimple re-opens the per-Func iDistinct
-      ephemeral on every addrReset (per-group), and updateAccumulatorSimple
-      emits OP_Found / OP_IdxInsert dedup before each AggStep.  NEEDCOLL
-      aggregates (min/max) are also handled — updateAccumulatorSimple
-      emits OP_CollSeq before OP_AggStep when SQLITE_FUNC_NEEDCOLL is
-      set on the FuncDef (codegen.pas:24494..24509).  Lifted 2026-05-11
-      under 10.1.48.a so `INSERT INTO ... SELECT max(...) FROM ... GROUP
-      BY ...` (the .recover `recoverCacheSchema` shape) reaches codegen. }
-    canUseAgg := True;
-    for jAgg := 0 to pAggI2^.nFunc - 1 do
-    begin
-      pAggFunc := @pAggI2^.aFunc[jAgg];
-      if ((pAggFunc^.pFExpr^.flags and EP_WinFunc) <> 0)
-         and ((pAggFunc^.pFExpr^.y.pWin = nil)
-              or (pAggFunc^.pFExpr^.y.pWin^.eFrmType <> TK_FILTER))
-      then begin canUseAgg := False; break; end;
-    end;
-
-    if canUseAgg and (pParse^.nErr = 0) then
-    begin
-      Result := CodeFromSubqueries(p^.pSrc);
-      if Result <> SQLITE_OK then Exit;
       { 6.13.B.10 — iterate over all source items so multi-source
         FROM (e.g. `FROM sqlite_schema, pragma_foreign_key_list(...)`)
         verifies every contributing schema, not just the first.
@@ -36364,22 +36379,6 @@ begin
           if iDb >= 0 then sqlite3CodeVerifySchema(pParse, iDb);
         end;
       end;
-
-      { select.c:8200..8249. Open the ORDER BY index before LIMIT and
-        the grouping sorter. A zero LIMIT skips the sort tail too. }
-      pEList := p^.pEList;
-      nResultCol := pEList^.nExpr;
-      addrSorter := OpenOrderBySorter(obCandidate);
-      addrSortBrk := sqlite3VdbeMakeLabel(pParse);
-      if (p^.selFlags and SF_FixedLimit) = 0 then
-        p^.nSelectRow := 320;
-      if p^.pLimit <> nil then
-        computeLimitRegisters(pParse, p, addrSortBrk);
-      ConfigureOrderBySorter;
-      { select.c:8374.  Estimate at most 100 groups, preserving a smaller
-        LIMIT.  The outer join planner uses this estimate when deciding
-        whether to build an automatic index from the coroutine. }
-      if p^.nSelectRow > 66 then p^.nSelectRow := 66;
 
       { DISTINCT + GROUP BY (non-redundant): open the dedup ephemeral.
         Mirrors select.c:8253..8260.  Per-group result-row emission below
@@ -36502,7 +36501,7 @@ begin
       { select.c:8624..8628. Cancel the ORDER BY index only when the
         grouping sorter or the scan itself delivers the required order. }
       needSortOB := False;
-      if obCandidate then
+      if p^.pOrderBy <> nil then
       begin
         whereSortedOB := 0;
         if pWInfo <> nil then
@@ -36708,8 +36707,8 @@ begin
       sqlite3VdbeAddOp2(v, OP_IfPos, iUseFlag, addrOutputRow + 2);
       sqlite3VdbeAddOp1(v, OP_Return, regOutputRow);
       finalizeAggFunctionsSimple(pParse, pAggI2);
-      if pHavingLoc <> nil then
-        sqlite3ExprIfFalse(pParse, pHavingLoc, addrOutputRow + 1,
+      if p^.pHaving <> nil then
+        sqlite3ExprIfFalse(pParse, p^.pHaving, addrOutputRow + 1,
                            SQLITE_JUMPIFNULL);
       { selectInnerLoop (select.c:1169..1176,1293..1301,8736). Skip
         ordinary groups after HAVING and before evaluating the result.
@@ -36866,8 +36865,6 @@ begin
   if (p^.pSrc <> nil) and (p^.pSrc^.nSrc = 0) and (p^.pWin = nil)
      and ((p^.selFlags and SF_Aggregate) = 0) then
     begin Result := SQLITE_OK; Exit; end;
-  if p^.pEList = nil then begin Result := SQLITE_OK; Exit; end;
-  if p^.pEList^.nExpr < 1 then begin Result := SQLITE_OK; Exit; end;
   { p^.pWhere <> nil gate lifted in sub-progress 9 — sqlite3WhereBegin
     now drives whereShortCut → IPK / SCAN with per-row residual filter
     emission, so any single-table WHERE shape produces a stepable body. }
@@ -37109,109 +37106,6 @@ begin
     Result := SQLITE_OK; Exit;
   end;
 
-  { Simple-count optimization — select.c:8758..8818 (isSimpleCount + the
-    inline OpenRead/Count/Close/Copy/ResultRow tail).  For
-    `SELECT count(*) FROM <ordinary-table>` with no WHERE/GROUP BY/HAVING/
-    ORDER BY/LIMIT/window/DISTINCT, emit the 5-op fast path directly so
-    bytecode matches C without porting AggInfo.  explainSimpleCount only
-    fires under EXPLAIN QUERY PLAN (explain==2) so we omit it here, same
-    as the C reference under standard EXPLAIN. }
-  if ((p^.selFlags and SF_Aggregate) <> 0)
-     and ((p^.selFlags and SF_Distinct) = 0)
-     and (p^.pWhere = nil)
-     and (p^.pHaving = nil)
-     and (p^.pSrc <> nil) and (p^.pSrc^.nSrc = 1)
-     and (p^.pEList <> nil) and (p^.pEList^.nExpr = 1)
-     and (pDest^.eDest = SRT_Output)
-  then begin
-    pItem := SrcListItems(p^.pSrc);
-    pTab  := pItem^.pSTab;
-    if (pTab <> nil)
-       and (pTab^.eTabType <> TABTYP_VTAB)
-       and (pTab^.eTabType <> TABTYP_VIEW)
-       and ((pTab^.tabFlags and TF_Ephemeral) = 0)
-       and ((pItem^.fg.fgBits and SRCITEM_FG_IS_SUBQUERY) = 0)   { isSimpleCount@select.c:5441 }
-    then begin
-      pE := ExprListItems(p^.pEList)[0].pExpr;
-      if (pE <> nil) and ((pE^.op = TK_AGG_FUNCTION) or (pE^.op = TK_FUNCTION))
-         and (pE^.u.zToken <> nil)
-         and (sqlite3StrICmp(pE^.u.zToken, 'count') = 0)
-         and ((not ExprUseXList(pE)) or (pE^.x.pList = nil))
-         and ((pE^.flags and (EP_Distinct or EP_WinFunc)) = 0)
-      then begin
-        v := sqlite3GetVdbe(pParse);
-        if v = nil then begin Result := SQLITE_NOMEM; Exit; end;
-        sqlite3GenerateColumnNames(pParse, p);
-        iDb := sqlite3SchemaToIndex(pParse^.db, pTab^.pSchema);
-        sqlite3CodeVerifySchema(pParse, iDb);
-        iCsr := pParse^.nTab;
-        Inc(pParse^.nTab);
-        { Port of select.c:8793..8818.  Search for the index with the lowest
-          scan cost (the smallest covering index): skip unordered indices
-          (do not full-scan an unordered index), skip partial indices (do not
-          count rows of a partial index), and require szIdxRow < table row
-          width.  For WITHOUT ROWID tables pBest starts at the PRIMARY KEY
-          index (select.c:8793).  KeyInfo lookup is deferred until after we
-          have iCsr so the explain output matches C bytecode order.
-
-          9.2.divbug.H — for WITHOUT ROWID the table-root pTab^.tnum IS the
-          PRIMARY KEY index b-tree; OpenRead must carry P4_KEYINFO so the
-          cursor decodes mxRecord-keyed cells (btreeParseCellPtrIndex) instead
-          of intkey-keyed cells (btreeParseCellPtr). }
-        pBestCnt    := nil;
-        iRootCnt    := i32(pTab^.tnum);
-        pKeyInfoCnt := nil;
-        if not HasRowid(pTab) then
-          pBestCnt := sqlite3PrimaryKeyIndex(pTab);
-        if (pItem^.fg.fgBits and u8($01)) = 0 then  { not notIndexed }
-        begin
-          pIdxCnt := pTab^.pIndex;
-          while pIdxCnt <> nil do
-          begin
-            if (indexBUnordered(pIdxCnt) = 0)
-               and (pIdxCnt^.szIdxRow < pTab^.szTabRow)
-               and (pIdxCnt^.pPartIdxWhere = nil)
-               and ((pBestCnt = nil) or (pIdxCnt^.szIdxRow < pBestCnt^.szIdxRow))
-            then
-              pBestCnt := pIdxCnt;
-            pIdxCnt := pIdxCnt^.pNext;
-          end;
-        end;
-        if pBestCnt <> nil then
-        begin
-          iRootCnt    := i32(pBestCnt^.tnum);
-          pKeyInfoCnt := sqlite3KeyInfoOfIndex(pParse, pBestCnt);
-        end;
-        sqlite3VdbeAddOp4Int(v, OP_OpenRead, iCsr, iRootCnt, iDb, 1);
-        if pKeyInfoCnt <> nil then
-          sqlite3VdbeChangeP4(v, -1, PAnsiChar(pKeyInfoCnt), P4_KEYINFO);
-        Inc(pParse^.nMem);
-        regAgg := pParse^.nMem;
-        Inc(pParse^.nMem);
-        pDest^.iSdst := pParse^.nMem;
-        pDest^.nSdst := 1;
-        sqlite3VdbeAddOp2(v, OP_Count, iCsr, regAgg);
-        sqlite3VdbeAddOp1(v, OP_Close, iCsr);
-        { explainSimpleCount — port of select.c:8965..8978 + the
-          select.c:8818 call.  Emits the EXPLAIN QUERY PLAN row for the
-          count(*) fast path.  sqlite3VdbeExplain self-gates on explain==2,
-          so it is a no-op outside EXPLAIN QUERY PLAN (matching the C
-          `if(pParse->explain==2)` guard). }
-        bCoverCnt := (pBestCnt <> nil)
-                     and (HasRowid(pTab)
-                          or ((pBestCnt^.idxFlags and 3) <> SQLITE_IDXTYPE_PRIMARYKEY));
-        if bCoverCnt then
-          sqlite3VdbeExplain(pParse, 0, 'SCAN %s USING COVERING INDEX %s',
-                             [pTab^.zName, pBestCnt^.zName])
-        else
-          sqlite3VdbeExplain(pParse, 0, 'SCAN %s', [pTab^.zName]);
-        sqlite3VdbeAddOp2(v, OP_Copy, regAgg, pDest^.iSdst);
-        sqlite3VdbeAddOp2(v, OP_ResultRow, pDest^.iSdst, 1);
-        Result := SQLITE_OK; Exit;
-      end;
-    end;
-  end;
-
   { Pas-only: count(*) FROM <eponymous-vtab> fast path.  C routes this
     through the general agg path with WhereBegin's vtab branch (not yet
     ported here).  Mirrors the eponymous-vtab arm below but accumulates
@@ -37221,7 +37115,7 @@ begin
   if ((p^.selFlags and SF_Aggregate) <> 0)
      and ((p^.selFlags and SF_Distinct) = 0)
      and (p^.pWhere = nil) and (p^.pGroupBy = nil) and (p^.pHaving = nil)
-     and (p^.pOrderBy = nil)
+     and (p^.pOrderBy = nil) and (p^.pLimit = nil)
      and (p^.pSrc <> nil) and (p^.pSrc^.nSrc = 1)
      and (p^.pEList <> nil) and (p^.pEList^.nExpr = 1)
      and (pDest^.eDest = SRT_Output)
@@ -37406,10 +37300,8 @@ begin
           or (pDest^.eDest = SRT_Upfrom) or (pDest^.eDest = SRT_Table))
   then
   begin
-    canUseAgg := True;
     isVtabAgg := False;
     pItem := SrcListItems(p^.pSrc);
-    pHavingLoc := p^.pHaving;
     { Allow single-source eponymous vtab — handled below by emitting
       VOpen/VFilter/VNext directly instead of WhereBegin.  Lifts the
       `count(*) >= N FROM <eponymous-vtab>` and similar shapes that the
@@ -37488,94 +37380,77 @@ begin
       pTab := pItem^.pSTab;  { restore the first source }
     if canUseAgg then
     begin
-      v := sqlite3GetVdbe(pParse);
-      if v = nil then begin Result := SQLITE_NOMEM; Exit; end;
+      Result := PrepareAggregate(addrLimitEnd);
+      if Result <> SQLITE_OK then Exit;
+      if not canUseAgg then Exit(SQLITE_OK);
+      iDb := -1;
+      if pTab <> nil then iDb := sqlite3SchemaToIndex(pParse^.db, pTab^.pSchema);
+      if iDb >= 0 then sqlite3CodeVerifySchema(pParse, iDb);
 
-      { Allocate AggInfo + register cleanup (select.c:8401..8403). }
-      pAggI2 := PAggInfo(sqlite3DbMallocZero(pParse^.db, SizeOf(TAggInfo)));
-      if pAggI2 = nil then begin Result := SQLITE_NOMEM; Exit; end;
-      sqlite3ParserAddCleanup(pParse, @agginfoFreeCleanup, pAggI2);
-      pAggI2^.selId    := p^.selId;
-      pAggI2^.pGroupBy := nil;
-
-      { NameContext bound to AggInfo (select.c:8413..8417). }
-      FillChar(sNCAgg, SizeOf(sNCAgg), 0);
-      sNCAgg.pParse        := pParse;
-      sNCAgg.pSrcList      := p^.pSrc;
-      sNCAgg.uNC.pAggInfo  := pAggI2;
-      sNCAgg.ncFlags       := NC_UAggInfo;
-
-      { Pas-only step — rewrite TK_FUNCTION → TK_AGG_FUNCTION on
-        aggregate calls in pEList so analyzeAggregate's TK_AGG_FUNCTION
-        arm fires.  The C resolver does this in resolve.c per node;
-        Pas's resolver only sets SF_Aggregate. }
-      markAggregateInExprList(pParse, p^.pEList);
-      { 10.1.bug.52 — mark HAVING aggregates so analyzeAggregates registers
-        them in pAggI2; HAVING is then evaluated post-finalize via
-        ExprIfFalse below.  Mirrors select.c:8422..8430. }
-      if pHavingLoc <> nil then
-        markAggregateInExpr(pParse, pHavingLoc);
-
-      { analyzeAggList — populates pAggI2->aCol[] / aFunc[]
-        (select.c:8420). }
-      sqlite3ExprAnalyzeAggList(@sNCAgg, p^.pEList);
-      if pHavingLoc <> nil then
-        sqlite3ExprAnalyzeAggregates(@sNCAgg, pHavingLoc);
-      pAggI2^.nAccumulator := pAggI2^.nColumn;
-      { MIN/MAX optimisation probe — select.c:8433..8437.  This MUST run
-        before analyzeAggFuncArgs, because that pass rewrites the aggregate
-        argument column from TK_COLUMN to TK_AGG_COLUMN, after which
-        sqlite3ExprCanBeNull (inside minMaxQuery) would no longer see the
-        column's NOT NULL constraint and would wrongly request a BIGNULL
-        ordering for non-nullable columns. }
-      pMinMaxOrderBy := nil;
-      if (p^.pGroupBy = nil) and (pHavingLoc = nil)
-         and (pAggI2^.nFunc = 1) then
-        minMaxFlag := minMaxQuery(pParse^.db, pAggI2^.aFunc[0].pFExpr,
-                                  @pMinMaxOrderBy)
-      else
-        minMaxFlag := WHERE_ORDERBY_NORMAL;
-      analyzeAggFuncArgs(pAggI2, @sNCAgg);
-
-      { Bail when any aggregate carries DISTINCT, ORDER BY in the arg
-        list, FILTER, or NEEDCOLL collation — those need ephemeral
-        tables / collation plumbing not in scope here.  Returning
-        SQLITE_OK here re-enters the 3-op fallback stub at the
-        general-exit gate below, preserving prior behaviour for the
-        unsupported cases. }
-      canUseAgg := True;
-      for jAgg := 0 to pAggI2^.nFunc - 1 do
+      { select.c:8758..8818. Count and general aggregation share the
+        single-row output path, including LIMIT/OFFSET and INSERT. }
+      if isSimpleCount(p, pAggI2) <> nil then
       begin
-        pAggFunc := @pAggI2^.aFunc[jAgg];
-        if ((pAggFunc^.pFExpr^.flags and EP_WinFunc) <> 0)
-           and ((pAggFunc^.pFExpr^.y.pWin = nil)
-                or (pAggFunc^.pFExpr^.y.pWin^.eFrmType <> TK_FILTER))
-        then begin canUseAgg := False; break; end;
-      end;
-      { Bail also when result list contains a non-trivial reference to
-        a base column (the directMode column-emit arm we don't fully
-        cover here).  For the targeted bug shapes (count/sum/min/max
-        with simple WHERE), nAccumulator is 0 — let those pass.  When
-        nAccumulator > 0 we'd need the assignAggregateRegisters block
-        plus the directMode column-store loop in updateAccumulator —
-        deferred until the GROUP BY path lands. }
-      if canUseAgg and (pParse^.nErr = 0) then
-      begin
-        if pTab <> nil then
+        iCsr := pParse^.nTab;
+        Inc(pParse^.nTab);
+        { Port of select.c:8793..8818.  Search for the index with the lowest
+          scan cost (the smallest covering index): skip unordered indices
+          (do not full-scan an unordered index), skip partial indices (do not
+          count rows of a partial index), and require szIdxRow < table row
+          width.  For WITHOUT ROWID tables pBest starts at the PRIMARY KEY
+          index (select.c:8793).  KeyInfo lookup is deferred until after we
+          have iCsr so the explain output matches C bytecode order.
+
+          9.2.divbug.H — for WITHOUT ROWID the table-root pTab^.tnum IS the
+          PRIMARY KEY index b-tree; OpenRead must carry P4_KEYINFO so the
+          cursor decodes mxRecord-keyed cells (btreeParseCellPtrIndex) instead
+          of intkey-keyed cells (btreeParseCellPtr). }
+        pBestCnt    := nil;
+        iRootCnt    := i32(pTab^.tnum);
+        pKeyInfoCnt := nil;
+        if not HasRowid(pTab) then
+          pBestCnt := sqlite3PrimaryKeyIndex(pTab);
+        if (pItem^.fg.fgBits and SRCITEM_FG_NOT_INDEXED) = 0 then
         begin
-          iDb := sqlite3SchemaToIndex(pParse^.db, pTab^.pSchema);
-          if iDb >= 0 then sqlite3CodeVerifySchema(pParse, iDb);
+          pIdxCnt := pTab^.pIndex;
+          while pIdxCnt <> nil do
+          begin
+            if (indexBUnordered(pIdxCnt) = 0)
+               and (pIdxCnt^.szIdxRow < pTab^.szTabRow)
+               and (pIdxCnt^.pPartIdxWhere = nil)
+               and ((pBestCnt = nil) or (pIdxCnt^.szIdxRow < pBestCnt^.szIdxRow))
+            then
+              pBestCnt := pIdxCnt;
+            pIdxCnt := pIdxCnt^.pNext;
+          end;
         end;
-
-        Result := CodeFromSubqueries(p^.pSrc);
-        if Result <> SQLITE_OK then Exit;
-
-        { Compute LIMIT/OFFSET before allocating aggregate registers.
-          A zero limit jumps over the entire scan (select.c:8239..8245). }
-        addrLimitEnd := sqlite3VdbeMakeLabel(pParse);
-        if p^.pLimit <> nil then
-          computeLimitRegisters(pParse, p, addrLimitEnd);
-
+        if pBestCnt <> nil then
+        begin
+          iRootCnt    := i32(pBestCnt^.tnum);
+          pKeyInfoCnt := sqlite3KeyInfoOfIndex(pParse, pBestCnt);
+        end;
+        sqlite3VdbeAddOp4Int(v, OP_OpenRead, iCsr, iRootCnt, iDb, 1);
+        if pKeyInfoCnt <> nil then
+          sqlite3VdbeChangeP4(v, -1, PAnsiChar(pKeyInfoCnt), P4_KEYINFO);
+        assignAggregateRegisters(pParse, pAggI2);
+        sqlite3VdbeAddOp2(v, OP_Count, iCsr, pAggI2^.iFirstReg + pAggI2^.nColumn);
+        sqlite3VdbeAddOp1(v, OP_Close, iCsr);
+        { explainSimpleCount — port of select.c:8965..8978 + the
+          select.c:8818 call.  Emits the EXPLAIN QUERY PLAN row for the
+          count(*) fast path.  sqlite3VdbeExplain self-gates on explain==2,
+          so it is a no-op outside EXPLAIN QUERY PLAN (matching the C
+          `if(pParse->explain==2)` guard). }
+        bCoverCnt := (pBestCnt <> nil)
+                     and (HasRowid(pTab)
+                          or ((pBestCnt^.idxFlags and 3) <> SQLITE_IDXTYPE_PRIMARYKEY));
+        if bCoverCnt then
+          sqlite3VdbeExplain(pParse, 0, 'SCAN %s USING COVERING INDEX %s',
+                             [pTab^.zName, pBestCnt^.zName])
+        else
+          sqlite3VdbeExplain(pParse, 0, 'SCAN %s', [pTab^.zName]);
+      end
+      else
+      begin
         { regAcc — "have we populated bare accumulator columns yet" flag.
           Mirrors select.c:8836..8848.  Allocate only when there is at
           least one accumulator column AND no min/max-style NEEDCOLL
@@ -37846,17 +37721,22 @@ begin
           sqlite3WhereEnd(pWInfo);
         end;
         finalizeAggFunctionsSimple(pParse, pAggI2);
+      end;
 
+      { select.c:8896..8899. No sorting or scalar ORDER BY evaluation
+        is needed for the single output row. }
+      if pParse^.nErr = 0 then
+      begin
         { 10.1.bug.52 — HAVING gate.  Mirror select.c:8897:
           sqlite3ExprIfFalse(pParse, pHaving, addrEnd, JUMPIFNULL).
           Evaluates HAVING against the now-finalized accumulator
           registers; jumps past the result-row emission when false
           or NULL. }
         addrSkip := 0;
-        if pHavingLoc <> nil then
+        if p^.pHaving <> nil then
         begin
           addrSkip := sqlite3VdbeMakeLabel(pParse);
-          sqlite3ExprIfFalse(pParse, pHavingLoc, addrSkip,
+          sqlite3ExprIfFalse(pParse, p^.pHaving, addrSkip,
                              SQLITE_JUMPIFNULL);
         end;
 
@@ -37870,8 +37750,7 @@ begin
         { Render the result row — sqlite3ExprCodeTarget routes
           TK_AGG_FUNCTION through the AggInfoFuncReg arm (added above)
           so result columns read directly from accumulators. }
-        nResultCol     := p^.pEList^.nExpr;
-        pDest^.nSdst   := nResultCol;
+        pDest^.nSdst := nResultCol;
         { SRT_Exists (TK_EXISTS subquery) — selectInnerLoop select.c:1410..1414.
           The aggregate-no-GROUP-BY query always produces exactly one row, so
           EXISTS is unconditionally true: emit OP_Integer 1 into iSDParm.  The
@@ -38045,9 +37924,9 @@ begin
         if addrSkip <> 0 then
           sqlite3VdbeResolveLabel(v, addrSkip);
         sqlite3VdbeResolveLabel(v, addrLimitEnd);
-        if pParse^.nErr <> 0 then Result := SQLITE_ERROR else Result := SQLITE_OK;
-        Exit;
       end;
+      if pParse^.nErr <> 0 then Result := SQLITE_ERROR else Result := SQLITE_OK;
+      Exit;
     end;
   end;
 
