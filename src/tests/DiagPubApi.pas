@@ -6,7 +6,7 @@ program DiagPubApi;
     sqlite3_changes / _changes64 / _total_changes / _total_changes64
     sqlite3_last_insert_rowid / _set_last_insert_rowid
     sqlite3_get_autocommit / _db_readonly
-    sqlite3_errcode / _extended_errcode / _extended_result_codes
+    sqlite3_errstr / _errcode / _extended_errcode / _extended_result_codes
     sqlite3_interrupt / _is_interrupted
     sqlite3_sleep, _release_memory, _memory_highwater, _msize, _system_errno
 }
@@ -63,6 +63,40 @@ begin
   end else begin
     Inc(fail); Writeln('  FAIL ', name);
   end;
+end;
+
+{ main.c:1648–1707. Only the exact ROW, DONE and ABORT_ROLLBACK
+  values bypass the primary result code lookup. }
+procedure ErrorStringTest;
+var
+  code: i32;
+
+  procedure CompareCode(rc: i32);
+  begin
+{$IFDEF SQLITE_DISABLE_LFS}
+    { The linked C library is built independently with large file support. }
+    if (rc and $FF) = SQLITE_NOLFS then begin
+      Check('errstr(NOLFS) with SQLITE_DISABLE_LFS',
+            AnsiString(sqlite3_errstr(rc)) = 'large file support is disabled');
+      Exit;
+    end;
+{$ENDIF}
+    Check('errstr(' + IntToStr(rc) + ') matches C',
+          AnsiString(sqlite3_errstr(rc)) = AnsiString(csq_errstr(rc)));
+  end;
+
+begin
+  for code := SQLITE_OK to SQLITE_WARNING do
+    CompareCode(code);
+  CompareCode(SQLITE_WARNING + 1);
+  CompareCode(SQLITE_ABORT_ROLLBACK);
+  CompareCode(SQLITE_ROW);
+  CompareCode(SQLITE_DONE);
+  CompareCode(SQLITE_IOERR_READ);
+  CompareCode(SQLITE_NOTFOUND or $100);
+  CompareCode(SQLITE_ROW or $100);
+  CompareCode(SQLITE_DONE or $100);
+  CompareCode(-1);
 end;
 
 { During INSERT ... RETURNING the temp trigger hash also contains the
@@ -418,6 +452,7 @@ begin
   Check('sourceid non-nil',
         sqlite3_sourceid <> nil);
   Check('threadsafe = 1', sqlite3_threadsafe = 1);
+  ErrorStringTest;
   { Compile-option enquiry — compare options shared with the linked
     C library, including the main.c:5178 identifier-boundary check. }
   Check('compileoption_used("sqlite_default_cache_size=-2000") matches C',

@@ -147,6 +147,11 @@ begin
     '1 {} 1', 'NULL error message');
   ExpectOk('list [catch {db1 eval {SELECT test_error('''')}} msg] $msg [db1 errorcode]',
     '1 {} 1', 'empty error message');
+  { vdbeapi.c:684–697. A supplied code fills in a NULL message only. }
+  ExpectOk('list [catch {db1 eval {SELECT test_error(NULL,12)}} msg] $msg [db1 errorcode]',
+    '1 {unknown operation} 12', 'default message for SQLITE_NOTFOUND');
+  ExpectOk('list [catch {db1 eval {SELECT test_error('''',12)}} msg] $msg [db1 errorcode]',
+    '1 {} 12', 'empty message with SQLITE_NOTFOUND');
   ExpectOk('list [catch {db1 eval {SELECT test_error(''bad %s'',12)}} msg] $msg [db1 errorcode]',
     '1 {bad %s} 12', 'literal error message and custom error code');
 

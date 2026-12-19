@@ -40,6 +40,7 @@ unit passqlite3parser;
 interface
 
 uses
+  passqlite3vdbe,  { Import sqlite3ErrStr before codegen to keep codegen's typed PParse. }
   passqlite3types,
   passqlite3util,
   passqlite3codegen,
@@ -439,13 +440,6 @@ function sqlite3ExprForVectorField(pPse: PParse; pVector: PExpr;
 { =========================================================================== }
 
 implementation
-
-{ Note: passqlite3vdbe is intentionally NOT added to the uses list here.
-  Adding it (in either interface or implementation) shadows codegen's
-  PParse = ^TParse with vdbe's opaque PParse = Pointer, breaking every
-  pParse^.field deref in this unit.  The gGetTokenImpl hook is wired
-  via a small registrar declared in passqlite3main.pas, which already
-  uses both units. }
 
 {$INCLUDE passqlite3parsertables.inc}
 
@@ -1218,57 +1212,8 @@ const
 { Forward to inRenameObject — defined later as a local re-export. }
 function inRenameObject(pPse: PParse): Boolean; forward;
 
-{ Local re-imports — passqlite3os / passqlite3vdbe are not on the uses chain
-  but the symbols are needed by sqlite3RunParser's tail to match
-  tokenize.c:600..763 1:1.  External 'c' name 'free' is the same import
-  passqlite3os already binds. }
+{ tokenize.c:746. Same import as passqlite3os. }
 procedure runParser_free(p: Pointer); external 'c' name 'free';
-
-{ Inline copy of vdbe.pas:6426 sqlite3ErrStr.  Pascal `uses` does not
-  transit, so we keep a local switch table (matches main.c:1574
-  sqlite3ErrStr[] verbatim).  Local name avoids clashing with the
-  vdbe-side symbol when both are in the same final binary. }
-function runParser_errStr(rc: i32): PAnsiChar;
-{ 9.4.divbug.71: handle extended SQLITE_ABORT_ROLLBACK before mask-and-lookup,
-  matching main.c:1648.  Previously the bare-value case statement neither
-  matched the extended code nor any primary code, so callers reported
-  "unknown error" for aborted-stmt rollbacks. }
-begin
-  case rc of
-    SQLITE_ABORT_ROLLBACK: begin Result := 'abort due to ROLLBACK'; Exit; end;
-    SQLITE_ROW:            begin Result := 'another row available'; Exit; end;
-    SQLITE_DONE:           begin Result := 'no more rows available'; Exit; end;
-  end;
-  case (rc and $FF) of
-    SQLITE_OK:        Result := 'not an error';
-    SQLITE_ERROR:     Result := 'SQL logic error';
-    SQLITE_INTERNAL:  Result := 'internal SQLite error';
-    SQLITE_PERM:      Result := 'access permission denied';
-    SQLITE_ABORT:     Result := 'query aborted';
-    SQLITE_BUSY:      Result := 'database is locked';
-    SQLITE_LOCKED:    Result := 'database table is locked';
-    SQLITE_NOMEM:     Result := 'out of memory';
-    SQLITE_READONLY:  Result := 'attempt to write a readonly database';
-    SQLITE_INTERRUPT: Result := 'interrupted';
-    SQLITE_IOERR:     Result := 'disk I/O error';
-    SQLITE_CORRUPT:   Result := 'database disk image is malformed';
-    SQLITE_FULL:      Result := 'database or disk is full';
-    SQLITE_CANTOPEN:  Result := 'unable to open database file';
-    SQLITE_PROTOCOL:  Result := 'locking protocol';
-    SQLITE_SCHEMA:    Result := 'database schema has changed';
-    SQLITE_TOOBIG:    Result := 'string or blob too big';
-    SQLITE_CONSTRAINT:Result := 'constraint failed';
-    SQLITE_MISMATCH:  Result := 'datatype mismatch';
-    SQLITE_MISUSE:    Result := 'bad parameter or other API misuse';
-    SQLITE_NOLFS:     Result := 'large file support is disabled';
-    SQLITE_AUTH:      Result := 'authorization denied';
-    SQLITE_RANGE:     Result := 'column index out of range';
-    SQLITE_NOTADB:    Result := 'file is not a database';
-    SQLITE_NOTICE:    Result := 'notification message';
-    SQLITE_WARNING:   Result := 'warning message';
-  else                Result := 'unknown error';
-  end;
-end;
 
 function sqlite3RunParser(pParse: Pointer; zSql: PAnsiChar): i32;
 var
@@ -1400,7 +1345,7 @@ begin
       (e.g. SQLITE_INTERRUPT, SQLITE_TOOBIG).  sqlite3_log is intentionally
       skipped (see header comment). }
     if pPse^.zErrMsg = nil then
-      pPse^.zErrMsg := sqlite3DbStrDup(db, runParser_errStr(pPse^.rc));
+      pPse^.zErrMsg := sqlite3DbStrDup(db, sqlite3ErrStr(pPse^.rc));
     Inc(nErr);
   end;
   pPse^.zTail := zCur;

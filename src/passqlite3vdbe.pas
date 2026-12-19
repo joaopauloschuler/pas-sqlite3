@@ -6830,8 +6830,8 @@ begin
     sqlite3_result_zeroblob64(pCtx, 0);
 end;
 
-{ vdbeapi.c:684 — sqlite3_result_error_code.  Sets isError without
-  changing the result Mem; errCode=0 maps to -1 to keep isError truthy. }
+{ vdbeapi.c:684 — sqlite3_result_error_code. Supply the default message
+  for a NULL result. A zero code maps to -1 to keep isError truthy. }
 procedure sqlite3_result_error_code(pCtx: Psqlite3_context; errCode: i32);
 begin
   if pCtx = nil then Exit;
@@ -9100,7 +9100,6 @@ begin
   case (rc and $FF) of
     SQLITE_OK:       Result := 'not an error';
     SQLITE_ERROR:    Result := 'SQL logic error';
-    SQLITE_INTERNAL: Result := 'internal SQLite error';
     SQLITE_PERM:     Result := 'access permission denied';
     SQLITE_ABORT:    Result := 'query aborted';
     SQLITE_BUSY:     Result := 'database is locked';
@@ -9110,6 +9109,7 @@ begin
     SQLITE_INTERRUPT:Result := 'interrupted';
     SQLITE_IOERR:    Result := 'disk I/O error';
     SQLITE_CORRUPT:  Result := 'database disk image is malformed';
+    SQLITE_NOTFOUND: Result := 'unknown operation';
     SQLITE_FULL:     Result := 'database or disk is full';
     SQLITE_CANTOPEN: Result := 'unable to open database file';
     SQLITE_PROTOCOL: Result := 'locking protocol';
@@ -9118,7 +9118,9 @@ begin
     SQLITE_CONSTRAINT:Result:= 'constraint failed';
     SQLITE_MISMATCH: Result := 'datatype mismatch';
     SQLITE_MISUSE:   Result := 'bad parameter or other API misuse';
+{$IFDEF SQLITE_DISABLE_LFS}
     SQLITE_NOLFS:    Result := 'large file support is disabled';
+{$ENDIF}
     SQLITE_AUTH:     Result := 'authorization denied';
     SQLITE_RANGE:    Result := 'column index out of range';
     SQLITE_NOTADB:   Result := 'file is not a database';
