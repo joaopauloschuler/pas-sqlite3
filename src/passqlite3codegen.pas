@@ -62944,6 +62944,7 @@ var
   z: Pu8;
   zOut: PAnsiChar;
   n, i: i32;
+  c: u8;
 begin
   pVal := argv^;
   z := Pu8(sqlite3_value_blob(Psqlite3_value(pVal)));
@@ -62951,8 +62952,10 @@ begin
   zOut := sqlite3_malloc(n * 2 + 1);
   if zOut = nil then begin sqlite3_result_error_nomem(pCtx); Exit; end;
   for i := 0 to n - 1 do begin
-    (zOut + i*2)^   := HEX[(z + i)^ shr 4];
-    (zOut + i*2+1)^ := HEX[(z + i)^ and $0F];
+    { func.c:1349-1353. FPC can widen a masked pointer read to two bytes. }
+    c := (z + i)^;
+    (zOut + i*2)^   := HEX[c shr 4];
+    (zOut + i*2+1)^ := HEX[c and $0F];
   end;
   (zOut + n*2)^ := #0;
   sqlite3_result_text(pCtx, zOut, n * 2, SQLITE_TRANSIENT);
@@ -63519,6 +63522,7 @@ var
   z, zOut, p: PAnsiChar;
   zBlob: Pu8;
   n, i, nQuotes: i32;
+  c: u8;
   literal: AnsiString;
 begin
   pVal := argv^;
@@ -63550,8 +63554,10 @@ begin
         p^ := 'X'; Inc(p);
         p^ := ''''; Inc(p);
         for i := 0 to n - 1 do begin
-          p^ := HEX2[(zBlob + i)^ shr 4];   Inc(p);
-          p^ := HEX2[(zBlob + i)^ and $0F]; Inc(p);
+          { func.c:1120-1123. As in hexFunc, load just one byte. }
+          c := (zBlob + i)^;
+          p^ := HEX2[c shr 4];   Inc(p);
+          p^ := HEX2[c and $0F]; Inc(p);
         end;
         p^ := ''''; Inc(p); p^ := #0;
         sqlite3_result_text(pCtx, zOut, p - zOut, SQLITE_TRANSIENT);

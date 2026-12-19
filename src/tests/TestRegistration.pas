@@ -349,6 +349,34 @@ begin
   sqlite3_finalize(stmt);
 end;
 
+procedure TestBlobFormatting(db: PTsqlite3);
+
+  procedure CheckBlob(const expr, digits, literal: AnsiString);
+  var
+    sql: AnsiString;
+    stmt: Pointer;
+    rc: i32;
+  begin
+    sql := 'SELECT hex(v), quote(v), unistr_quote(v) FROM (SELECT ' + expr + ' AS v)';
+    rc := sqlite3_prepare_v2(db, PAnsiChar(sql), -1, @stmt, nil);
+    if rc = SQLITE_OK then rc := sqlite3_step(stmt);
+    if rc = SQLITE_ROW then begin
+      { Both NULL and the empty blob produce empty text in hex(). }
+      Expect((sqlite3_column_type(stmt, 0) = SQLITE_TEXT) and
+        (AnsiString(sqlite3_column_text(stmt, 0)) = digits), 'hex(' + expr + ')');
+      Expect(AnsiString(sqlite3_column_text(stmt, 1)) = literal, 'quote(' + expr + ')');
+      Expect(AnsiString(sqlite3_column_text(stmt, 2)) = literal, 'unistr_quote(' + expr + ')');
+    end else
+      Expect(False, sql + ' -> ' + AnsiString(sqlite3_errmsg(db)));
+    sqlite3_finalize(stmt);
+  end;
+
+begin
+  CheckBlob('x''008fac''', '008FAC', 'X''008FAC''');
+  CheckBlob('x''''', '', 'X''''');
+  CheckBlob('NULL', '', 'NULL');
+end;
+
 procedure TestQuoteReal(db: PTsqlite3);
 
   procedure CheckReal(const expr, literal, display: AnsiString);
@@ -488,6 +516,7 @@ begin
   TestAuxData(db);
   TestHaltDestructors(db);
   TestLikelihood(db);
+  TestBlobFormatting(db);
   TestQuoteReal(db);
 {$ifndef SQLITE_UNTESTABLE}
   TestInternalAffinity(db);
