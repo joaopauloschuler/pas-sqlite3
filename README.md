@@ -6,14 +6,14 @@ from C to **Free Pascal (FPC 3.2.2+)** targeting x86-64 Linux.
 > **Phases 0–5 are complete. Phases 6–8 are ported and in testing.**
 > The Pascal port opens databases, parses SQL, generates VDBE bytecode,
 > and runs queries using its own pager, B-tree and VDBE. In the native
-> regression run at `0ff4894`, all **114 `Test*` binaries exited successfully**
-> and **all 5,487 reported assertions passed**. `src/tests/build.sh` now
-> builds `TestLimitOffset`. Only the seven `TestTcl*` programs required
-> separate builds. `TestFuzzDiff` skipped its workload because the gate
-> supplied no input. It passed **all 112 differential inputs** in a separate run.
-> `TestExplainParity` confirmed byte-identical VDBE bytecode against the C
-> reference for **all 1,026 SQL statements**. Separately, `DiagPubApi`
-> passed **270 of 270** checks. Differential probes (`DiagOps`, `DiagCast`,
+> regression run at `63db8a9` on 2026-12-19, all **114 `Test*` binaries exited
+> successfully** and **all 5,903 reported assertions passed**. The seven
+> `TestTcl*` programs required separate builds. The gate supplied no input
+> to `TestFuzzDiff`. In a separate run, **392 of 392 inputs** matched C on
+> stdout, stderr, exit code and database bytes after the [header mask](src/tests/corpus/MASK.md).
+> `TestExplainParity` matched C on the opcode and P1, P2, P3 and P5 operands
+> for **all 1,030 SQL statements**. Separately, `DiagPubApi` passed **487 of
+> 487** checks. Differential probes (`DiagOps`, `DiagCast`,
 > `DiagDate`, `DiagFunctions`, `DiagMoreFunc`, `DiagFeatureProbe`, ...)
 > drive the remaining runtime gaps.
 
@@ -215,6 +215,10 @@ when `ifcapable` disables the file. Errors and timeouts remain `FAIL` even
 when the final subtest count is unavailable. Counts and diagnostics go to
 stderr.
 
+The selected sweep at `63db8a9` on 2026-12-19 covered 720 strict files
+(679 PASS, 41 SKIP) and 20 additional files (20 PASS). It reported 241,873
+subtests and no failures. These figures predate the latest promotions.
+
 The [historical run](tcl-failed-tests.md) recorded 948 passes in 959 files.
 Of those, 857 reported subtests and 91 reported zero. The log checker
 counts those 91 as skips. A full rerun is still pending.
@@ -274,8 +278,9 @@ bin/TclTestDriver --filter select1 --gate strict
 
 #### Running the default feature sweep
 
-`TclTestDriver` selects the 966 `tcl-feature` entries in
-`src/tests/tcl/MANIFEST.txt` by default. The other 206 `tcl-internal` and
+`TclTestDriver` selects the 983 `tcl-feature` entries in
+`src/tests/tcl/MANIFEST.txt` by default. They include 970 `pas-strict`,
+11 `pas-soft` and 2 `pas-skip` files. The other 189 `tcl-internal` and
 17 `tcl-perf` entries require explicit selection. The per-file watchdog
 defaults to 30 seconds with longer budgets for designated tests.
 `--timeout MS` overrides all budgets.
@@ -283,9 +288,10 @@ defaults to 30 seconds with longer budgets for designated tests.
 Regenerate the inventory with `sh src/tests/tcl/inventory.sh`. When the
 SQLite checkout includes its Fossil manifest, only listed upstream tests
 are imported. Otherwise the script scans `test/*.test`. It also keeps the
-local `preupdate.test` port and preserves the `tcl-feature` promotions of
-`alter.test`, `altercol.test`, `altertab.test`, `date.test`, `returning1.test`,
-`selectB.test` and `window1.test`.
+local `preupdate.test` port. The [generator](src/tests/tcl/inventory.sh)
+preserves 24 verified `tcl-feature` exceptions by filename, grouped by the
+test controls, status counters or Tcl helpers they use. Other tests using
+the same hooks still require explicit selection.
 
 - **Run the shards sequentially — never in parallel.**
   Running shards (or multiple `Test*` binaries) concurrently exhausts
@@ -319,10 +325,13 @@ zero-based slice). A shard can legitimately be empty.
 
 ```bash
 bin/TclTestDriver --filter autoindex5.test
-bin/TclTestDriver --category tcl-internal --filter windowpushd.test
+bin/TclTestDriver --category tcl-internal --filter alterqf.test --gate strict
 bin/TclTestDriver --category tcl-perf --filter autoindex1.test
 bin/TclTestDriver --category all --filter autoindex --limit 2
 ```
+
+The `alterqf.test` example reports a known failure in 1.11 (task
+**9.4.8.f.1.d**). The command exits 0 because the file is tagged `pas-skip`.
 
 For a backlog group in task **9.4.8.f**, select the exact paths by their
 status citation. These groups span both opt-in categories. The following

@@ -104,7 +104,7 @@ tcl-feature	../sqlite3/test/bind2.test
 tcl-feature	../sqlite3/test/bindxfer.test
 tcl-feature	../sqlite3/test/bitvec.test
 tcl-feature	../sqlite3/test/blob.test
-tcl-internal	../sqlite3/test/bloom1.test
+tcl-feature	../sqlite3/test/bloom1.test
 tcl-feature	../sqlite3/test/boundary1.test
 tcl-feature	../sqlite3/test/boundary2.test
 tcl-feature	../sqlite3/test/boundary3.test
@@ -207,8 +207,8 @@ tcl-feature	../sqlite3/test/dbdata.test
 tcl-feature	../sqlite3/test/dbfuzz001.test
 tcl-feature	../sqlite3/test/dbpage.test
 tcl-internal	../sqlite3/test/dbpagefault.test
-tcl-internal	../sqlite3/test/dbstatus.test
-tcl-internal	../sqlite3/test/dbstatus2.test
+tcl-feature	../sqlite3/test/dbstatus.test
+tcl-feature	../sqlite3/test/dbstatus2.test
 tcl-feature	../sqlite3/test/decimal.test
 tcl-feature	../sqlite3/test/default.test
 tcl-feature	../sqlite3/test/delete.test
@@ -280,7 +280,7 @@ tcl-feature	../sqlite3/test/filter1.test
 tcl-feature	../sqlite3/test/filter2.test
 tcl-feature	../sqlite3/test/filterfault.test
 tcl-internal	../sqlite3/test/fkey1.test
-tcl-internal	../sqlite3/test/fkey2.test
+tcl-feature	../sqlite3/test/fkey2.test
 tcl-feature	../sqlite3/test/fkey3.test
 tcl-feature	../sqlite3/test/fkey4.test
 tcl-feature	../sqlite3/test/fkey5.test
@@ -388,7 +388,7 @@ tcl-feature	../sqlite3/test/fts4umlaut.test
 tcl-feature	../sqlite3/test/fts4unicode.test
 tcl-feature	../sqlite3/test/fts4upfrom.test
 tcl-feature	../sqlite3/test/full.test
-tcl-internal	../sqlite3/test/func.test
+tcl-feature	../sqlite3/test/func.test
 tcl-feature	../sqlite3/test/func2.test
 tcl-feature	../sqlite3/test/func3.test
 tcl-feature	../sqlite3/test/func4.test
@@ -603,8 +603,8 @@ tcl-feature	../sqlite3/test/numcast.test
 tcl-feature	../sqlite3/test/numindex1.test
 tcl-feature	../sqlite3/test/offset1.test
 tcl-feature	../sqlite3/test/openv2.test
-tcl-internal	../sqlite3/test/orderby1.test
-tcl-internal	../sqlite3/test/orderby2.test
+tcl-feature	../sqlite3/test/orderby1.test
+tcl-feature	../sqlite3/test/orderby2.test
 tcl-feature	../sqlite3/test/orderby3.test
 tcl-feature	../sqlite3/test/orderby4.test
 tcl-feature	../sqlite3/test/orderby5.test
@@ -701,7 +701,7 @@ tcl-feature	../sqlite3/test/scanstatus.test
 tcl-feature	../sqlite3/test/scanstatus2.test
 tcl-feature	../sqlite3/test/schema.test
 tcl-feature	../sqlite3/test/schema2.test
-tcl-internal	../sqlite3/test/schema3.test
+tcl-feature	../sqlite3/test/schema3.test
 tcl-feature	../sqlite3/test/schema4.test
 tcl-feature	../sqlite3/test/schema5.test
 tcl-feature	../sqlite3/test/schema6.test
@@ -721,7 +721,7 @@ tcl-feature	../sqlite3/test/select9.test
 tcl-feature	../sqlite3/test/selectA.test
 tcl-feature	../sqlite3/test/selectB.test
 tcl-feature	../sqlite3/test/selectC.test
-tcl-internal	../sqlite3/test/selectD.test
+tcl-feature	../sqlite3/test/selectD.test
 tcl-feature	../sqlite3/test/selectE.test
 tcl-feature	../sqlite3/test/selectF.test
 tcl-feature	../sqlite3/test/selectG.test
@@ -796,7 +796,7 @@ tcl-internal	../sqlite3/test/stmtvtab1.test
 tcl-feature	../sqlite3/test/strict1.test
 tcl-feature	../sqlite3/test/strict2.test
 tcl-feature	../sqlite3/test/subjournal.test
-tcl-internal	../sqlite3/test/subquery.test
+tcl-feature	../sqlite3/test/subquery.test
 tcl-feature	../sqlite3/test/subquery2.test
 tcl-feature	../sqlite3/test/subselect.test
 tcl-feature	../sqlite3/test/substr.test
@@ -859,7 +859,7 @@ tcl-feature	../sqlite3/test/tkt-752e1646fc.test
 tcl-feature	../sqlite3/test/tkt-78e04e52ea.test
 tcl-feature	../sqlite3/test/tkt-7a31705a7e6.test
 tcl-feature	../sqlite3/test/tkt-7bbfb7d442.test
-tcl-internal	../sqlite3/test/tkt-80ba201079.test
+tcl-feature	../sqlite3/test/tkt-80ba201079.test
 tcl-internal	../sqlite3/test/tkt-80e031a00f.test
 tcl-feature	../sqlite3/test/tkt-8454a207b9.test
 tcl-feature	../sqlite3/test/tkt-868145d012.test
@@ -996,7 +996,7 @@ tcl-feature	../sqlite3/test/trigger8.test
 tcl-feature	../sqlite3/test/trigger9.test
 tcl-internal	../sqlite3/test/triggerA.test
 tcl-feature	../sqlite3/test/triggerB.test
-tcl-internal	../sqlite3/test/triggerC.test
+tcl-feature	../sqlite3/test/triggerC.test
 tcl-feature	../sqlite3/test/triggerD.test
 tcl-feature	../sqlite3/test/triggerE.test
 tcl-feature	../sqlite3/test/triggerF.test
@@ -1007,7 +1007,7 @@ tcl-feature	../sqlite3/test/types.test
 tcl-feature	../sqlite3/test/types2.test
 tcl-feature	../sqlite3/test/types3.test
 tcl-feature	../sqlite3/test/unhex.test
-tcl-internal	../sqlite3/test/unionall.test
+tcl-feature	../sqlite3/test/unionall.test
 tcl-feature	../sqlite3/test/unionall2.test
 tcl-feature	../sqlite3/test/unionallfault.test
 tcl-feature	../sqlite3/test/unionvtab.test
@@ -1164,17 +1164,17 @@ tcl-feature	../sqlite3/test/windowD.test
 tcl-feature	../sqlite3/test/windowE.test
 tcl-feature	../sqlite3/test/windowerr.test
 tcl-feature	../sqlite3/test/windowfault.test
-tcl-internal	../sqlite3/test/windowpushd.test
+tcl-feature	../sqlite3/test/windowpushd.test
 tcl-feature	../sqlite3/test/with1.test
 tcl-feature	../sqlite3/test/with2.test
 tcl-feature	../sqlite3/test/with3.test
 tcl-feature	../sqlite3/test/with4.test
 tcl-feature	../sqlite3/test/with5.test
-tcl-internal	../sqlite3/test/with6.test
-tcl-internal	../sqlite3/test/withM.test
+tcl-feature	../sqlite3/test/with6.test
+tcl-feature	../sqlite3/test/withM.test
 tcl-feature	../sqlite3/test/without_rowid1.test
 tcl-internal	../sqlite3/test/without_rowid2.test
-tcl-internal	../sqlite3/test/without_rowid3.test
+tcl-feature	../sqlite3/test/without_rowid3.test
 tcl-feature	../sqlite3/test/without_rowid4.test
 tcl-feature	../sqlite3/test/without_rowid5.test
 tcl-feature	../sqlite3/test/without_rowid6.test
