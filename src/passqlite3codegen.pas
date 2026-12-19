@@ -14489,30 +14489,6 @@ begin
   Result := 0;
 end;
 
-{ compoundFlatten17abe — return 1 when every arm of compound subquery p
-  satisfies flatten restrictions (17a) all compound operators are UNION ALL,
-  (17b) no arm is DISTINCT or aggregate, and (17e) no arm has a window
-  function (select.c:4197..4205 / codegen.pas:16802..16805).  Used by the
-  push-down gate to predict whether the late single-source flatten will be
-  able to absorb a compound FROM-subquery.  A UNION/INTERSECT/EXCEPT (i.e.
-  non-UNION-ALL) compound is NOT flattenable, so push-down must still run. }
-function compoundFlatten17abe(p: PSelect): i32;
-var
-  pSub1: PSelect;
-begin
-  pSub1 := p;
-  while pSub1 <> nil do
-  begin
-    if ((pSub1^.selFlags and (SF_Distinct or SF_Aggregate)) <> 0)  { (17b) }
-       or ((pSub1^.pPrior <> nil) and (pSub1^.op <> TK_ALL))       { (17a) }
-       or (pSub1^.pWin <> nil)                                     { (17e) }
-    then
-    begin Result := 0; Exit; end;
-    pSub1 := pSub1^.pPrior;
-  end;
-  Result := 1;
-end;
-
 { Recover an unlinked window for the push-down restrictions. }
 function selectEListHasWinFunc(pList: PExprList): Boolean;
 
@@ -32147,6 +32123,10 @@ begin
      and ((pCur^.selFlags and SF_Expanded) = 0) then
   begin
     pCur^.selFlags := pCur^.selFlags or SF_Expanded;
+    { select.c:6107,6123,6333..6335. Inspect the original result list
+      before expanding wildcards or substituting subquery columns. }
+    if (sqlite3ExprListFlags(pCur^.pEList) and (EP_HasFunc or EP_Subquery)) <> 0 then
+      pCur^.selFlags := pCur^.selFlags or SF_ComplexResult;
     pSrc := pCur^.pSrc;
     base := SrcListItems(pSrc);
     for i := 0 to pSrc^.nSrc - 1 do
@@ -34595,7 +34575,6 @@ var
   pModFunc:      passqlite3vtab.PSqlite3Module;
   kHC, jHC:      i32;
   pSubFC:        PSelect;  { 10.1.42.a.8 — FROM-clause subquery select }
-  bWillFlatten:  Boolean;  { skip push-down for a to-be-flattened single-source view }
   { 9.2.divbug.H — simple-count(*) WITHOUT ROWID arm.  For a
     WITHOUT ROWID table the row payload lives in the PRIMARY KEY index
     btree (an mxRecord-keyed b-tree), not the table root.  C
@@ -34611,7 +34590,6 @@ var
   pKeyInfoCnt:  PKeyInfo2;
   bCoverCnt:    Boolean;
   zAuthDb:      PAnsiChar;   { tag-select-0410 — zDb for unreferenced-table READ auth }
-  bDidSingleFlatten: Boolean;  { with1-19.1b — single-source flatten fired }
   ctAddrExplain: i32;
   msvRow:       i32;        { multiSelectValues — number of CONSTANT ROWS }
   msvShowAll:   i32;        { multiSelectValues — bShowAll (pLimit=0) }
@@ -35353,11 +35331,8 @@ begin
        LEFT JOIN  -> JOIN
       RIGHT JOIN  -> JOIN
        FULL JOIN  -> RIGHT JOIN (then later -> LEFT JOIN if applicable)
-    via sqlite3ExprImpliesNonNullRow + unsetJoinExpr.  This is the inline
-    "outer FROM-clause optimization loop" arm — the surrounding
-    flattenSubquery / ORDER-BY-drop arms remain deferred under
-    10.1.42.a.5 / 10.1.42.a.8.  Only fires when p^.pPrior = nil (not a
-    compound) per C precondition. }
+    via sqlite3ExprImpliesNonNullRow + unsetJoinExpr. This loop also
+    handles ORDER BY elimination and flattening for every FROM source. }
   pTabList := p^.pSrc;
   if (p^.pPrior = nil) and (pTabList <> nil) then
   begin
@@ -35374,22 +35349,6 @@ begin
       pItem := @SrcListItems(pTabList)[i];
       pTab  := pItem^.pSTab;
       Assert(pTab <> nil);
-      { minmax4 / filter1-1.8 — C resolves every FROM-clause subquery during
-        sqlite3SelectPrep (resolveSelectStep, resolve.c:1961..1964), which sets
-        SF_Aggregate on any aggregate sub-SELECT BEFORE this outer optimization
-        loop runs.  This Pas port's sqlite3SelectPrep does NOT mark nested
-        FROM-subqueries aggregate, so the SF_Aggregate guards consulted just
-        below — the superfluous-ORDER-BY drop (select.c:7795), the unused-
-        result-column null-out inside disableUnusedSubqueryResultColumns
-        (select.c:5305), and the later flattenSubquery skip (select.c:7795) —
-        would all fire on an aggregate subquery whose aggregate result column
-        the outer doesn't reference (e.g. `SELECT p FROM (SELECT p,min(q) ..)`),
-        nulling min(q) to TK_NULL and flattening the subquery into a plain scan
-        that returns every row instead of the single aggregated row.  Mark the
-        subquery aggregate here, mirroring C's pre-resolved state. }
-      if SrcItemIsSubquery(pItem^.fg) and (pItem^.u4.pSubq <> nil)
-         and (pItem^.u4.pSubq^.pSelect <> nil) then
-        selectMarkAggregateCompound(pParse, pItem^.u4.pSubq^.pSelect);
       if ((pItem^.fg.jointype and (JT_LEFT or JT_LTORJ)) <> 0)
          and (sqlite3ExprImpliesNonNullRow(p^.pWhere, pItem^.iCursor,
                 i32(pItem^.fg.jointype and JT_LTORJ)) <> 0)
@@ -35473,25 +35432,30 @@ begin
         end;
       end;
 
-      { 10.1.42.a.8 — Omit a FROM-clause subquery's superfluous ORDER BY
-        (select.c:7822..7838, tag-select-0230).  Only meaningful when the
-        i-th FROM item is itself a subquery; mirror C's "no further action
-        if not a subquery" gate (select.c:7772) plus the MATERIALIZED-CTE
-        fence (7784) and SF_Aggregate skip (7795).  Conditions (1)..(6)
-        from the C comment block are encoded directly in the predicate. }
-      if SrcItemIsSubquery(pItem^.fg) and (pItem^.u4.pSubq <> nil) then
-        pSubFC := pItem^.u4.pSubq^.pSelect
-      else
-        pSubFC := nil;
-      if (pSubFC <> nil)
-         { MATERIALIZED CTE optimisation fence (select.c:7784). }
-         and not (((pItem^.fg.fgBits2 and u8($02)) <> 0)
-                  and (pItem^.u2.pCteUse <> nil)
-                  and (pItem^.u2.pCteUse^.eM10d = u8(0))) { passqlite3parser.M10d_Yes }
-         { Aggregate sub-SELECT skip (select.c:7795). }
-         and ((pSubFC^.selFlags and SF_Aggregate) = 0)
-         { ORDER BY drop preconditions (select.c:7826..7832). }
-         and (pSubFC^.pOrderBy <> nil)
+      { select.c:7771..7797. A MATERIALIZED CTE or an aggregate
+        subquery keeps its ORDER BY and cannot be flattened. Mark all
+        arms before testing aggregate restrictions (select4-17.2).
+        The Pascal resolver can leave GROUP BY or HAVING unmarked. }
+      if not SrcItemIsSubquery(pItem^.fg) or (pItem^.u4.pSubq = nil)
+         or (pItem^.u4.pSubq^.pSelect = nil) then
+      begin
+        Inc(i);
+        Continue;
+      end;
+      pSubFC := pItem^.u4.pSubq^.pSelect;
+      selectMarkAggregateCompound(pParse, pSubFC);
+      if (((pItem^.fg.fgBits2 and u8($02)) <> 0)  { isCte }
+          and (pItem^.u2.pCteUse <> nil)
+          and (pItem^.u2.pCteUse^.eM10d = u8(0)))  { M10d_Yes }
+         or ((pSubFC^.selFlags and (SF_Aggregate or SF_HasAgg)) <> 0)
+         or (pSubFC^.pGroupBy <> nil) or (pSubFC^.pHaving <> nil) then
+      begin
+        Inc(i);
+        Continue;
+      end;
+
+      { tag-select-0230 — omit a superfluous ORDER BY (select.c:7826..7838). }
+      if (pSubFC^.pOrderBy <> nil)
          { C rewrites windows before this pass (select.c:7687). Here
            defer omission until the rewritten SELECT has SF_OrderByReqd
            (window.c:1084) and owns the original FROM terms. }
@@ -35515,198 +35479,41 @@ begin
         pSubFC^.pOrderBy := nil;
       end;
 
-      { tag-select-0240 — select.c:7866..7871. Offer aggregate parents to
-        flattenSubquery even when the subquery is the only FROM term.
-        The later single-source pass only handles non-aggregate parents.
-        Pass isAgg below so the flattener enforces the aggregate restrictions
-        on inner ORDER BY, LIMIT and compound SELECTs. Restart the scan on
-        success because the FROM list and cursor numbers have changed. }
-      if ((pTabList^.nSrc > 1) or ((p^.selFlags and SF_Aggregate) <> 0))
-         and SrcItemIsSubquery(pItem^.fg) and (pItem^.u4.pSubq <> nil)
-         and (pItem^.u4.pSubq^.pSelect <> nil)
-         { whereL-110 — compound (UNION ALL) FROM subqueries DO flatten in this
-           multi-source loop, exactly as in C (select.c:4400..4427 restriction
-           (17) permits them).  flattenSubquery rewrites the OUTER p into a
-           compound (select.c:4490..4527); in C the compound dispatch
-           (multiSelect, select.c:7884) runs right AFTER the FROM-clause
-           optimisation loop, so the rewritten p is coded arm-by-arm.  This Pas
-           port dispatches compounds BEFORE this loop, so when a flatten turns
-           p compound we re-dispatch via a recursive sqlite3Select call below
-           (same device as the single-source compound flatten at the
-           bDidSingleFlatten site).  NOTE upfrom1-5.1: an earlier attempt
-           (fe6d56d) that flattened compounds here WITHOUT the recursive
-           re-dispatch coded only the rightmost arm / SIGSEGVd; the re-dispatch
-           is what makes this sound.  The re-dispatch lands in this port's
-           UNION ALL compound dispatch arm, which only supports the dest set
-           listed at its gate (SRT_Output/EphemTab/Set/Mem/Coroutine/Exists/
-           Fifo/DistFifo/Queue/DistQueue) — for any other dest (notably
-           SRT_Upfrom: `UPDATE t3 SET (c,b)=(SELECT 3,4) FROM t1, t2` with t2
-           a UNION ALL view, upfrom1-5.1) keep the pre-fe6d56d behaviour of
-           materialising the compound subquery into an ephemeral table, which
-           keeps every arm and matches the oracle. }
-         and ((pItem^.u4.pSubq^.pSelect^.pPrior = nil)
-              or (pDest^.eDest = SRT_Output) or (pDest^.eDest = SRT_EphemTab)
-              or (pDest^.eDest = SRT_Set) or (pDest^.eDest = SRT_Mem)
-              or (pDest^.eDest = SRT_Coroutine) or (pDest^.eDest = SRT_Exists)
-              or (pDest^.eDest = SRT_Fifo) or (pDest^.eDest = SRT_DistFifo)
-              or (pDest^.eDest = SRT_Queue) or (pDest^.eDest = SRT_DistQueue))
-         then
-         { C also flattens FROM items that are the right operand of an outer
-           join (flattenSubquery's isOuterJoin path wraps the substituted
-           result columns in TK_IF_NULL_ROW).  This was previously skipped
-           because the TK_IF_NULL_ROW codegen arm was missing — a substituted
-           constant column yielded NULL instead of the constant.  Now that the
-           expr.c:5602..5639 TK_IF_NULL_ROW arm is ported (with the
-           okConstFactor defense), outer-join multi-source subqueries flatten
-           faithfully (fts3join-4.2). }
+      { select.c:7857..7864. A coroutine yields rows in ORDER BY order,
+        so functions and subqueries only run for rows the caller uses.
+        Test this after removing any superfluous ORDER BY. }
+      if (pSubFC^.pOrderBy <> nil) and (i = 0)
+         and ((p^.selFlags and SF_ComplexResult) <> 0)
+         and ((pTabList^.nSrc = 1)
+              or ((SrcListItems(pTabList)[1].fg.jointype
+                   and (JT_OUTER or JT_CROSS)) <> 0)) then
       begin
-        pSubFC := pItem^.u4.pSubq^.pSelect;
-        { Compound subquery: mark nested aggregate state on every arm first
-          (this port resolves it late) so the SF_Aggregate gate below and
-          flattenSubquery's per-arm restriction (17b) see it — same device as
-          the restart loop.  Non-compound subqueries keep the pre-existing
-          (pinned) behavior of this loop. }
-        if pSubFC^.pPrior <> nil then
-          selectMarkAggregateCompound(pParse, pSubFC);
-        { C flattens CTE-backed FROM subqueries in this pass too; the only CTE
-          skip is the MATERIALIZED (M10d_Yes) optimisation fence
-          (select.c:7785).  NOT MATERIALIZED nested CTEs must flatten so that
-          deeply-nested CTE joins accumulate FROM terms and trip the
-          "too many FROM clause terms" limit during prepare (with1-22.1). }
-        if not (((pItem^.fg.fgBits2 and u8($02)) <> 0)          { isCte fence }
-                and (pItem^.u2.pCteUse <> nil)
-                and (pItem^.u2.pCteUse^.eM10d = u8(0)))         { M10d_Yes }
-           and ((pSubFC^.selFlags and SF_Aggregate) = 0)        { 7796 }
-           { Complex-result ORDER BY guard (select.c:7857..7864). }
-           and not ((pSubFC^.pOrderBy <> nil)
-                    and (i = 0)
-                    and ((p^.selFlags and SF_ComplexResult) <> 0)
-                    and ((pTabList^.nSrc = 1)
-                         or ((SrcListItems(pTabList)[1].fg.jointype
-                              and (JT_OUTER or JT_CROSS)) <> 0)))
-        then
+        Inc(i);
+        Continue;
+      end;
+
+      { tag-select-0240 — select.c:7866..7876. Restart with the new
+        FROM list after each flatten, including single-source wrappers.
+        Keep compound sources intact for destinations unsupported by
+        this port's UNION ALL dispatch (SRT_Upfrom, upfrom1-5.1). }
+      if ((pSubFC^.pPrior = nil)
+          or (pDest^.eDest in [SRT_Output, SRT_EphemTab, SRT_Set, SRT_Mem,
+                               SRT_Coroutine, SRT_Exists, SRT_Fifo, SRT_DistFifo,
+                               SRT_Queue, SRT_DistQueue]))
+         and (flattenSubquery(pParse, p, i,
+                i32(Ord((p^.selFlags and SF_Aggregate) <> 0))) <> 0) then
+      begin
+        if pParse^.nErr <> 0 then begin Result := SQLITE_ERROR; Exit; end;
+        if p^.pPrior <> nil then
         begin
-          if flattenSubquery(pParse, p, i, i32(Ord((p^.selFlags and SF_Aggregate) <> 0))) <> 0 then
-          begin
-            if pParse^.nErr <> 0 then begin Result := SQLITE_ERROR; Exit; end;
-            if p^.pPrior <> nil then
-            begin
-              { Flattening a compound (UNION ALL) FROM subquery rewrote the
-                outer p itself into a compound (select.c:4490..4527).  C falls
-                through to multiSelect at select.c:7884; this port's compound
-                dispatch already ran, so re-dispatch p through sqlite3Select
-                (same device as the single-source bDidSingleFlatten site). }
-              Result := sqlite3Select(pParse, p, pDest);
-              Exit;
-            end;
-            pTabList := p^.pSrc;
-            i := 0;    { C: i = -1 then for-loop i++ -> restart scan at 0 }
-            Continue;
-          end;
-          pTabList := p^.pSrc;
+          { Flattening UNION ALL made the parent compound (whereL-110). }
+          Result := sqlite3Select(pParse, p, pDest);
+          Exit;
         end;
+        pTabList := p^.pSrc;
+        i := 0;
+        Continue;
       end;
-
-      { 10.1.42.a.9 — Predicate push-down + unused result-column null-out.
-        Mirrors select.c:8000..8036 (tag-select-0420 / tag-select-0440).
-        Only meaningful when the i-th FROM item is a subquery.  C runs
-        these after flattenSubquery's per-item codegen pass — Pas runs
-        flattenSubquery later (in the per-item codegen path), so this
-        loop applies the optimisations to the raw subquery WHERE/EList
-        before the flatten attempt sees them. }
-      if SrcItemIsSubquery(pItem^.fg) and (pItem^.u4.pSubq <> nil) then
-        pSubFC := pItem^.u4.pSubq^.pSelect
-      else
-        pSubFC := nil;
-      { In C the FROM-subquery flatten runs in the analysis phase, BEFORE this
-        predicate push-down loop (select.c flatten ~7866 then push-down ~8000),
-        so a flatten-eligible single-source view is already flattened and is
-        never offered to pushDownWhereTerms.  This Pas port defers the
-        single-source flatten to the per-FROM-item codegen path
-        (codegen.pas:~38324), which runs AFTER this loop.  If push-down copied
-        the outer WHERE terms into pSub->pWhere here and the subquery were then
-        flattened, flattenSubquery's pSub->pWhere merge (codegen.pas:16191)
-        would re-AND those pushed copies onto the parent WHERE that still holds
-        the originals — duplicating (and reordering) every body term
-        (fts3aux1-2.1.2.2 / 2.1.3.2: the full-scan visit count doubled and the
-        residual EQ jumped ahead of a non-deterministic body function).  Mirror
-        C's phase ordering by skipping push-down for a FROM item that the late
-        single-source flatten will absorb (gate mirrors codegen.pas:38324..38359). }
-      bWillFlatten := (pSubFC <> nil)
-         and (p^.pPrior = nil) and (pTabList^.nSrc = 1)
-         { Restriction (4). A DISTINCT source survives flattening, so
-           its own scan should also apply eligible outer predicates. }
-         and ((pSubFC^.selFlags and SF_Distinct) = 0)
-         { select.c:4317, restriction (25). Pure windows block flattening
-           even though they have no ordinary aggregate. }
-         and (p^.pWin = nil) and (pSubFC^.pWin = nil)
-         and ((p^.selFlags and SF_Aggregate) = 0)
-         and (pItem^.pSTab <> nil)
-         and ((pSubFC^.selFlags and SF_Aggregate) = 0)
-         and (pSubFC^.pGroupBy = nil)
-         and (pSubFC^.pHaving = nil)
-         and ((pSubFC^.selFlags and SF_HasAgg) = 0)
-         { When the inner is a compound, the late flatten enforces
-           restriction (17h): the corresponding result-set expressions in
-           all arms must share the same affinity (select.c:4209 /
-           codegen.pas:16761).  If they differ, flatten is blocked and the
-           subquery is coded as a CO-ROUTINE — in which case push-down of
-           the outer WHERE into each arm IS performed (pushdown-3.6).  Do
-           not over-predict flatten here, or push-down is wrongly skipped.
-           Likewise a UNION/INTERSECT/EXCEPT (non-UNION-ALL) compound, or any
-           arm that is DISTINCT/aggregate/windowed, fails flatten restriction
-           (17a/17b/17e); such a subquery is also coded as a CO-ROUTINE and
-           the outer WHERE must be pushed into each arm (bestindexE-2.2.2). }
-         and ((pSubFC^.pPrior = nil)
-              or ((compoundHasDifferentAffinities(pSubFC) = 0)
-                  and (compoundFlatten17abe(pSubFC) <> 0)));
-      if (pSubFC <> nil)
-         and (not bWillFlatten)
-         { CTE eligibility gate (select.c:8005..8006). }
-         and (((pItem^.fg.fgBits2 and u8($02)) = 0)
-              or ((pItem^.u2.pCteUse <> nil)
-                  and (pItem^.u2.pCteUse^.eM10d <> u8(0))  { M10d_Yes }
-                  and (pItem^.u2.pCteUse^.nUse < 2)))
-         and OptimizationEnabled(pParse^.db, SQLITE_PushDown) then
-      begin
-        if pushDownWhereTerms(pParse, pSubFC, p^.pWhere, pTabList, i) <> 0 then
-        begin
-          {$IFDEF SQLITE_DEBUG}
-          { TREETRACE(0x4000) "After WHERE-clause push-down into subquery %d"
-            (select.c:8011..8013). }
-          if (sqlite3TreeTrace and $4000) <> 0 then
-            sqlite3DebugPrintf(
-              'After WHERE-clause push-down into subquery %d:'#10,
-              [pSubFC^.selId]);
-          {$ENDIF}
-          Assert((pItem^.u4.pSubq^.pSelect <> nil)
-                 and ((pSubFC^.selFlags and SF_PushDown) <> 0));
-        end
-        else
-        begin
-          {$IFDEF SQLITE_DEBUG}
-          if (sqlite3TreeTrace and $4000) <> 0 then
-            sqlite3DebugPrintf('WHERE-clause push-down not possible'#10, []);
-          {$ENDIF}
-        end;
-      end;
-
-      { Null-out unused subquery result columns — select.c:8021..8036
-        (tag-select-0440).  Gated on SQLITE_NullUnusedCols. }
-      if (pSubFC <> nil)
-         and OptimizationEnabled(pParse^.db, SQLITE_NullUnusedCols)
-         and (disableUnusedSubqueryResultColumns(pItem) <> 0) then
-      begin
-        {$IFDEF SQLITE_DEBUG}
-        { TREETRACE(0x4000) "Change unused result columns to NULL for
-          subquery %d" (select.c:8030..8033). }
-        if (sqlite3TreeTrace and $4000) <> 0 then
-          sqlite3DebugPrintf(
-            'Change unused result columns to NULL for subquery %d:'#10,
-            [pSubFC^.selId]);
-        {$ENDIF}
-      end;
-
       Inc(i);
     end;
   end;
@@ -35791,6 +35598,59 @@ begin
         sqlite3AuthCheck(pParse, SQLITE_READ_AUTH, pItem^.zName,
                          PAnsiChar(''), zAuthDb);
       end;
+
+      { select.c:7981..8036. Only push predicates and prune unused
+        columns on sources left after flattening. Compound SELECTs
+        run this pass on each arm during compound dispatch below. }
+      if (p^.pPrior <> nil) or not SrcItemIsSubquery(pItem^.fg)
+         or (pItem^.u4.pSubq = nil) or (pItem^.u4.pSubq^.addrFillSub <> 0) then
+        Continue;
+      pSubFC := pItem^.u4.pSubq^.pSelect;
+      if (pSubFC <> nil)
+         { CTE eligibility gate (select.c:8005..8006). }
+         and (((pItem^.fg.fgBits2 and u8($02)) = 0)
+              or ((pItem^.u2.pCteUse <> nil)
+                  and (pItem^.u2.pCteUse^.eM10d <> u8(0))  { M10d_Yes }
+                  and (pItem^.u2.pCteUse^.nUse < 2)))
+         and OptimizationEnabled(pParse^.db, SQLITE_PushDown) then
+      begin
+        if pushDownWhereTerms(pParse, pSubFC, p^.pWhere, pTabList, i) <> 0 then
+        begin
+          {$IFDEF SQLITE_DEBUG}
+          { TREETRACE(0x4000) "After WHERE-clause push-down into subquery %d"
+            (select.c:8011..8013). }
+          if (sqlite3TreeTrace and $4000) <> 0 then
+            sqlite3DebugPrintf(
+              'After WHERE-clause push-down into subquery %d:'#10,
+              [pSubFC^.selId]);
+          {$ENDIF}
+          Assert((pItem^.u4.pSubq^.pSelect <> nil)
+                 and ((pSubFC^.selFlags and SF_PushDown) <> 0));
+        end
+        else
+        begin
+          {$IFDEF SQLITE_DEBUG}
+          if (sqlite3TreeTrace and $4000) <> 0 then
+            sqlite3DebugPrintf('WHERE-clause push-down not possible'#10, []);
+          {$ENDIF}
+        end;
+      end;
+
+      { Null-out unused subquery result columns — select.c:8021..8036
+        (tag-select-0440).  Gated on SQLITE_NullUnusedCols. }
+      if (pSubFC <> nil)
+         and OptimizationEnabled(pParse^.db, SQLITE_NullUnusedCols)
+         and (disableUnusedSubqueryResultColumns(pItem) <> 0) then
+      begin
+        {$IFDEF SQLITE_DEBUG}
+        { TREETRACE(0x4000) "Change unused result columns to NULL for
+          subquery %d" (select.c:8030..8033). }
+        if (sqlite3TreeTrace and $4000) <> 0 then
+          sqlite3DebugPrintf(
+            'Change unused result columns to NULL for subquery %d:'#10,
+            [pSubFC^.selId]);
+        {$ENDIF}
+      end;
     end;
   end;
 
@@ -35810,128 +35670,6 @@ begin
     sqlite3TreeViewSelect(nil, p, 0);
   end;
   {$ENDIF}
-
-  { tag-select-0240 (single-source) — flatten a single-source FROM subquery
-    here, in the FROM-clause analysis phase, BEFORE the DISTINCT->GROUP BY
-    transform below.  C runs flattenSubquery for every FROM term at
-    select.c:7867, which precedes both "After all FROM-clause analysis"
-    (8144) and the DISTINCT->GROUP BY transform (8151).  The Pas port also
-    has a deferred single-source flatten in the per-FROM-item codegen path,
-    but that runs AFTER the transform has set SF_Aggregate, whose
-    (SF_Aggregate)=0 guard then blocks the flatten — so
-        SELECT DISTINCT y FROM (SELECT y FROM t1) WHERE y<5 ORDER BY y
-    materialised the inner subquery and silently dropped the outer WHERE
-    (select6-4.3).  Flattening here, before the transform, restores C's
-    ordering: the subquery is absorbed into the outer and the outer WHERE
-    is applied.  When the inner is already flattened the deferred path's
-    SrcItemIsSubquery guard fails and it is skipped, so existing bytecode
-    (TestExplainParity) is unchanged.  Preconditions mirror the deferred
-    block (codegen.pas:~40476). }
-  bDidSingleFlatten := False;
-  if (p^.pPrior = nil) and (p^.pSrc <> nil) and (p^.pSrc^.nSrc = 1)
-     and ((p^.selFlags and SF_Aggregate) = 0)
-  then
-  begin
-    pItem := SrcListItems(p^.pSrc);
-    if (pItem^.pSTab <> nil)
-       and SrcItemIsSubquery(pItem^.fg)
-       and (pItem^.u4.pSubq <> nil)
-       and (pItem^.u4.pSubq^.pSelect <> nil) then
-      selectMarkAggregateCompound(pParse, pItem^.u4.pSubq^.pSelect);
-    if (pItem^.pSTab <> nil)
-       and SrcItemIsSubquery(pItem^.fg)
-       and (pItem^.u4.pSubq <> nil)
-       and (pItem^.u4.pSubq^.pSelect <> nil)
-       and ((pItem^.u4.pSubq^.pSelect^.selFlags and SF_Aggregate) = 0)
-       and (pItem^.u4.pSubq^.pSelect^.pGroupBy = nil)
-       and (pItem^.u4.pSubq^.pSelect^.pHaving = nil)
-       and ((pItem^.u4.pSubq^.pSelect^.selFlags and SF_HasAgg) = 0)
-       { MATERIALIZED-CTE optimisation fence (select.c:7782..7788,
-         restriction 28) — flattening an AS MATERIALIZED CTE re-evaluates
-         its result expressions at every column reference, so a
-         non-deterministic body (random()) yields different values per
-         use (fpconv1-2.0). }
-       and not (((pItem^.fg.fgBits2 and u8($02)) <> 0)          { isCte }
-                and (pItem^.u2.pCteUse <> nil)
-                and (pItem^.u2.pCteUse^.eM10d = u8(0)))         { M10d_Yes }
-    then
-    begin
-      if flattenSubquery(pParse, p, 0, 0) <> 0 then
-      begin
-        if pParse^.nErr <> 0 then begin Result := SQLITE_ERROR; Exit; end;
-        bDidSingleFlatten := True;
-        pTabList := p^.pSrc;
-        if p^.pPrior <> nil then
-        begin
-          Result := sqlite3Select(pParse, p, pDest);
-          Exit;
-        end;
-      end;
-    end;
-  end;
-
-  { tag-select-0240 (restart) — C's FROM-clause optimisation loop
-    (select.c:7708..7884) does a single pass over ALL FROM terms with an
-    `i = -1` restart after each successful flatten, so a single-source flatten
-    that EXPOSES a new multi-source FROM (e.g. flattening a view whose body is
-    itself a multi-source join, or the wrapper subquery in with1-19.1b) re-offers
-    every newly-exposed FROM term to the flattener in the same pass.  This Pas
-    port split that single C loop into TWO sites: the multi-source loop above
-    (which ran BEFORE the single-source flatten) and the single-source flatten
-    just above.  So when the single-source flatten newly exposes a multi-source
-    FROM, those terms were never re-offered to the flattener (with1-19.1b kept
-    its trivial pass-through CTE `x2` as a separate CO-ROUTINE instead of reusing
-    `x1`'s materialisation).  Re-run the multi-source flatten scan here, with the
-    exact same gates as the loop above, until no further flatten succeeds. }
-  pTabList := p^.pSrc;
-  if bDidSingleFlatten
-     and (p^.pPrior = nil) and (pTabList <> nil) and (pTabList^.nSrc > 1) then
-  begin
-    i := 0;
-    while (p^.pPrior = nil) and (i < pTabList^.nSrc) do
-    begin
-      pItem := @SrcListItems(pTabList)[i];
-      if SrcItemIsSubquery(pItem^.fg) and (pItem^.u4.pSubq <> nil)
-         and (pItem^.u4.pSubq^.pSelect <> nil)
-         and (pItem^.u4.pSubq^.pSelect^.pPrior = nil) then
-      begin
-        pSubFC := pItem^.u4.pSubq^.pSelect;
-        { Mark nested aggregate/window state (this port resolves it late) so
-          the SF_Aggregate/SF_HasAgg guards below see it (with2-9.2: a CTE
-          body with min()/WINDOW must NOT be flattened by this restart pass —
-          flattening it strips the aggregate context and min() resolves as a
-          plain scalar -> "unknown function: min()"). }
-        selectMarkAggregateCompound(pParse, pSubFC);
-        if not (((pItem^.fg.fgBits2 and u8($02)) <> 0)          { isCte fence }
-                and (pItem^.u2.pCteUse <> nil)
-                and (pItem^.u2.pCteUse^.eM10d = u8(0)))         { M10d_Yes }
-           and ((pSubFC^.selFlags and SF_Aggregate) = 0)
-           and (pSubFC^.pGroupBy = nil)
-           and (pSubFC^.pHaving = nil)
-           and ((pSubFC^.selFlags and SF_HasAgg) = 0)
-           and (pSubFC^.pWin = nil)
-           and not ((pSubFC^.pOrderBy <> nil)
-                    and (i = 0)
-                    and ((p^.selFlags and SF_ComplexResult) <> 0)
-                    and ((pTabList^.nSrc = 1)
-                         or ((SrcListItems(pTabList)[1].fg.jointype
-                              and (JT_OUTER or JT_CROSS)) <> 0)))
-        then
-        begin
-          if flattenSubquery(pParse, p, i,
-               i32(Ord((p^.selFlags and SF_Aggregate) <> 0))) <> 0 then
-          begin
-            if pParse^.nErr <> 0 then begin Result := SQLITE_ERROR; Exit; end;
-            pTabList := p^.pSrc;
-            i := 0;    { C: i = -1 then for-loop i++ -> restart scan at 0 }
-            Continue;
-          end;
-          pTabList := p^.pSrc;
-        end;
-      end;
-      Inc(i);
-    end;
-  end;
 
   { 10.1.42.a.12 — Transform DISTINCT into GROUP BY when the result-set
     matches the ORDER BY (select.c:8151..8196, tag-select-0500).
@@ -38650,87 +38388,6 @@ begin
       if pParse^.nErr <> 0 then Result := SQLITE_ERROR
                           else Result := SQLITE_OK;
       Exit;
-    end;
-  end;
-
-  { Phase 6.13(b)-fl wiring — try flattenSubquery on the single-source
-    subquery FROM item before the co-routine arm.  Mirrors C select.c
-    tag-select-0240 site at select.c:7867 in the narrow nSrc=1,
-    pPrior=nil, non-aggregate-outer, non-aggregate-inner, non-MATERIALIZED-
-    CTE case.  When flatten returns 1, p^.pSrc^.a[0] has been rewritten
-    into the inner's regular table source(s); subsequent paths
-    (co-routine, materialise, WhereBegin) fall through naturally and
-    behave as if the user had written the flattened SELECT directly.
-    Closes 6.10 step 6 sub-FROM bytecode-Δ row. }
-  if (p^.pPrior = nil) and (p^.pSrc <> nil) and (p^.pSrc^.nSrc = 1)
-     and ((p^.selFlags and SF_Aggregate) = 0)
-  then
-  begin
-    pItem := SrcListItems(p^.pSrc);
-    if (pItem^.pSTab <> nil)
-       and SrcItemIsSubquery(pItem^.fg)
-       and (pItem^.u4.pSubq <> nil)
-       and (pItem^.u4.pSubq^.pSelect <> nil) then
-    begin
-      { filter1-1.8 / aggsub-subq SIGSEGV — C sets SF_Aggregate in
-        resolveSelectStep (resolve.c:1961..1964) on every nested SELECT.
-        Pas selectMarkAggregate runs only on the outer SELECT inside
-        sqlite3Select, so an aggregate-bearing inner subquery enters
-        flattenSubquery with selFlags clean and gets absorbed — its
-        sum()/avg()/etc. lose aggregate codegen and emit OP_Function,
-        whose sumStep then sees a pCtx with no pMem and segfaults.
-        Mark the inner explicitly here, just like C's resolver would.
-        Compound variant so each UNION arm is marked (select4-17.2). }
-      selectMarkAggregateCompound(pParse, pItem^.u4.pSubq^.pSelect);
-    end;
-    if (pItem^.pSTab <> nil)
-       and SrcItemIsSubquery(pItem^.fg)
-       and (pItem^.u4.pSubq <> nil)
-       and (pItem^.u4.pSubq^.pSelect <> nil)
-       and ((pItem^.u4.pSubq^.pSelect^.selFlags and SF_Aggregate) = 0)
-       { 9.4.divbug.24.b — also reject when the inner carries GROUP BY,
-         HAVING, or SF_HasAgg.  C asserts pSub->pGroupBy==0 at select.c:7797
-         under the assumption that SF_Aggregate is always set whenever
-         pGroupBy is present; Pas selectMarkAggregate is not guaranteed
-         to tag every aggregate subquery, so the explicit pGroupBy/
-         pHaving/SF_HasAgg check is required to keep flatten from
-         silently dropping GROUP BY (aggnested-3.2 / 3.3). }
-       and (pItem^.u4.pSubq^.pSelect^.pGroupBy = nil)
-       and (pItem^.u4.pSubq^.pSelect^.pHaving = nil)
-       and ((pItem^.u4.pSubq^.pSelect^.selFlags and SF_HasAgg) = 0)
-       { MATERIALIZED-CTE optimisation fence (select.c:7782..7788,
-         restriction 28) — see the analysis-phase single-source site;
-         flattening an AS MATERIALIZED CTE breaks non-deterministic
-         bodies (fpconv1-2.0). }
-       and not (((pItem^.fg.fgBits2 and u8($02)) <> 0)          { isCte }
-                and (pItem^.u2.pCteUse <> nil)
-                and (pItem^.u2.pCteUse^.eM10d = u8(0)))         { M10d_Yes }
-    then
-    begin
-      if flattenSubquery(pParse, p, 0, 0) <> 0 then
-      begin
-        if pParse^.nErr <> 0 then begin Result := SQLITE_ERROR; Exit; end;
-        { Refresh pTabList — the subquery's source replaced the outer's
-          single FROM item.  Subsequent code paths read p^.pSrc directly. }
-        pTabList := p^.pSrc;
-        { Compound-subquery flatten: when the inner was a UNION ALL,
-          flattenSubquery rewrites the OUTER query into an equivalent
-          compound (p^.pPrior now chains one peer per prior inner arm —
-          select.c:4490..4527).  In C the flattener runs during the
-          analysis phase, BEFORE the multiSelect compound dispatch, so the
-          rewritten compound is then coded by multiSelect and every arm
-          emits.  This Pas port runs flatten LATE (in the per-FROM-item
-          codegen path, well past the compound dispatch at
-          codegen.pas:30938), so a fall-through here would code only the
-          rightmost arm (p itself) and silently drop every peer.  Re-enter
-          sqlite3Select on the now-compound p so the compound dispatch
-          fires and all arms are coded. }
-        if p^.pPrior <> nil then
-        begin
-          Result := sqlite3Select(pParse, p, pDest);
-          Exit;
-        end;
-      end;
     end;
   end;
 

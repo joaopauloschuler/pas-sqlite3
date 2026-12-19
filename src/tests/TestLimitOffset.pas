@@ -220,10 +220,29 @@ begin
     'SELECT z,l.a,r.a FROM u RIGHT JOIN t l ON z=l.a ' +
     'RIGHT JOIN t r ON l.a=r.a LIMIT 1', '1|1|1', failures);
 
-  { select.c:1216..1285,1817. A volatile ORDER BY result must have
-    the same value in the output as in the sorter, including in INSERT. }
   RcRunDdl(db, 'CREATE TABLE q(y)');
   RcRunDdl(db, 'INSERT INTO q VALUES(3),(2),(1),(4)');
+
+  { select.c:7857..7867. Count calls and pair each one with the
+    yielded value to distinguish source scan order from result order. }
+  ExpectCalls('ordered source yields before the function runs',
+    'SELECT call_number(y),y FROM (SELECT y FROM q ORDER BY y DESC LIMIT 2)',
+    '1|4;2|3', 2);
+  ExpectCalls('OFFSET skips calls after sorting',
+    'SELECT call_number(y),y FROM (SELECT y FROM q ORDER BY y) LIMIT 1 OFFSET 2',
+    '1|3', 1);
+  ExpectCalls('scalar result consumes one sorted row',
+    'SELECT (SELECT call_number(y)) FROM (SELECT y FROM q ORDER BY y DESC) LIMIT 1',
+    '1', 1);
+  ExpectCalls('outer ORDER BY supersedes the source order',
+    'SELECT call_number(y) FROM (SELECT y FROM q ORDER BY y DESC) ORDER BY y LIMIT 1',
+    '3', 3);
+  ExpectCalls('a pass-through result stays simple after substituting the CTE',
+    'WITH w AS (SELECT call_number(y) FROM (SELECT y FROM q ORDER BY y DESC)) ' +
+    'SELECT * FROM w LIMIT 1', '2', 2);
+
+  { select.c:1216..1285,1817. A volatile ORDER BY result must have
+    the same value in the output as in the sorter, including in INSERT. }
   ExpectCalls('ordinal key with LIMIT',
     'SELECT call_number(y) FROM q ORDER BY 1 LIMIT 1', '1', 4);
   ExpectCalls('payload on both sides of the key',

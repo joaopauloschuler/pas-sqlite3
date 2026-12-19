@@ -20,6 +20,13 @@ program DiagScalarFunc;
 uses
   DiagCommon;
 
+const
+  OrderedSeed =
+    'CREATE TABLE src(k INT PRIMARY KEY); INSERT INTO src VALUES(1),(2),(3);' +
+    'CREATE TABLE dup(k INT,v); INSERT INTO dup VALUES(2,-9223372036854775808),(4,444);';
+  OrderedSource = '(SELECT k,v FROM dup ORDER BY k DESC)';
+  OrderedScalar = 'SELECT (SELECT abs(v) FROM ' + OrderedSource + ') FROM src ORDER BY k';
+
 begin
   // --- printf SQL-escape specifiers ---
   ProbeOne('printf %q simple',  'SELECT printf(''%q'', ''it''''s'')');
@@ -80,6 +87,23 @@ begin
   // --- abs INT64 boundary ---
   ProbeOne('abs minint',        'SELECT typeof(abs(-9223372036854775808))');
   ProbeOne('abs i64 max',       'SELECT abs(9223372036854775807)');
+
+  { select.c:6333..6335,7857..7867. The first scanned value overflows
+    in abs(), but the first row yielded by the ordered source is safe. }
+  ProbeRows('abs after sorting', OrderedSeed, OrderedScalar);
+  ProbeRows('nested arithmetic after sorting', OrderedSeed,
+    'SELECT 1+abs(v) FROM ' + OrderedSource + ' LIMIT 1');
+  ProbeRows('subquery after wildcard', OrderedSeed,
+    'SELECT *, (SELECT abs(v)) FROM ' + OrderedSource + ' LIMIT 1');
+  ProbeRows('ordered CTE after flattening a wrapper', OrderedSeed,
+    'WITH q AS ' + OrderedSource + ' SELECT abs(v) FROM (SELECT * FROM q) LIMIT 1');
+  ProbeRows('outer ORDER BY selects the overflowing value', OrderedSeed,
+    'SELECT abs(v) FROM ' + OrderedSource + ' ORDER BY k LIMIT 1');
+  ProbeRows('INSERT and trigger see the selected value', OrderedSeed +
+    'CREATE TABLE dst(v); CREATE TABLE audit(v);' +
+    'CREATE TRIGGER tr AFTER INSERT ON dst BEGIN INSERT INTO audit VALUES(new.v); END;' +
+    'INSERT INTO dst ' + OrderedScalar + ';',
+    'SELECT 1,v FROM dst UNION ALL SELECT 2,v FROM audit');
 
   // --- round precision ---
   ProbeOne('round half',        'SELECT round(0.5)');
