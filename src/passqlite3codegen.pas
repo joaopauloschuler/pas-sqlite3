@@ -27991,7 +27991,8 @@ begin
   pTabItem   := @origItems[pLevel^.iFrom];
   mAll       := 0;
 
-  { ExplainQueryPlan no-op until EQP text lands (Phase 6.10). }
+  { wherecode.c:2855,2942.  Nest the unmatched-row scan under its join. }
+  sqlite3VdbeExplain(pPrs, 1, 'RIGHT-JOIN %s', [pTabItem^.pSTab^.zName]);
   sqlite3VdbeNoJumpsOutsideSubrtn(v, pRJ^.addrSubrtn, pRJ^.endSubrtn,
                                   pRJ^.regReturn);
 
@@ -28040,7 +28041,12 @@ begin
     variable-length in pas-sqlite3. }
   szSrc := u64(SZ_SRCLIST_HEADER) + u64(SZ_SRCLIST_ITEM);
   pFrom := PSrcList(sqlite3DbMallocRawNN(pPrs^.db, szSrc));
-  if pFrom = nil then Exit;
+  if pFrom = nil then
+  begin
+    sqlite3VdbeExplainPop(pPrs);
+    sqlite3ExprDelete(pPrs^.db, pSubWhere);
+    Exit;
+  end;
   pFrom^.nSrc   := 1;
   pFrom^.nAlloc := 1;
   Move(pTabItem^, SrcListItems(pFrom)[0], SizeOf(TSrcItem));
@@ -28080,6 +28086,7 @@ begin
   end;
   sqlite3ExprDelete(pPrs^.db, pSubWhere);
   sqlite3DbFreeNN(pPrs^.db, pFrom);
+  sqlite3VdbeExplainPop(pPrs);
   Assert(pPrs^.withinRJSubrtn > 0);
   Dec(pPrs^.withinRJSubrtn);
 end;
@@ -34209,11 +34216,8 @@ begin
   Result := 0;
 end;
 
-{ isSelfJoinView — faithful port of select.c:7061..7096.  Search the FROM
-  range [iFirst,iEnd) for a prior subquery SrcItem that is a reference to the
-  same view/subquery as pThis (same pSTab schema + same name), so its
-  materialisation can be reused via OP_OpenDup.  Returns the prior SrcItem or
-  nil.  pThis must be a subquery item. }
+{ select.c:7061..7096.  Look ahead for a self-join when deciding whether
+  to use a coroutine, or back for a materialisation reusable by OpenDup. }
 function isSelfJoinView(pTabList: PSrcList; pThis: PSrcItem;
                         iFirst, iEnd: i32): PSrcItem;
 var
@@ -34244,8 +34248,11 @@ begin
       identical names in the same FROM clause. }
     if (pIt^.pSTab^.pSchema = nil) and (pSel^.selId <> pS1^.selId) then
       Continue;
-    { select.c:7088 — view modified by pushDownWhereTerms(). }
-    if (pS1^.selFlags and SF_PushDown) <> 0 then Continue;
+    { C optimises each source just before coding it.  Here push-down and
+      unused-column removal have already run on later sources too.  Their
+      changes prevent reuse when we reach them, but are not yet visible
+      to the coroutine decision for this source (select.c:8000..8043). }
+    if (pIt < pThis) and ((pS1^.selFlags and SF_PushDown) <> 0) then Continue;
     Result := pIt;
     Exit;
   end;
@@ -34432,7 +34439,6 @@ var
   pTabList:    PSrcList;
   pEList:      PExprList;
   pItem:       PSrcItem;
-  fCoroFallThru: Boolean;  { fresh single-source coroutine → generic WhereBegin consumer }
   p0:          PSrcItem;   { UPDATE...FROM target (SF_UFSrcCheck) }
   zUFMsg:      PAnsiChar;  { SF_UFSrcCheck error message }
   pTab:        PTable2;
@@ -34573,6 +34579,7 @@ var
   { LIMIT-propagation locals for the UNION ALL arm — select.c:3007..3043. }
   pLimitDupCS:  PExpr;
   addrLimJmp:   i32;
+  nLimitCS:     i32;
   vdbeUA:       PVdbe;
   { No-FROM fast-path LIMIT/OFFSET tail label (6.10 step 9(e)). }
   addrEndNoFrom: i32;
@@ -34855,18 +34862,37 @@ var
       EmitTableRow(nResultCol);
   end;
 
-  { fromClauseTermCanBeCoroutine restrictions (2a) and (2b),
-    select.c:7264..7268. }
-  function CteNeedsMaterialization(pSource: PSrcItem): Boolean;
+  { select.c:7257..7288.  Only the first subquery can be the outer
+    loop.  An earlier CROSS or outer join can rule out that order. }
+  function FromClauseTermCanBeCoroutine(pSources: PSrcList; iSrc: i32): Boolean;
   var
+    a: PSrcItem;
     pUse: PCteUse;
+    j: i32;
   begin
     Result := False;
-    if (pSource^.fg.fgBits2 and u8($02)) = 0 then Exit;  { isCte }
-    pUse := pSource^.u2.pCteUse;
-    if pUse <> nil then
-      Result := (pUse^.eM10d = u8(0))   { M10d_Yes }
-             or ((pUse^.nUse >= 2) and (pUse^.eM10d <> u8(2)));  { M10d_No }
+    a := SrcListItems(pSources);
+    if (a[iSrc].fg.fgBits2 and u8($02)) <> 0 then  { isCte }
+    begin
+      pUse := a[iSrc].u2.pCteUse;
+      if (pUse <> nil)
+         and ((pUse^.eM10d = u8(0))  { M10d_Yes }
+              or ((pUse^.nUse >= 2) and (pUse^.eM10d <> u8(2)))) then Exit;  { M10d_No }
+    end;
+    if (a[0].fg.jointype and JT_LTORJ) <> 0 then Exit;
+    if not OptimizationEnabled(pParse^.db, SQLITE_Coroutines) then Exit;
+    if isSelfJoinView(pSources, @a[iSrc], iSrc + 1, pSources^.nSrc) <> nil then Exit;
+
+    if iSrc = 0 then
+      Exit((pSources^.nSrc = 1) or ((a[1].fg.jointype and JT_CROSS) <> 0)
+           or ((p^.selFlags and SF_UpdateFrom) = 0));
+    if (p^.selFlags and SF_UpdateFrom) <> 0 then Exit;
+    for j := iSrc downto 0 do
+    begin
+      if (a[j].fg.jointype and (JT_OUTER or JT_CROSS)) <> 0 then Exit;
+      if (j < iSrc) and ((a[j].fg.fgBits and SRCITEM_FG_IS_SUBQUERY) <> 0) then Exit;
+    end;
+    Result := True;
   end;
 
   { select.c:8043..8062.  An eligible source yields rows directly.
@@ -34908,9 +34934,9 @@ var
     pUse^.nRowEst := pSource^.u4.pSubq^.pSelect^.nSelectRow;
   end;
 
-  { select.c:8063..8128.  Generate the subroutine now so the planner
-    has the row estimate.  sqlite3WhereBegin emits its call after LIMIT
-    and independent WHERE terms, at the selected join level. }
+  { select.c:8043..8128.  Generate the source now so the planner has
+    the row estimate.  sqlite3WhereBegin starts the coroutine or calls
+    the fill routine after LIMIT and independent WHERE terms. }
   function CodeFromSubqueries(pSources: PSrcList): i32;
   var
     iSrc, addrSkip, addrOnce, savedExplain: i32;
@@ -34937,11 +34963,12 @@ var
         Inc(pParse^.nTab);
       end;
 
-      if (pSources^.nSrc = 1)
-         and (((p^.selFlags and SF_Aggregate) <> 0) or (p^.pGroupBy <> nil))
-         and not CteNeedsMaterialization(pSource)
-         and OptimizationEnabled(pParse^.db, SQLITE_Coroutines) then
-        Exit(CodeFromCoroutine(pSource));
+      if FromClauseTermCanBeCoroutine(pSources, iSrc) then
+      begin
+        Result := CodeFromCoroutine(pSource);
+        if Result <> SQLITE_OK then Exit;
+        Continue;
+      end;
 
       { A second reference needs a live original cursor before OpenDup.
         As in tag-select-0484/0486, call the original routine here. }
@@ -34978,13 +35005,7 @@ var
         addrOnce := sqlite3VdbeAddOp0(v, OP_Once);
 
       savedExplain := pParse^.addrExplain;
-      { Preserve the EQP nesting for single-use CTEs in joins. }
-      if (pUse <> nil)
-         and not CteNeedsMaterialization(pSource)
-         and OptimizationEnabled(pParse^.db, SQLITE_Coroutines) then
-        sqlite3VdbeExplain(pParse, 1, 'CO-ROUTINE %!S', [Pointer(pSource)])
-      else
-        sqlite3VdbeExplain(pParse, 1, 'MATERIALIZE %!S', [Pointer(pSource)]);
+      sqlite3VdbeExplain(pParse, 1, 'MATERIALIZE %!S', [Pointer(pSource)]);
       sqlite3VdbeAddOp2(v, OP_OpenEphemeral, pSource^.iCursor, pSource^.pSTab^.nCol);
       sqlite3SelectDestInit(@dest, SRT_EphemTab, pSource^.iCursor);
       Result := sqlite3Select(pParse, pSubq^.pSelect, @dest);
@@ -35001,7 +35022,6 @@ var
 
 begin
   if (pParse = nil) or (p = nil) then begin Result := SQLITE_MISUSE; Exit; end;
-  fCoroFallThru := False;
   { select.c:7603 — create (or fetch) the VDBE before name resolution so
     that the DQS-literal recorder (sqlite3VdbeAddDblquoteStr, reached via
     sqlite3SelectPrep -> lookupName) has a non-nil pParse^.pVdbe to append
@@ -35432,6 +35452,9 @@ begin
         single-source flatten will absorb (gate mirrors codegen.pas:38324..38359). }
       bWillFlatten := (pSubFC <> nil)
          and (p^.pPrior = nil) and (pTabList^.nSrc = 1)
+         { Restriction (4). A DISTINCT source survives flattening, so
+           its own scan should also apply eligible outer predicates. }
+         and ((pSubFC^.selFlags and SF_Distinct) = 0)
          { select.c:4317, restriction (25). Pure windows block flattening
            even though they have no ordinary aggregate. }
          and (p^.pWin = nil) and (pSubFC^.pWin = nil)
@@ -36035,6 +36058,14 @@ begin
         {$ENDIF}
         rcSel := sqlite3Select(pParse, p, pDest);
         p^.pPrior := pPriorSel;
+        { select.c:3035..3041.  A join may restart a UNION ALL coroutine
+          for each outer row.  Cost both arms and cap their sum by LIMIT. }
+        p^.nSelectRow := sqlite3LogEstAdd(p^.nSelectRow, pPriorSel^.nSelectRow);
+        nLimitCS := 0;
+        if (p^.pLimit <> nil)
+           and (sqlite3ExprIsInteger(p^.pLimit^.pLeft, @nLimitCS, pParse) <> 0)
+           and (nLimitCS > 0) and (p^.nSelectRow > sqlite3LogEst(u64(nLimitCS))) then
+          p^.nSelectRow := sqlite3LogEst(u64(nLimitCS));
         { Pop the "UNION ALL" node coded above.  In C this is done by the
           right-arm's own sqlite3Select tail (select.c:8962); replicated here
           because this port's sqlite3Select does not auto-pop. }
@@ -36481,8 +36512,14 @@ begin
         addrSetAbort) after the per-row dest write (selectInnerLoop
         select.c:1522).  No-op when p^.pLimit is nil (iLimit stays 0).
         Required for UPDATE..FROM .. LIMIT (SRT_Upfrom), upfrom4-520. }
+      if (p^.selFlags and SF_FixedLimit) = 0 then
+        p^.nSelectRow := 320;
       if p^.pLimit <> nil then
         computeLimitRegisters(pParse, p, addrEnd);
+      { select.c:8374.  Estimate at most 100 groups, preserving a smaller
+        LIMIT.  The outer join planner uses this estimate when deciding
+        whether to build an automatic index from the coroutine. }
+      if p^.nSelectRow > 66 then p^.nSelectRow := 66;
 
       sqlite3VdbeAddOp2(v, OP_Integer, 0, iAbortFlag);
       sqlite3VdbeAddOp3(v, OP_Null, 0, iAMem, iAMem + nGroupBy - 1);
@@ -36603,7 +36640,7 @@ begin
       if groupBySortLoc <> 0 then
       begin
         i := sqlite3VdbeCurrentAddr(v);
-        sqlite3VdbeAddOp4(v, OP_Explain, i, 0, 0,
+        sqlite3VdbeAddOp4(v, OP_Explain, i, pParse^.addrExplain, 0,
                           sqlite3MPrintf(pParse^.db,
                                          'USE TEMP B-TREE FOR %s',
                                          ['GROUP BY']),
@@ -36980,7 +37017,7 @@ begin
           OP_Explain (unconditional) matches the SQLITE_DEBUG C oracle, same
           idiom as the GROUP BY node above. }
         i := sqlite3VdbeCurrentAddr(v);
-        sqlite3VdbeAddOp4(v, OP_Explain, i, 0, 0,
+        sqlite3VdbeAddOp4(v, OP_Explain, i, pParse^.addrExplain, 0,
                           sqlite3MPrintf(pParse^.db,
                                          'USE TEMP B-TREE FOR %s',
                                          ['ORDER BY']),
@@ -38830,45 +38867,25 @@ begin
     end;
   end;
 
-  { Sub-SELECT co-routine arm — Phase 6.13(b) piece 4.
-    Faithful port of select.c tag-select-0482 (the
-    fromClauseTermCanBeCoroutine branch around select.c:8043..8062).
-    For uncorrelated single-source FROM (SELECT ...) we prefer a
-    co-routine over materialisation: the inner SELECT is wrapped in
-    OP_InitCoroutine + OP_EndCoroutine, the outer scan drives it via
-    OP_Yield, and TK_COLUMN refs into the subquery cursor are
-    rewritten OP_Column → OP_Copy (translateColumnToCopy) so they
-    read directly from the inner's regResult block instead of through
-    a materialised eph cursor.  Mirrors the C bytecode shape (no
-    OpenEphemeral / NewRowid / Insert) and avoids the eph-table
-    allocation entirely.  SRT_EphemTab uses the shared WHERE scan
-    below, including for a VALUES coroutine emitted during parsing.
-    Its sorted rows must go into the ephemeral table (e.g. for a
-    window rewrite), not to OP_ResultRow. }
+  { sqlite3MultiValues already emitted the producer for a VALUES source.
+    Keep its direct consumer for simple queries.  DISTINCT, SRT_EphemTab
+    and SRT_Set need the shared WHERE scan for deduplication, sorted
+    inserts and IN index / Bloom filter population respectively.  Fresh
+    FROM coroutines are generated in CodeFromSubqueries below. }
   if (p^.pSrc^.nSrc = 1)
      and ((p^.selFlags and SF_Distinct) = 0)
-     and ((pDest^.eDest = SRT_Output) or (pDest^.eDest = SRT_Coroutine)
-          or (pDest^.eDest = SRT_Mem)
-          or (pDest^.eDest = SRT_Exists) or (pDest^.eDest = SRT_Set))
-  then
+     and (pDest^.eDest in [SRT_Output, SRT_Coroutine, SRT_Mem, SRT_Exists]) then
   begin
     pItem := SrcListItems(p^.pSrc);
     pTab  := pItem^.pSTab;
     if (pTab <> nil)
        and ((pItem^.fg.fgBits and SRCITEM_FG_IS_SUBQUERY) <> 0)
-       { A VALUES coroutine in a compound IN subquery needs the shared
-         WHERE scan below. Its SRT_Set arm inserts each row into the index
-         and Bloom filter. The local Yield loop would emit OP_ResultRow. }
-       and ((pDest^.eDest <> SRT_Set)
-            or ((pItem^.fg.fgBits and SRCITEM_FG_VIA_COROUTINE) = 0))
+       and ((pItem^.fg.fgBits and SRCITEM_FG_VIA_COROUTINE) <> 0)
        and (pItem^.u4.pSubq <> nil)
        and (pItem^.u4.pSubq^.pSelect <> nil)
        and ((pItem^.u4.pSubq^.pSelect^.selFlags and SF_Correlated) = 0)
-       and not CteNeedsMaterialization(pItem)
-       and OptimizationEnabled(pParse^.db, SQLITE_Coroutines)
-    then
+       and FromClauseTermCanBeCoroutine(p^.pSrc, 0) then
     begin
-      fCoroFallThru := False;
       v := sqlite3GetVdbe(pParse);
       if v = nil then begin Result := SQLITE_NOMEM; Exit; end;
       if pDest^.eDest = SRT_Output then
@@ -38881,57 +38898,17 @@ begin
       end;
       iCsr := pItem^.iCursor;
 
-      { 10.1.bug.19 — when sqlite3MultiValues already emitted the
-        coroutine body during parse (VALUES(1),(2),(3) wrapper), the
-        SrcItem carries SRCITEM_FG_VIA_COROUTINE and pSubq holds the
-        existing regReturn / regResult / addrFillSub.  Re-emitting via
-        a recursive sqlite3Select would walk a single-row pLeft (the
-        wrapper detached pPrior) and produce a stub coroutine with
-        only the first row.  Instead, just emit a reset
-        InitCoroutine pointing at the existing addrFillSub and fall
-        through to the outer Yield loop.  Mirrors C select.c handling
-        of viaCoroutine FROM items at the consumer site. }
-      if (pItem^.fg.fgBits and SRCITEM_FG_VIA_COROUTINE) <> 0 then
-      begin
-        Assert(pItem^.u4.pSubq^.regReturn <> 0);
-        Assert(pItem^.u4.pSubq^.regResult <> 0);
-        Assert(pItem^.u4.pSubq^.addrFillSub > 0);
-        { The consumer-side reset InitCoroutine is emitted unconditionally
-          below, right before the OP_Yield loop (mirrors C where.c:1199 /
-          wherecode.c:1550).  Nothing to do here for the pre-emitted
-          (VALUES) coroutine beyond the asserts.
-
-          EXPLAIN QUERY PLAN narrator — port of wherecode.c:1544..1554,
-          which codes the viaCoroutine FROM item under sqlite3WhereBegin's
-          ExplainQueryPlan(pParse,0,"SCAN %S",pTabItem).  For a multi-row
-          VALUES wrapper (SF_MultiValue on the coroutine body) printf.c:998
-          renders that "%S" as "<u1.nRow>-ROW VALUES CLAUSE".  Without this
-          node a top-level standalone `VALUES(1),(2),...` (eDest=SRT_Output)
-          produced an EQP with no rows at all, so the tester.tcl
-          query_plan_graph helper crashed reading cx(0) (values.test FAIL). }
-        if ((pItem^.u4.pSubq^.pSelect^.selFlags and SF_MultiValue) <> 0)
-           and (pItem^.pSTab <> nil) then
-          sqlite3VdbeAddOp4(v, OP_Explain, sqlite3VdbeCurrentAddr(v),
-                            pParse^.addrExplain, 0,
-                            sqlite3MPrintf(pParse^.db, 'SCAN %d-ROW VALUES CLAUSE',
-                                           [PtrInt(pItem^.u1.nRow)]),
-                            P4_DYNAMIC);
-      end
-      else
-      begin
-        Result := CodeFromCoroutine(pItem);
-        if Result <> SQLITE_OK then Exit;
-        fCoroFallThru := True;
-      end;
-
-      if fCoroFallThru then
-      begin
-        { Skip the hand-rolled OP_Yield consumer below; fall through to the
-          generic sqlite3WhereBegin consumer.  Restore pItem/pTab so the
-          generic path's pre-loop sees the same first source. }
-      end
-      else
-      begin
+      Assert(pItem^.u4.pSubq^.regReturn <> 0);
+      Assert(pItem^.u4.pSubq^.regResult <> 0);
+      Assert(pItem^.u4.pSubq^.addrFillSub > 0);
+      { wherecode.c:1544..1554, printf.c:998.  This direct consumer
+        bypasses the usual WHERE loop SCAN description. }
+      if (pItem^.u4.pSubq^.pSelect^.selFlags and SF_MultiValue) <> 0 then
+        sqlite3VdbeAddOp4(v, OP_Explain, sqlite3VdbeCurrentAddr(v),
+                          pParse^.addrExplain, 0,
+                          sqlite3MPrintf(pParse^.db, 'SCAN %d-ROW VALUES CLAUSE',
+                                         [PtrInt(pItem^.u1.nRow)]),
+                          P4_DYNAMIC);
 
       { Outer scan — alloc result-register block, OP_Yield to drive,
         emit pEList, translateColumnToCopy to redirect OP_Columns at
@@ -39144,7 +39121,6 @@ begin
       if pParse^.nErr <> 0 then Result := SQLITE_ERROR
                           else Result := SQLITE_OK;
       Exit;
-      end;  { close the "else begin" guarding the hand-rolled consumer }
     end;
   end;
 
@@ -39999,7 +39975,7 @@ begin
   if iTabTnct >= 0 then
   begin
     i := sqlite3VdbeCurrentAddr(v);
-    sqlite3VdbeAddOp4(v, OP_Explain, i, 0, 0,
+    sqlite3VdbeAddOp4(v, OP_Explain, i, pParse^.addrExplain, 0,
                       sqlite3MPrintf(pParse^.db,
                                      'USE TEMP B-TREE FOR %s',
                                      ['DISTINCT']),

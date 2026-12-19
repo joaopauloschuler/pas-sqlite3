@@ -348,6 +348,76 @@ begin
   RjExpect(db, 'ordered DISTINCT keeps one all-NULL pair',
     'SELECT DISTINCT a,b FROM pair INDEXED BY pair_ab', 'NULL|NULL;1|2', failures);
 
+  { select.c:7257..7288,8043..8062.  Count source evaluations as well
+    as rows.  Each of these LIMITs can stop after the first yield. }
+  ExpectCalls('DISTINCT stops its source at LIMIT',
+    'SELECT DISTINCT n FROM ' + CountingSource + ' LIMIT 1', '1', 1);
+  ExpectCalls('CROSS JOIN offset stays on the first source row',
+    'SELECT n FROM ' + CountingSource + ' CROSS JOIN t LIMIT 1 OFFSET 1', '1', 1);
+  ExpectCalls('LEFT JOIN stops at a computed LIMIT',
+    'SELECT n FROM ' + CountingSource + ' LEFT JOIN u ON n=z LIMIT (SELECT 1)', '1', 1);
+  ExpectCalls('a later INNER JOIN source can drive the scan',
+    'SELECT n FROM u JOIN ' + CountingSource + ' ON n=z LIMIT 1', '1', 1);
+  RcRunDdl(db, 'CREATE TABLE empty(z)');
+  ExpectCalls('empty inner table ends the join',
+    'SELECT n FROM ' + CountingSource + ' JOIN empty ON n=z LIMIT 1', '', 1);
+  ExpectCalls('a single-use CTE yields one row',
+    'WITH c AS ' + CountingSource + ' SELECT DISTINCT n FROM c LIMIT 1', '1', 1);
+  ExpectCalls('a correlated coroutine restarts on each outer row',
+    'SELECT o.a,(SELECT DISTINCT n FROM (SELECT o.a+call_number(a) AS n FROM t LIMIT 2) ' +
+    'LIMIT 1) FROM t o WHERE o.a<=2 ORDER BY o.a', '1|2;2|4', 2);
+
+  { The same source must be materialised when ineligible. }
+  db^.dbOptFlags := SQLITE_Coroutines;
+  ExpectCalls('disabled coroutines fill before DISTINCT',
+    'SELECT DISTINCT n FROM ' + CountingSource + ' LIMIT 1', '1', 2);
+  db^.dbOptFlags := 0;
+  ExpectCalls('right side of CROSS JOIN',
+    'SELECT n FROM u CROSS JOIN ' + CountingSource + ' LIMIT 1', '1', 2);
+  ExpectCalls('right side of LEFT JOIN',
+    'SELECT n FROM u LEFT JOIN ' + CountingSource + ' ON n=z LIMIT 1', '1', 2);
+  ExpectCalls('left side of RIGHT JOIN',
+    'SELECT n FROM ' + CountingSource + ' RIGHT JOIN u ON n=z LIMIT 1', '1', 2);
+  ExpectCalls('left side of FULL JOIN',
+    'SELECT n FROM ' + CountingSource + ' FULL JOIN u ON n=z LIMIT 1', '1', 2);
+  ExpectCalls('explicit materialisation',
+    'WITH c AS MATERIALIZED ' + CountingSource + ' SELECT DISTINCT n FROM c LIMIT 1', '1', 2);
+  ExpectCalls('self-join shares a NOT MATERIALIZED CTE',
+    'WITH c AS NOT MATERIALIZED ' + CountingSource +
+    ' SELECT l.n,r.n FROM c l,c r LIMIT 1', '1|1', 2);
+  RcRunDdl(db, 'CREATE VIEW counted AS SELECT call_number(a) AS n FROM t LIMIT 2');
+  ExpectCalls('self-join with an unused column on the second view',
+    'SELECT l.n FROM counted l,counted r LIMIT 1', '1', 2);
+  ExpectCalls('UPDATE FROM reads its materialised source',
+    'UPDATE x SET a=n FROM ' + CountingSource + ' WHERE a=n RETURNING a', '1', 2);
+
+  { A join may build an index from the coroutine or restart the source
+    for each outer row.  The estimates for GROUP BY and UNION ALL matter. }
+  ExpectCalls('automatic index consumes all groups',
+    'SELECT n FROM (SELECT call_number(a) AS n FROM t GROUP BY a) JOIN u ON n=z LIMIT 1',
+    '1', 10);
+  ExpectCalls('a smaller group LIMIT avoids the index',
+    'SELECT n FROM (SELECT call_number(a) AS n FROM t GROUP BY a LIMIT 2) ' +
+    'JOIN u ON n=z LIMIT 1', '1', 1);
+  ExpectCalls('UNION ALL restarts for both outer rows',
+    'SELECT n FROM (SELECT call_number(a) AS n FROM t UNION ALL SELECT 0 LIMIT 3) ' +
+    'JOIN (SELECT a AS x FROM t LIMIT 2) ON n=x', '1', 6);
+  ExpectCalls('DISTINCT source also tests the pushed predicate',
+    'SELECT n FROM (SELECT DISTINCT call_number(a) AS n FROM t) WHERE n>0 LIMIT 1', '2', 2);
+
+  RcRunDdl(db, 'DELETE FROM saved');
+  RcRunDdl(db, 'DELETE FROM audit');
+  RjExpect(db, 'an unused second row cannot abort a DISTINCT insert',
+    'INSERT INTO saved SELECT DISTINCT n FROM (SELECT CASE WHEN a=1 THEN a ELSE ' +
+    'abs(-9223372036854775808) END AS n FROM t LIMIT 2) LIMIT 1 RETURNING v', '1', failures);
+  ExpectCalls('limited join feeds the INSERT coroutine',
+    'INSERT INTO saved SELECT n FROM ' + CountingSource +
+    ' LEFT JOIN u ON n=z LIMIT 1 RETURNING v', '1', 1);
+  RjExpect(db, 'both limited inserts succeed', 'SELECT v FROM saved ORDER BY rowid',
+    '1;1', failures);
+  RjExpect(db, 'trigger sees both inserts', 'SELECT v FROM audit ORDER BY rowid',
+    '1;1', failures);
+
   sqlite3_close(db);
 
   if failures = 0 then begin
