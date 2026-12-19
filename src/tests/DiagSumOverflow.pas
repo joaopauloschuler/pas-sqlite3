@@ -158,6 +158,8 @@ const
   SETUP_BIG = 'CREATE TABLE t(x INTEGER);'
             + 'INSERT INTO t VALUES(9000000000000000);'
             + 'INSERT INTO t VALUES(9000000000000000);';
+  SETUP_TRIGGER = SETUP_INT + 'CREATE TABLE dst(v);'
+                + 'CREATE TRIGGER tr AFTER INSERT ON dst BEGIN ';
 
 begin
   { Empty table — sum() returns NULL, total() returns 0.0, avg() returns NULL. }
@@ -188,6 +190,18 @@ begin
         'SELECT min(x) FROM t ORDER BY min(x)+abs(-9223372036854775808)');
   Probe('LIMIT 0 skips ORDER BY sum', SETUP_INT,
         'SELECT count(*) FROM t ORDER BY sum(x) LIMIT 0');
+
+  { select.c:1202,1505..1515,7625..7643. A trigger discards the
+    result of SELECT, but must still run aggregate steps and finals. }
+  Probe('trigger sum overflow aborts INSERT',
+        SETUP_TRIGGER + 'SELECT sum(x) FROM t; END;',
+        'INSERT INTO dst VALUES(1)');
+  Probe('trigger grouped sum overflow aborts INSERT',
+        SETUP_TRIGGER + 'SELECT sum(x) FROM t GROUP BY x>0; END;',
+        'INSERT INTO dst VALUES(1)');
+  Probe('trigger skips ORDER BY sum',
+        SETUP_TRIGGER + 'SELECT count(*) FROM t ORDER BY sum(x); END;',
+        'INSERT INTO dst VALUES(1)');
 
   { Mixed integer + real — promotes to REAL throughout. }
   Probe('sum mixed',   SETUP_MIX, 'SELECT sum(x) FROM t');

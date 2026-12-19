@@ -315,6 +315,14 @@ begin
     'SELECT v FROM saved ORDER BY rowid', '10;1;4', failures);
   RjExpect(db, 'trigger sees each successful aggregate',
     'SELECT v FROM audit ORDER BY rowid', '10;1;4', failures);
+  { select.c:1202,1505..1522. The trigger calls the function once
+    for the aggregate and once for the group selected by OFFSET. }
+  RcRunDdl(db, 'CREATE TRIGGER consume AFTER INSERT ON saved BEGIN ' +
+    'SELECT call_number(count(*)) FROM q; ' +
+    'SELECT call_number(sum(y)) FROM q GROUP BY y LIMIT 1 OFFSET 1; END');
+  ExpectCalls('trigger evaluates discarded aggregate results',
+    'INSERT INTO saved VALUES(0)', '', 2);
+  RcRunDdl(db, 'DROP TRIGGER consume');
   RcRunDdl(db, 'DELETE FROM saved');
   RcRunDdl(db, 'DELETE FROM audit');
 

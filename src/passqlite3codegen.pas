@@ -36269,7 +36269,9 @@ begin
     8456 runs the GROUP BY arm which feeds rows through selectInnerLoop's
     codeDistinct dedup at select.c:1297..1301).  Admit the case here and
     open a per-output dedup ephemeral below; result-row emission applies
-    OP_Found / OP_MakeRecord / OP_IdxInsert before OP_ResultRow. }
+    OP_Found / OP_MakeRecord / OP_IdxInsert before OP_ResultRow.
+    SRT_Discard evaluates each qualifying group for trigger side
+    effects and skips the row output (select.c:1202,1505..1515,8736). }
   bDistinctOverGroupOK := True;
   if (p^.pGroupBy <> nil)
      and bDistinctOverGroupOK
@@ -36279,7 +36281,7 @@ begin
           or (pDest^.eDest = SRT_Coroutine)
           or (pDest^.eDest = SRT_EphemTab) or (pDest^.eDest = SRT_Table)
           or (pDest^.eDest = SRT_Set) or (pDest^.eDest = SRT_Upfrom)
-          or (pDest^.eDest = SRT_Exists))
+          or (pDest^.eDest = SRT_Exists) or (pDest^.eDest = SRT_Discard))
   then
   begin
     { 9.4.divbug.82 — SRT_Set admitted so IN-RHS subselect (sqlite3CodeRhsOfIN
@@ -37284,7 +37286,8 @@ begin
 
   { Aggregate without GROUP BY (select.c:8819..8898).  This also handles
     an empty FROM list. WHERE filters input to the accumulator, then
-    HAVING and LIMIT/OFFSET filter the single finalized row. }
+    HAVING and LIMIT/OFFSET filter the single finalized row. A trigger
+    discards that row only after evaluating its expressions. }
   if ((p^.selFlags and SF_Aggregate) <> 0)
      and ((p^.selFlags and SF_Distinct) = 0)
      and (p^.pGroupBy = nil)
@@ -37292,7 +37295,7 @@ begin
      and (p^.pSrc <> nil)
      and (p^.pEList <> nil) and (p^.pEList^.nExpr >= 1)
      and ((pDest^.eDest = SRT_Output) or (pDest^.eDest = SRT_Mem)
-          or (pDest^.eDest = SRT_Exists)
+          or (pDest^.eDest = SRT_Exists) or (pDest^.eDest = SRT_Discard)
           or (pDest^.eDest = SRT_Coroutine) or (pDest^.eDest = SRT_EphemTab)
           or (pDest^.eDest = SRT_Set)
           or (pDest^.eDest = SRT_Fifo) or (pDest^.eDest = SRT_DistFifo)
