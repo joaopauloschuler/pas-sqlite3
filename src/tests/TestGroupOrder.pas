@@ -367,6 +367,38 @@ begin
   RjExpect(db, 'T72 grouped EXISTS inserts only the matching row',
            'SELECT v FROM saved', '2', failures);
 
+  { window.c:797..805,1018..1044,1085..1086 — the rewritten SELECT
+    resolves HAVING before it inherits the original aggregate flag. }
+  RjRunDdl(db, 'DELETE FROM saved');
+  ExpectError('T73 aggregate in a named window cannot qualify HAVING',
+              'INSERT INTO saved SELECT row_number() OVER w FROM g ' +
+              'HAVING count(*)>0 WINDOW w AS (ORDER BY sum(val))',
+              'HAVING clause on a non-aggregate query');
+  ExpectError('T74 aggregate in a window argument cannot qualify HAVING',
+              'INSERT INTO saved SELECT sum(sum(val)) OVER () FROM g HAVING count(*)>0',
+              'HAVING clause on a non-aggregate query');
+  ExpectError('T75 a copied scalar subquery cannot qualify HAVING again',
+              'INSERT INTO saved SELECT sum((SELECT sum(g.val) FROM dst)) OVER () ' +
+              'FROM g HAVING 1', 'HAVING clause on a non-aggregate query');
+  ExpectError('T76 aggregate in a window FILTER cannot qualify HAVING',
+              'INSERT INTO saved SELECT sum(val) FILTER(WHERE max(val)>0) OVER () ' +
+              'FROM g HAVING 1', 'HAVING clause on a non-aggregate query');
+  RjExpect(db, 'T77 rejected HAVING inserts leave saved empty',
+           'SELECT count(*) FROM saved', '0', failures);
+  RjExpect(db, 'T78 an independent aggregate qualifies HAVING',
+           'SELECT row_number() OVER (ORDER BY sum(val)),sum(val) FROM g HAVING count(*)>0',
+           '1|133', failures);
+  RjRunDdl(db, 'INSERT INTO saved SELECT sum(sum(val)) OVER () FROM g ' +
+               'GROUP BY grp HAVING count(*)=2');
+  RjExpect(db, 'T79 the window sees both surviving groups',
+           'SELECT v FROM saved', '33;33', failures);
+  RjExpect(db, 'T80 ungrouped window inherits the aggregate flag',
+           'SELECT sum(sum(val)) OVER () FROM g', '133', failures);
+  RjExpect(db, 'T81 window FILTER accepts aggregates',
+           'SELECT sum(val) FILTER(WHERE max(val)>0) OVER () FROM g', '100', failures);
+  RjExpect(db, 'T82 window argument retains the correlated aggregate',
+           'SELECT sum((SELECT sum(g.val) FROM dst)) OVER () FROM g', '133', failures);
+
   sqlite3_close(db);
 
   if failures = 0 then begin

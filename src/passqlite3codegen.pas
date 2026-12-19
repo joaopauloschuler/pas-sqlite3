@@ -10621,28 +10621,32 @@ end;
 
 function exprNodeHasAggFunc(pWalker: PWalker; pExpr: PExpr): i32; cdecl;
 begin
-  { A resolved aggregate with non-zero op2 belongs to an outer SELECT.
-    Keep walking window arguments and specifications for local aggregates. }
-  if ((pExpr^.op = TK_AGG_FUNCTION) and (pExpr^.op2 = 0))
+  { resolve.c:1330..1352 — only TK_FUNCTION sets NC_HasAgg during
+    resolution. Later code generation also needs local aggregates that
+    have already been marked. Non-zero op2 denotes an outer SELECT. }
+  if ((pWalker^.eCode = 0) and (pExpr^.op = TK_AGG_FUNCTION) and (pExpr^.op2 = 0))
      or isOrdinaryAggregate(pWalker^.pParse, pExpr) then Exit(WRC_Abort);
   Result := WRC_Continue;
 end;
 
-function selectListHasAggregate(pParse: PParse; pSel: PSelect): Boolean;
+function selectListHasAggregate(pParse: PParse; pSel: PSelect;
+  bResolving: u8 = 0): Boolean;
 var
   w: TWalker;
 begin
   FillChar(w, SizeOf(w), 0);
   w.pParse := pParse;
+  w.eCode := bResolving;
   w.xExprCallback := @exprNodeHasAggFunc;
   { Skip nested SELECT scopes and continue with subsequent result columns. }
   Result := sqlite3WalkExprList(@w, pSel^.pEList) = WRC_Abort;
 end;
 
-function selectIsAggregate(pParse: PParse; pSel: PSelect): Boolean;
+function selectIsAggregate(pParse: PParse; pSel: PSelect;
+  bResolving: u8 = 0): Boolean;
 begin
   Result := ((pSel^.selFlags and SF_Aggregate) <> 0)
-         or (pSel^.pGroupBy <> nil) or selectListHasAggregate(pParse, pSel);
+         or (pSel^.pGroupBy <> nil) or selectListHasAggregate(pParse, pSel, bResolving);
 end;
 
 { expr.c:7088..7212 — sqlite3ReferencesSrcList. While walking an
@@ -12937,11 +12941,9 @@ var
       and never become TK_COLUMN, so the FILTER predicate cannot fire at
       runtime.  Phase 6.10 step 17(e) sub-task (1).
 
-      filter1-2.2/2.3 — resolve.c:1292..1300: when the outer call is an
-      aggregate function, descend into its FILTER subtree with NC_AllowAgg
-      and NC_AllowWin cleared, so a nested aggregate or window misuse trips
-      the misuse arm with the C wording ("misuse of window/aggregate
-      function NAME()"). }
+      filter1-2.2/2.3 — resolve.c:1292..1300,1323,1334. FILTER on an
+      ordinary aggregate forbids nested aggregates and windows. FILTER
+      on a window keeps NC_AllowAgg, just like its other arguments. }
     if ExprHasProperty(pE, EP_WinFunc) and (pE^.y.pWin <> nil)
        and (pE^.y.pWin^.pFilter <> nil) then
     begin
@@ -12959,7 +12961,9 @@ var
       if (pDef_ <> nil) and Assigned(pDef_^.xFinalize) then
       begin
         iCol := gNcAllowAggWin;
-        gNcAllowAggWin := gNcAllowAggWin and not (NC_AllowAgg or NC_AllowWin);
+        gNcAllowAggWin := gNcAllowAggWin and not NC_AllowWin;
+        if not exprIsWindowFunc(pE) then
+          gNcAllowAggWin := gNcAllowAggWin and not NC_AllowAgg;
         ResolveExpr(pE^.y.pWin^.pFilter);
         gNcAllowAggWin := iCol;
       end
@@ -12980,6 +12984,10 @@ var
           resolution. Bare identifiers already bound to outer cursors by
           the pre-pass below also indicate correlation. }
         pInner := pE^.x.pSelect;
+        { resolve.c:1382,1854..1856 — skip an already resolved SELECT.
+          A window rewrite can copy a scalar subquery whose aggregates
+          already have owners. Do not set NC_HasAgg for them again. }
+        if (pInner^.selFlags and SF_HasTypeInfo) <> 0 then Exit;
         nRefBefore := sSelectNC.nRef;
         bOuterID := False;
         { 9.4.divbug.87.019 — pre-resolve outer refs inside deeply nested
@@ -12996,22 +13004,19 @@ var
           ColumnInSrcList loops items and Continues on pSTab=nil so the
           inner-scope test still returns false for columns the inner FROM
           really doesn't have. }
-        if (pInner^.selFlags and SF_HasTypeInfo) = 0 then
+        if p^.pSrc <> nil then
         begin
-          if p^.pSrc <> nil then
+          pCompArm := pInner;
+          while pCompArm <> nil do
           begin
-            pCompArm := pInner;
-            while pCompArm <> nil do
-            begin
-              WalkDeepFromSubqueries(pCompArm, p^.pSrc);
-              PreBindNestedExprSubqInSelect(pCompArm, p^.pSrc);
-              pCompArm := pCompArm^.pPrior;
-            end;
+            WalkDeepFromSubqueries(pCompArm, p^.pSrc);
+            PreBindNestedExprSubqInSelect(pCompArm, p^.pSrc);
+            pCompArm := pCompArm^.pPrior;
           end;
-          { resolve.c:1917..1937 — FROM subqueries inherit the outer
-            context, without visibility of the current arm's results. }
-          sqlite3SelectExpand(pParse, pInner, @sSelectNC);
         end;
+        { resolve.c:1917..1937 — FROM subqueries inherit the outer
+          context, without visibility of the current arm's results. }
+        sqlite3SelectExpand(pParse, pInner, @sSelectNC);
         { misc5-6.2 — if expand surfaced a missing-table error (e.g. inner
           `FROM logs_base` against a nonexistent table), stop here so the
           "no such table" message is preserved.  Without this gate the
@@ -13087,8 +13092,7 @@ var
             pCompArm := pCompArm^.pPrior;
           end;
         end;
-        if (pInner^.selFlags and SF_HasTypeInfo) = 0 then
-          sqlite3ResolveSelectNames(pParse, pInner, @sSelectNC);
+        sqlite3ResolveSelectNames(pParse, pInner, @sSelectNC);
         sqlite3SelectAddTypeInfo(pParse, pInner);
         { resolve.c:1368..1391 — count only references made while resolving
           the SELECT. An IN left operand may depend on the outer row even
@@ -14148,7 +14152,10 @@ begin
   { resolve.c:1956..1985. Decide before resolving HAVING, WHERE or ORDER BY.
     An aggregate only in one of these clauses cannot qualify the SELECT. }
   if pParse^.nErr <> 0 then Break;
-  isAgg := selectIsAggregate(pParse, p);
+  { window.c:797..805,1085..1086 — the rewrite resets independent
+    aggregates to TK_FUNCTION. Window arguments and specifications keep
+    TK_AGG_FUNCTION. Check HAVING before inheriting SF_Aggregate. }
+  isAgg := selectIsAggregate(pParse, p, 1);
   if (p^.pHaving <> nil) and not isAgg then
   begin
     sqlite3ErrorMsg(pParse, 'HAVING clause on a non-aggregate query');
