@@ -32,6 +32,7 @@ var
   fail: i32 = 0;
   progressCalls: i32 = 0;
   schemaAuthCalls: i32 = 0;
+  stmtDestructors: i32 = 0;
   pA, pB, got: Pointer;
   destrFires: i32 = 0;
 
@@ -131,6 +132,113 @@ begin
         and (cur64 > 0) and (cur64 < cur));
   Check('integrity after SCHEMA_USED', RjCollectRows(conn, 'PRAGMA integrity_check') = 'ok');
   Check('schema status close', sqlite3_close(conn) = SQLITE_OK);
+end;
+
+procedure StatementDestructor(p: Pointer); cdecl;
+begin
+  Inc(stmtDestructors);
+end;
+
+procedure LiveValue(ctx: Psqlite3_context; argc: i32; argv: PPMem); cdecl;
+begin
+  sqlite3_set_auxdata(ctx, 0, @stmtDestructors, @StatementDestructor);
+  sqlite3_result_text(ctx, 'live', -1, @StatementDestructor);
+end;
+
+procedure TriggerMemory(ctx: Psqlite3_context; argc: i32; argv: PPMem); cdecl;
+var
+  cur, hi: i32;
+begin
+  if sqlite3_db_status(sqlite3_context_db_handle(ctx), SQLITE_DBSTATUS_STMT_USED,
+                       @cur, @hi, 0) = SQLITE_OK then
+    sqlite3_result_int(ctx, cur);
+end;
+
+{ Extend ../sqlite3/test/dbstatus.test cases 3 and 5.4 with suspended VMs.
+  Allocator sizes differ, so compare stability, ownership and rows with C. }
+procedure StatementStatusTest;
+const
+  sql = 'WITH q(x) AS (VALUES(2),(5),(3)) ' +
+        'SELECT :prefix||x AS value FROM q ORDER BY x';
+var
+  conn: PTsqlite3;
+  ref: Pcsq_db;
+  stmt, other: PVdbe;
+  oracle: Pcsq_stmt;
+  tail: PAnsiChar;
+  beforeBind, bytes, refBytes, otherBytes, cur, hi, i: i32;
+begin
+  Check('statement status open', sqlite3_open(':memory:', @conn) = SQLITE_OK);
+  Check('statement status C open', csq_open(':memory:', ref) = SQLITE_OK);
+  Check('register live_value', sqlite3_create_function(conn, 'live_value', 1,
+        SQLITE_UTF8, nil, @LiveValue, nil, nil) = SQLITE_OK);
+  Check('prepare suspended VM', sqlite3_prepare_v2(conn,
+        'SELECT live_value(:tag)', -1, @other, nil) = SQLITE_OK);
+  Check('bind with destructor',
+        sqlite3_bind_text(other, 1, 'tag', -1, @StatementDestructor) = SQLITE_OK);
+  Check('suspend with live result and auxdata', sqlite3_step(other) = SQLITE_ROW);
+  otherBytes := sqlite3_stmt_status(other, SQLITE_STMTSTATUS_MEMUSED, 0);
+
+  Check('prepare sorted query', sqlite3_prepare_v2(conn, sql, -1, @stmt, nil) = SQLITE_OK);
+  Check('prepare C query', csq_prepare_v2(ref, sql, -1, oracle, tail) = SQLITE_OK);
+  beforeBind := sqlite3_stmt_status(stmt, SQLITE_STMTSTATUS_MEMUSED, 0);
+  Check('bind transient prefix', sqlite3_bind_text(stmt, 1, 'test', -1,
+        SQLITE_TRANSIENT) = SQLITE_OK);
+  Check('bind C prefix', csq_bind_text(oracle, 1, 'test', -1, Pointer(-1)) = SQLITE_OK);
+  bytes := sqlite3_stmt_status(stmt, SQLITE_STMTSTATUS_MEMUSED, 1);
+  refBytes := csq_stmt_status(oracle, SQLITE_STMTSTATUS_MEMUSED, 1);
+  Check('MEMUSED includes transient binding', (beforeBind > 0) and (bytes > beforeBind));
+  for i := 1 to 3 do begin
+    cur := -1; hi := -1;
+    Check('STMT_USED sums both VMs',
+          (sqlite3_db_status(conn, SQLITE_DBSTATUS_STMT_USED, @cur, @hi, 1) = SQLITE_OK)
+          and (cur = bytes + otherBytes) and (hi = 0) and (otherBytes > 0));
+    Check('MEMUSED stable across steps',
+          (sqlite3_stmt_status(stmt, SQLITE_STMTSTATUS_MEMUSED, 0) = bytes)
+          and (csq_stmt_status(oracle, SQLITE_STMTSTATUS_MEMUSED, 0) = refBytes));
+    Check('names survive measurement',
+          (AnsiString(sqlite3_bind_parameter_name(stmt, 1)) = csq_bind_parameter_name(oracle, 1))
+          and (AnsiString(sqlite3_column_name(stmt, 0)) = csq_column_name(oracle, 0)));
+    Check('step after measurement ' + IntToStr(i),
+          (csq_step(oracle) = SQLITE_ROW) and (sqlite3_step(stmt) = SQLITE_ROW)
+          and (AnsiString(sqlite3_column_text(stmt, 0)) = csq_column_text(oracle, 0)));
+    if i = 2 then
+      Check('reset with binding', (sqlite3_reset(stmt) = SQLITE_OK)
+            and (csq_reset(oracle) = SQLITE_OK));
+  end;
+  Check('finalize sorted query', sqlite3_finalize(stmt) = SQLITE_OK);
+  Check('finalize C query', csq_finalize(oracle) = SQLITE_OK);
+  Check('statement status C close', csq_close(ref) = SQLITE_OK);
+  Check('only suspended VM remains',
+        (sqlite3_db_status(conn, SQLITE_DBSTATUS_STMT_USED, @cur, @hi, 0) = SQLITE_OK)
+        and (cur = otherBytes) and (sqlite3_next_stmt(conn, nil) = other));
+  Check('measurement preserves result and callbacks',
+        (stmtDestructors = 0) and (AnsiString(sqlite3_column_text(other, 0)) = 'live'));
+  Check('finalize releases binding, result and auxdata once each',
+        (sqlite3_finalize(other) = SQLITE_OK) and (stmtDestructors = 3));
+
+  Check('register trigger memory', sqlite3_create_function(conn, 'stmt_memory', 0,
+        SQLITE_UTF8, nil, @TriggerMemory, nil, nil) = SQLITE_OK);
+  Check('create trigger', sqlite3_exec(conn,
+        'CREATE TABLE t(x); CREATE TABLE log(n, msg);' +
+        'CREATE TRIGGER ai AFTER INSERT ON t BEGIN ' +
+        'INSERT INTO log VALUES(stmt_memory(), upper(new.x)||''!''); END;',
+        nil, nil, nil) = SQLITE_OK);
+  Check('prepare triggered INSERT', sqlite3_prepare_v2(conn,
+        'INSERT INTO t VALUES(''ok'')', -1, @stmt, nil) = SQLITE_OK);
+  bytes := sqlite3_stmt_status(stmt, SQLITE_STMTSTATUS_MEMUSED, 0);
+  for i := 1 to 2 do begin
+    Check('execute measured trigger', sqlite3_step(stmt) = SQLITE_DONE);
+    Check('reset measured trigger', sqlite3_reset(stmt) = SQLITE_OK);
+  end;
+  Check('finalize trigger', sqlite3_finalize(stmt) = SQLITE_OK);
+  Check('trigger counts parent and its own program once',
+        RjCollectRows(conn, 'SELECT n,msg FROM log') =
+        IntToStr(bytes) + '|OK!;' + IntToStr(bytes) + '|OK!');
+  Check('STMT_USED after finalize',
+        (sqlite3_db_status(conn, SQLITE_DBSTATUS_STMT_USED, @cur, @hi, 0) = SQLITE_OK)
+        and (cur = 0));
+  Check('statement status close', sqlite3_close(conn) = SQLITE_OK);
 end;
 
 procedure HeapLimitsTest;
@@ -920,6 +1028,7 @@ begin
   Check('clientdata destrs fired on close', destrFires = 3);
 
   SchemaStatusTest;
+  StatementStatusTest;
 
   { sqlite3_open16 — UTF-16NATIVE filename. }
   Open16Test;

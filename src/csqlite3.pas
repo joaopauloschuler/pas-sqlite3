@@ -299,6 +299,9 @@ function csq_db_status(db: Pcsq_db; op: Int32; pCurrent, pHighwtr: PInt32;
                        resetFlag: Int32): Int32;
     cdecl; external LIBSQLITE3 name 'sqlite3_db_status';
 
+function csq_stmt_status(pStmt: Pcsq_stmt; op, resetFlag: Int32): Int32;
+    cdecl; external LIBSQLITE3 name 'sqlite3_stmt_status';
+
 // ---------------------------------------------------------------------------
 // sqlite3_complete
 // ---------------------------------------------------------------------------
