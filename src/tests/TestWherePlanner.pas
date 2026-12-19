@@ -536,6 +536,17 @@ begin
   terms[0].pExpr     := @pTermExp;
   whereLoopOutputAdjust(pWC, @loop, 100);
   Check('OUT4 H2 large-const cap',  loop.nOut = 100 - 20);
+  { where.c:3087..3102. The same residual equality applies to each
+    candidate scan, even after the first one set TERM_HEURTRUTH. }
+  loop.nOut := 100;
+  whereLoopOutputAdjust(pWC, @loop, 100);
+  Check('OUT4 second scan keeps cap', loop.nOut = 100 - 20);
+  {$IFDEF SQLITE_ENABLE_STAT4}
+  terms[0].wtFlags := terms[0].wtFlags or TERM_HIGHTRUTH;
+  loop.nOut := 100;
+  whereLoopOutputAdjust(pWC, @loop, 100);
+  Check('OUT4 STAT4 low selectivity skips cap', loop.nOut = 100 - 1);
+  {$ENDIF}
 
   { Test OUT5 — term IS served by index (in aLTerm) → not adjusted. }
   FillChar(loop, SizeOf(loop), 0);
@@ -1093,18 +1104,23 @@ end;
 procedure TestWhereRangeScanEst;
 var
   loop:   TWhereLoop;
+  idx:    TIndex;
   lower:  TWhereTerm;
   upper:  TWhereTerm;
   parse:  TParse;
   rc:     i32;
 begin
   FillChar(parse, SizeOf(parse), 0);
+  { where.c:2103..2108. STAT4 checks nSample before using the fallback
+    estimates. Keep an index with no samples for all seven cases. }
+  FillChar(idx, SizeOf(idx), 0);
+  FillChar(loop, SizeOf(loop), 0);
+  loop.u.btree.pIndex := @idx;
 
   { RSE1 — single lower bound, default discount.
     truthProb>0, no TERM_VNULL → whereRangeAdjust nudges by -20.
     nOut starts at 100; pLower<>nil → nOut decremented to 99 by the tail.
     nNew = 100 - 20 = 80; floor 10; min(nNew, nOut) = 80.  Result: 80. }
-  FillChar(loop, SizeOf(loop), 0);
   FillChar(lower, SizeOf(lower), 0);
   loop.nOut := 100;
   lower.truthProb := 1;
@@ -1115,7 +1131,6 @@ begin
   { RSE2 — single upper bound carries app likelihood (truthProb=-7).
     whereRangeAdjust adds -7 → nNew = 100 + (-7) = 93.  No closed-range
     extra discount (only one bound).  Result: 93. }
-  FillChar(loop, SizeOf(loop), 0);
   FillChar(upper, SizeOf(upper), 0);
   loop.nOut := 100;
   upper.truthProb := -7;
@@ -1127,7 +1142,6 @@ begin
     whereRangeAdjust on each: nNew = 100 - 20 - 20 = 60.  Both bounds
     have truthProb>0 → extra -20 = 40.  nOut = 100 - 1 - 1 = 98.
     min(40, 98) = 40.  Result: 40 (≈1/64 of 100 in LogEst space). }
-  FillChar(loop, SizeOf(loop), 0);
   FillChar(lower, SizeOf(lower), 0);
   FillChar(upper, SizeOf(upper), 0);
   loop.nOut := 100;
@@ -1141,7 +1155,6 @@ begin
     Closed-range extra -20 only fires when BOTH bounds have truthProb>0;
     pLower.truthProb=-3 disqualifies, so just per-bound adjustments.
     nNew = 100 + (-3) - 20 = 77.  Result: 77. }
-  FillChar(loop, SizeOf(loop), 0);
   FillChar(lower, SizeOf(lower), 0);
   FillChar(upper, SizeOf(upper), 0);
   loop.nOut := 100;
@@ -1158,7 +1171,6 @@ begin
     lower and upper truthProb=1, so extra -20 still fires.
     nNew = 100 (lower VNULL skipped) - 20 (upper) - 20 (closed) = 60.
     nOut = 100 - 2 = 98.  min(60, 98) = 60.  Result: 60. }
-  FillChar(loop, SizeOf(loop), 0);
   FillChar(lower, SizeOf(lower), 0);
   FillChar(upper, SizeOf(upper), 0);
   loop.nOut := 100;
@@ -1171,7 +1183,6 @@ begin
   { RSE6 — floor at 10 LogEst.  Tiny nOut, big discount drives nNew below 10;
     floor clamps to 10, but nOut after decrement is 11 - 1 - 1 = 9, so
     min(10, 9) = 9 wins.  Validates the floor doesn't *raise* the answer. }
-  FillChar(loop, SizeOf(loop), 0);
   FillChar(lower, SizeOf(lower), 0);
   FillChar(upper, SizeOf(upper), 0);
   loop.nOut := 11;
@@ -1184,7 +1195,6 @@ begin
   { RSE7 — single bound, no shrinkage worth taking.  truthProb=-1 (-1
     LogEst ≈ -7%) gives nNew = 100 - 1 = 99.  Tail nOut = 100 - 1 = 99.
     min(99, 99) = 99.  Result: 99. }
-  FillChar(loop, SizeOf(loop), 0);
   FillChar(lower, SizeOf(lower), 0);
   loop.nOut := 100;
   lower.truthProb := -1; lower.wtFlags := 0;

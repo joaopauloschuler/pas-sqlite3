@@ -998,14 +998,7 @@ type
     nVtabLock:       i32;           { 304: virtual tables to lock }
     nHeight:         i32;           { 308: expression tree height }
     addrExplain:     i32;           { 312: address of current OP_Explain }
-    nMultiValueSuppress: i32;       { 316: transient — when >0, suppress the
-                                      compound-dispatch structural EQP nodes and
-                                      per-arm "SCAN CONSTANT ROW" for an
-                                      SF_MultiValue (VALUES) compound; the
-                                      multiSelectValues arm emits one
-                                      "SCAN N CONSTANT ROWS" node instead.
-                                      Reuses the former _pad316 slot (no layout
-                                      change). }
+    nMultiValueSuppress: i32;       { 316: reserved for layout compatibility }
     pVList:          Pointer;       { 320: variable name-number mapping }
     pReprepare:      PVdbe;         { 328: VM being reprepared }
     zTail:           PAnsiChar;     { 336: SQL text past last semicolon }
@@ -1721,7 +1714,9 @@ const
   TERM_VARSELECT = u16($1000);
   TERM_HEURTRUTH = u16($2000);
   {$IFDEF SQLITE_ENABLE_STAT4}
-  TERM_HIGHTRUTH = u16($4000);  { whereInt.h:317 — only defined under STAT4 }
+  TERM_HIGHTRUTH = u16($4000);  { whereInt.h:317 — term excludes few rows }
+  {$ELSE}
+  TERM_HIGHTRUTH = u16(0);      { whereInt.h:319 }
   {$ENDIF}
   TERM_SLICE     = u16($8000);
 
@@ -2462,6 +2457,7 @@ procedure sqlite3DequoteToken(p: PToken);
 { Error reporting }
 procedure sqlite3ErrorMsg(pParse: PParse; zFormat: PAnsiChar);
 procedure sqlite3RecordErrorOffsetOfExpr(db: PTsqlite3; pExpr: PExpr);
+procedure sqlite3ExprOrderByAggregateError(pParse: PParse; pExpr: PExpr);
 
 { Phase-6.5 stubs needed now: AffinityType, ParserAddCleanup, RenameExprUnmap }
 function  sqlite3AffinityType(zIn: PAnsiChar; pColl: Pointer): AnsiChar;
@@ -2474,6 +2470,7 @@ procedure sqlite3VdbeAddDblquoteStr(db: PTsqlite3; pVdbe: PVdbe;
   z: PAnsiChar);
 
 { Phase 6.7 — window.c public API }
+function  exprIsWindowFunc(pE: PExpr): Boolean;
 procedure sqlite3WindowDelete(db: PTsqlite3; p: PWindow);
 procedure sqlite3WindowListDelete(db: PTsqlite3; p: PWindow);
 function  sqlite3WindowDup(db: PTsqlite3; pOwner: PExpr;
@@ -3112,14 +3109,6 @@ var
   gVtabOverloadFunction: TVtabOverloadFunctionFn;
   gVtabFindFunctionOp: TVtabFindFunctionOpFn;
   gVtabCallConnect: TVtabCallConnectFn;
-  { filter1-2.2/2.3 — unit-level NC_AllowAgg|NC_AllowWin tracker for
-    sqlite3ResolveSelectNames / ResolveExpr.  Mirrors the relevant bits of
-    resolve.c's NameContext.ncFlags so the misuse arm in the TK_FUNCTION
-    resolution path can distinguish "aggregate" vs "window" misuse inside a
-    FILTER subtree.  Saved/restored across each top-level invocation of
-    sqlite3ResolveSelectNames so recursive sub-SELECT resolution is isolated. }
-  gNcAllowAggWin: i32;
-
   { with1-23.1 — eCode-equivalent for selId renumbering.  Set (>0) while
     expanding a COPIED view body (sqlite3SelectExpand's view-body prep at
     ~34060), mirroring C's Walker.eCode (select.c:5976).  When >0,
@@ -4306,7 +4295,8 @@ end;
   so callers (sqlite3NestedParse, sqlite3_prepare_v2) can surface
   the exact failure reason instead of a bare nErr=1.  No %T fidelity
   yet; that remains a deferred reduced-fidelity item. }
-procedure sqlite3ErrorMsg(pParse: PParse; zFormat: PAnsiChar);
+procedure sqlite3ErrorMsgArgs(pParse: PParse; zFormat: PAnsiChar;
+  const args: array of const);
 var
   zMsg: PAnsiChar;
   db: PTsqlite3;
@@ -4318,7 +4308,7 @@ begin
     during message formatting can stamp the real byte offset. }
   if db <> nil then db^.errByteOffset := -2;
   if zFormat <> nil then
-    zMsg := sqlite3MPrintf(db, zFormat, [])
+    zMsg := sqlite3MPrintf(db, zFormat, args)
   else
     zMsg := nil;
   { util.c:252 — if nothing recorded a real offset, clamp -2 back to -1. }
@@ -4342,6 +4332,11 @@ begin
   pParse^.zErrMsg := zMsg;
 end;
 
+procedure sqlite3ErrorMsg(pParse: PParse; zFormat: PAnsiChar);
+begin
+  sqlite3ErrorMsgArgs(pParse, zFormat, []);
+end;
+
 { printf.c:1066..1075 — record the start-byte offset of pExpr (or its
   left-most descendant carrying a real offset) on db^.errByteOffset, so
   that a downstream parse-error message can point at the right column. }
@@ -4354,6 +4349,15 @@ begin
   if pExpr = nil then Exit;
   if (pExpr^.flags and EP_FromDDL) <> 0 then Exit;
   db^.errByteOffset := pExpr^.w.iOfst;
+end;
+
+{ expr.c:1203..1207 — shared by the parser for OVER and the resolver
+  for scalar calls. }
+procedure sqlite3ExprOrderByAggregateError(pParse: PParse; pExpr: PExpr);
+begin
+  sqlite3ErrorMsgArgs(pParse,
+    'ORDER BY may not be used with non-aggregate %s()', [pExpr^.u.zToken]);
+  sqlite3RecordErrorOffsetOfExpr(pParse^.db, pExpr);
 end;
 
 procedure sqlite3DequoteExpr(p: PExpr);
@@ -8384,7 +8388,6 @@ end;
 function sqlite3ExprCodeExprList(pParse: PParse; pList: PExprList;
   target, srcReg: i32; flags: u8): i32;
 var
-  items: PExprListItem;
   pItem: PExprListItem;
   pXp:   PExpr;
   i, j, n, inReg: i32;
@@ -8403,11 +8406,12 @@ begin
   n := pList^.nExpr;
   if (pParse^.parseFlags and PARSEFLAG_OkConstFactor) = 0 then
     flags := flags and (not SQLITE_ECEL_FACTOR);
-  items := ExprListItems(pList);
+  { expr.c:5971. Advance the input item even when OMITREF leaves the
+    output register index unchanged. }
+  pItem := ExprListItems(pList);
   i := 0;
   while i < n do
   begin
-    pItem := PExprListItem(PByte(items) + i * SZ_EXPRLIST_ITEM);
     pXp := pItem^.pExpr;
     if ((flags and SQLITE_ECEL_REF) <> 0)
        and (pItem^.u.x.iOrderByCol > 0) then
@@ -8448,6 +8452,7 @@ begin
       end;
     end;
     Inc(i);
+    Inc(pItem);
   end;
   Result := n;
 end;
@@ -9024,6 +9029,30 @@ begin
   Result := Trunc(r * 134217728.0);
 end;
 
+{ resolve.c:1140..1161 — only the definition matched for this argument
+  count can supply a planner hint. Validate the original argument before
+  name resolution can replace it with an alias or report a child error. }
+procedure resolveLikelihood(pParse: PParse; pExpr: PExpr; pDef: PTFuncDef; nArg: i32);
+begin
+  if (pDef = nil) or ((pDef^.funcFlags and SQLITE_FUNC_UNLIKELY) = 0) then Exit;
+  ExprSetProperty(pExpr, EP_Unlikely);
+  if nArg = 2 then
+  begin
+    pExpr^.iTable := exprProbability(ExprListItems(pExpr^.x.pList)[1].pExpr);
+    if pExpr^.iTable < 0 then
+    begin
+      sqlite3ErrorMsgArgs(pParse,
+        'second argument to %s() must be a constant between 0.0 and 1.0',
+        [pExpr^.u.zToken]);
+      sqlite3RecordErrorOffsetOfExpr(pParse^.db, pExpr);
+    end;
+  end
+  else if pDef^.zName[0] = 'u' then
+    pExpr^.iTable := 8388608   { unlikely: 0.0625 * 2^27 }
+  else
+    pExpr^.iTable := 125829120; { likely: 0.9375 * 2^27 }
+end;
+
 { resolveNotValidNC — notValidImpl (resolve.c:907..925) keyed on a raw
   ncFlags value rather than a NameContext, for the lean walker
   (resolveExprAgainstSrcList) which carries ncFlags directly.  Raises
@@ -9225,26 +9254,7 @@ begin
     if pE^.x.pList <> nil then nArgU := pE^.x.pList^.nExpr else nArgU := 0;
     pDefU := sqlite3FindFunction(pParse^.db, pE^.u.zToken, nArgU,
                                  pParse^.db^.enc, 0);
-    if (pDefU <> nil) and ((pDefU^.funcFlags and SQLITE_FUNC_UNLIKELY) <> 0) then
-    begin
-      ExprSetProperty(pE, EP_Unlikely);
-      if nArgU = 2 then
-      begin
-        pE^.iTable := exprProbability(ExprListItems(pE^.x.pList)[1].pExpr);
-        if pE^.iTable < 0 then
-        begin
-          sqlite3ErrorMsg(pParse, sqlite3MPrintf(pParse^.db,
-            'second argument to %s() must be a constant between 0.0 and 1.0',
-            [pE^.u.zToken]));
-          sqlite3RecordErrorOffsetOfExpr(pParse^.db, pE);
-        end;
-      end
-      else
-        if pDefU^.zName[0] = 'u' then
-          pE^.iTable := 8388608
-        else
-          pE^.iTable := 125829120;
-    end;
+    resolveLikelihood(pParse, pE, pDefU, nArgU);
   end;
   { resolve.c:1195..1214 — function deterministic-context bookkeeping.  After
     a TK_FUNCTION resolves, mark EP_ConstFunc when the def is CONSTANT or
@@ -9707,7 +9717,7 @@ end;
   lookup for SELECT and standalone expressions. Only a failed lookup
   needs an arity-independent retry. A matching internal function is
   hidden from ordinary SQL even though it has the right arity. }
-function resolveFunctionName(pParse: PParse; pExpr: PExpr; nArg: i32): PTFuncDef;
+function resolveFunctionName(pParse: PParse; pExpr: PExpr; pDef: PTFuncDef): PTFuncDef;
 var
   db: PTsqlite3;
   zName, zMsg: PAnsiChar;
@@ -9716,7 +9726,7 @@ begin
   db := pParse^.db;
   zName := pExpr^.u.zToken;
   pOtherArity := nil;
-  Result := sqlite3FindFunction(db, zName, nArg, db^.enc, 0);
+  Result := pDef;
   if Result = nil then
     pOtherArity := sqlite3FindFunction(db, zName, -2, db^.enc, 0)
   else if ((Result^.funcFlags and SQLITE_FUNC_INTERNAL) <> 0)
@@ -9724,7 +9734,24 @@ begin
           and ((db^.mDbFlags and DBFLAG_InternalFunc) = 0) then
     Result := nil
   else
+  begin
+    { resolve.c:1280..1290 — check scalar functions in both SELECT
+      and standalone expressions (VALUES, UPDATE and DELETE). FILTER
+      takes precedence over ORDER BY. OVER has its own diagnostic. }
+    if not Assigned(Result^.xFinalize) and not InRenameObject(pParse)
+       and not exprIsWindowFunc(pExpr) then
+    begin
+      if ExprHasProperty(pExpr, EP_WinFunc) then
+      begin
+        sqlite3ErrorMsgArgs(pParse,
+          'FILTER may not be used with non-aggregate %s()', [zName]);
+        sqlite3RecordErrorOffsetOfExpr(db, pExpr);
+      end
+      else if pExpr^.pLeft <> nil then
+        sqlite3ExprOrderByAggregateError(pParse, pExpr);
+    end;
     Exit;
+  end;
 
   { The rename pass only needs token positions (resolve.c:1234). }
   if InRenameObject(pParse) then Exit;
@@ -9757,6 +9784,7 @@ procedure flagUnresolvedTKID(pParse: PParse; pE: PExpr; ncIsDDL: Boolean);
 var
   i:      i32;
   pList_: PExprList;
+  pDef:   PTFuncDef;
   dqsOK:  Boolean;
   dbFlags: u64;
 begin
@@ -9878,8 +9906,22 @@ begin
     if (pE^.u.zToken <> nil) and ExprUseXList(pE) then
     begin
       if pE^.x.pList <> nil then i := pE^.x.pList^.nExpr else i := 0;
-      resolveFunctionName(pParse, pE, i);
+      pDef := sqlite3FindFunction(pParse^.db, pE^.u.zToken, i, pParse^.db^.enc, 0);
+      pDef := resolveFunctionName(pParse, pE, pDef);
       if pParse^.nErr <> 0 then Exit;
+      { resolve.c:1245..1257 — standalone expressions do not allow
+        ordered or filtered aggregates, even in an unused branch. }
+      if (pDef <> nil) and Assigned(pDef^.xFinalize)
+         and ((pE^.pLeft <> nil) or ExprHasProperty(pE, EP_WinFunc))
+         and not exprIsWindowFunc(pE) and not InRenameObject(pParse) then
+      begin
+        if (pDef^.funcFlags and SQLITE_FUNC_WINDOW) <> 0 then
+          sqlite3ErrorMsgArgs(pParse, 'misuse of window function %s()', [pE^.u.zToken])
+        else
+          sqlite3ErrorMsgArgs(pParse, 'misuse of aggregate function %s()', [pE^.u.zToken]);
+        sqlite3RecordErrorOffsetOfExpr(pParse^.db, pE);
+        Exit;
+      end;
     end;
   end;
   if ExprHasProperty(pE, EP_TokenOnly or EP_Leaf) then Exit;
@@ -10562,10 +10604,10 @@ function searchWith(pWth: PWith; pItem: PSrcItem; ppContext: PPointer): PCte; fo
 function cannotBeFunction(pParse: PParse; pFrom: PSrcItem): i32; forward;
 
 { select.c:5996..6040,6369..6382. Expansion checks FROM sources before
-  resolveCompoundOrderBy tries each arm with errors suppressed. The Pascal
-  expander defers expression subqueries, so check their sources here without
-  binding columns to a particular compound arm. }
-function checkOrderBySources(pWalker: PWalker; pSel: PSelect): i32; cdecl;
+  name resolution. The Pascal expander defers expression subqueries, so
+  check their sources without binding columns when a resolution error
+  can suppress or abort the walk. }
+function checkExprSources(pWalker: PWalker; pSel: PSelect): i32; cdecl;
 var
   pPrs: PParse;
   pItem: PSrcItem;
@@ -10597,10 +10639,56 @@ begin
   Result := WRC_Continue;
 end;
 
+{ select.c:5996..6087,6369..6382 — a failed function call can leave a
+  whole argument unvisited. Expand its sources in the enclosing SELECT
+  so that referenced CTEs and views get their normal expansion checks.
+  Keep the WITH in scope for expression subqueries visited by the walker. }
+function expandFunctionSubquery(pWalker: PWalker; pSel: PSelect): i32; cdecl;
+var
+  pPrs: PParse;
+begin
+  if (pSel^.selFlags and SF_HasTypeInfo) <> 0 then Exit(WRC_Prune);
+  pPrs := pWalker^.pParse;
+  if (pSel^.selFlags and SF_Expanded) = 0 then
+    sqlite3SelectExpand(pPrs, pSel, pWalker^.u.pNC);
+  if pPrs^.nErr <> 0 then Exit(WRC_Abort);
+  if pSel^.pWith <> nil then sqlite3WithPush(pPrs, pSel^.pWith, 0);
+  Result := WRC_Continue;
+end;
+
+function checkExprListSources(pParse: PParse; pList: PExprList;
+  pOuterNC: PNameContext = nil): i32;
+var
+  w: TWalker;
+  savedWith: PWith;
+  savedErr: i32;
+begin
+  { walker.c:141..151. The expansion walker also visits named WINDOW
+    definitions (window1-67.1). On abort its pop callbacks do not run. }
+  FillChar(w, SizeOf(w), 0);
+  w.pParse := pParse;
+  w.xExprCallback := @sqlite3ExprWalkNoop;
+  if pOuterNC = nil then
+    w.xSelectCallback := @checkExprSources
+  else
+  begin
+    w.u.pNC := pOuterNC;
+    w.xSelectCallback := @expandFunctionSubquery;
+  end;
+  w.xSelectCallback2 := @sqlite3SelectPopWith;
+  savedWith := pParse^.pWith;
+  { sqlite3WithPush skips a WITH clause on a pending error. Expansion
+    precedes function diagnostics, so expose only expansion errors here. }
+  savedErr := pParse^.nErr;
+  pParse^.nErr := 0;
+  Result := sqlite3WalkExprList(@w, pList);
+  Inc(pParse^.nErr, savedErr);
+  pParse^.pWith := savedWith;
+end;
+
 { resolve.c:1314..1353. OVER leaves a function as TK_FUNCTION. FILTER
-  without OVER still denotes an ordinary aggregate. The Pascal resolver
-  defers the conversion to TK_AGG_FUNCTION, so classification and marking
-  must apply the same FuncDef test. }
+  without OVER still denotes an ordinary aggregate. Use the same FuncDef
+  test for calls that have not yet been resolved. }
 function isOrdinaryAggregate(pParse: PParse; pExpr: PExpr): Boolean;
 var
   db: PTsqlite3;
@@ -10741,9 +10829,7 @@ begin
   w.u.ptr := @x;
   x.db := pParse^.db;
   x.pRef := pSrcList;
-  { The Pascal resolver marks TK_AGG_FUNCTION after finding its owner. }
-  AssertH((pExpr^.op = TK_FUNCTION) or (pExpr^.op = TK_AGG_FUNCTION),
-          'sqlite3ReferencesSrcList: aggregate');
+  AssertH(pExpr^.op = TK_AGG_FUNCTION, 'sqlite3ReferencesSrcList: aggregate');
   AssertH(ExprUseXList(pExpr), 'sqlite3ReferencesSrcList: args');
   sqlite3WalkExprList(@w, pExpr^.x.pList);
   if pExpr^.pLeft <> nil then
@@ -10768,7 +10854,7 @@ var
   sSelectNC: TNameContext;  { Current arm, visible to subqueries }
   pInnerNC: PNameContext;  { Inner SELECTs traversed during pre-binding }
 
-  procedure ResolveExprList(pList: PExprList); forward;
+  procedure ResolveExprList(pList: PExprList; isFuncArg: i32 = 0); forward;
   procedure ResolveTabFuncArgs(pSrcL: PSrcList); forward;
 
   { 10.1.bug.131 — bare-TK_ID outer refs.  Mirrors lookupName's
@@ -11065,7 +11151,7 @@ var
       if ColumnInSrcList(pInnerSrc, pW^.u.zToken, pInItem, iInCol) then Exit;
       if ColumnInSrcList(pOuterSrc, pW^.u.zToken, pOutItem, iOutCol) then
       begin Result := True; Exit; end;
-      { A rowid match is checked after expansion by ResolveOuterName. }
+      { A rowid match is checked after expansion by ResolveBareName. }
       Exit;
     end;
     if pW^.op = TK_DOT then Exit;
@@ -11258,7 +11344,7 @@ var
         Exit;
       end;
       { An unexpanded local table may supply rowid. Leave pseudo-column
-        lookup for ResolveOuterName, after local name resolution. }
+        lookup for ResolveBareName, after local name resolution. }
       Exit;
     end;
     if pW^.op = TK_DOT then Exit;
@@ -11322,8 +11408,6 @@ var
       end;
     end;
   end;
-
-  function ExprIsOrContainsAggregate(pX: PExpr): i32; forward;
 
   { resolve.c:845..853 — count references in every intervening context.
     FROM subqueries can reference an enclosing SELECT or a DML row. }
@@ -11518,229 +11602,6 @@ var
     begin
       pIt := PSrcItem(PByte(base_) + j_ * SizeOf(TSrcItem));
       if pIt^.iCursor = iCur then begin Result := True; Exit; end;
-    end;
-  end;
-
-  { resolve.c:1337..1352. For an aggregate inside a subquery, op2 is
-    the distance to the SELECT that owns it. Track intermediate FROM
-    lists on both expression and FROM subqueries (aggnested-7.x/8.x). }
-  procedure FindNestedAggDeep(pSel: PSelect; pOuterSrc: PSrcList;
-    depth: i32; const pSrcStack: array of PSrcList; nStack: i32;
-    var bFound: Boolean); forward;
-
-  { Append pPushSrc to the current stack and descend the expression-subquery
-    pSel.  Needed because Pascal cannot extend an open `array of` in place. }
-  procedure DescendExprSubqueryWithSrc(pSel: PSelect; pOuterSrc: PSrcList;
-    depth: i32; const pSrcStack: array of PSrcList; nStack: i32;
-    pPushSrc: PSrcList; var bFound: Boolean);
-  var
-    childStack: array[0..31] of PSrcList;
-    s, nChild: i32;
-  begin
-    nChild := nStack;
-    for s := 0 to nStack - 1 do childStack[s] := pSrcStack[s];
-    if (pPushSrc <> nil) and (nChild < 32) then
-    begin
-      childStack[nChild] := pPushSrc;
-      Inc(nChild);
-    end;
-    FindNestedAggDeep(pSel, pOuterSrc, depth, childStack, nChild, bFound);
-  end;
-
-  { A bare identifier pre-bound by ResolveOuterIDs may have a nearer
-    same-named source (aggnested-5.5). A qualified reference is resolved
-    after expansion and its cursor identifies the matching scope. }
-  function OuterColNameAlsoInStack(pX: PExpr; pOuterSrc: PSrcList;
-    const pSrcStack: array of PSrcList; nStack: i32): Boolean;
-  var
-    j, s, k: i32;
-    obase, sbase, pIt: PSrcItem;
-    pT: PTable2;
-    zName: PAnsiChar;
-  begin
-    Result := False;
-    if pX = nil then Exit;
-    if (pX^.op = TK_COLUMN) or (pX^.op = TK_AGG_COLUMN) then
-    begin
-      { TK_ID keeps its token. TK_DOT has its tokens on its children. }
-      if pX^.u.zToken = nil then Exit;
-      obase := SrcListItems(pOuterSrc);
-      for j := 0 to pOuterSrc^.nSrc - 1 do
-      begin
-        pIt := PSrcItem(PByte(obase) + j * SizeOf(TSrcItem));
-        if pX^.iTable <> pIt^.iCursor then Continue;
-        pT := pIt^.pSTab;
-        if (pT = nil) then Exit;
-        if (pX^.iColumn < 0) or (pX^.iColumn >= pT^.nCol) then Exit;
-        zName := PColumn(PByte(pT^.aCol)
-                         + pX^.iColumn * SizeOf(TColumn))^.zCnName;
-        if zName = nil then Exit;
-        for s := 0 to nStack - 1 do
-        begin
-          if pSrcStack[s] = nil then Continue;
-          sbase := SrcListItems(pSrcStack[s]);
-          for k := 0 to pSrcStack[s]^.nSrc - 1 do
-          begin
-            pIt := PSrcItem(PByte(sbase) + k * SizeOf(TSrcItem));
-            if (pIt^.pSTab <> nil)
-               and (sqlite3ColumnIndex(pIt^.pSTab, zName) >= 0) then
-            begin Result := True; Exit; end;
-          end;
-        end;
-        Exit;
-      end;
-      Exit;
-    end;
-    if ExprHasProperty(pX, EP_TokenOnly or EP_Leaf) then Exit;
-    if OuterColNameAlsoInStack(pX^.pLeft,  pOuterSrc, pSrcStack, nStack) then
-    begin Result := True; Exit; end;
-    if OuterColNameAlsoInStack(pX^.pRight, pOuterSrc, pSrcStack, nStack) then
-    begin Result := True; Exit; end;
-    if (pX^.flags and EP_xIsSelect) = 0 then
-      if pX^.x.pList <> nil then
-        for j := 0 to pX^.x.pList^.nExpr - 1 do
-          if OuterColNameAlsoInStack(ExprListItems(pX^.x.pList)[j].pExpr,
-                                     pOuterSrc, pSrcStack, nStack) then
-          begin Result := True; Exit; end;
-  end;
-
-  { Forward — FindNestedAggExprDeep descends a window function's PARTITION BY /
-    ORDER BY clauses via this list helper, which is defined just below it. }
-  procedure FindNestedAggExprListDeep(pList: PExprList; pOuterSrc: PSrcList;
-    pInnerSrc: PSrcList; depth: i32;
-    const pSrcStack: array of PSrcList; nStack: i32;
-    var bFound: Boolean); forward;
-
-  { Scan a single expression at the given select-nesting depth.  Aggregates
-    found directly here (not inside an expr-subquery) get op2 := depth when
-    promoted to the outer query.  Expression-subqueries are descended via
-    FindNestedAggDeep at depth+1. }
-  procedure FindNestedAggExprDeep(pX: PExpr; pOuterSrc: PSrcList;
-    pInnerSrc: PSrcList; depth: i32;
-    const pSrcStack: array of PSrcList; nStack: i32; var bFound: Boolean);
-  var
-    j: i32;
-  begin
-    if pX = nil then Exit;
-    if ExprHasProperty(pX, EP_TokenOnly or EP_Leaf) then Exit;
-    { walker.c:65..89. The left operand of IN stays at this depth even
-      when its right operand is a SELECT. }
-    FindNestedAggExprDeep(pX^.pLeft,  pOuterSrc, pInnerSrc, depth,
-                          pSrcStack, nStack, bFound);
-    FindNestedAggExprDeep(pX^.pRight, pOuterSrc, pInnerSrc, depth,
-                          pSrcStack, nStack, bFound);
-    { Window clauses can also contain ordinary aggregates (rowvalue-30.2). }
-    if ExprHasProperty(pX, EP_WinFunc) and (pX^.y.pWin <> nil) then
-    begin
-      FindNestedAggExprListDeep(pX^.y.pWin^.pPartition, pOuterSrc, pInnerSrc,
-                                depth, pSrcStack, nStack, bFound);
-      FindNestedAggExprListDeep(pX^.y.pWin^.pOrderBy, pOuterSrc, pInnerSrc,
-                                depth, pSrcStack, nStack, bFound);
-      FindNestedAggExprDeep(pX^.y.pWin^.pFilter, pOuterSrc, pInnerSrc,
-                            depth, pSrcStack, nStack, bFound);
-    end;
-    if (pX^.flags and EP_xIsSelect) <> 0 then
-    begin
-      { Expression-subquery — descend one nesting level.  The enclosing
-        select's FROM (pInnerSrc) is now an intervening level for anything
-        inside this subquery, so push it on the stack (matches the NC chain
-        in resolve.c, which links the enclosing select's pSrcList whether the
-        descent is via an expression- or FROM-subquery). }
-      if (pInnerSrc <> nil) and (nStack < 31) then
-      begin
-        DescendExprSubqueryWithSrc(pX^.x.pSelect, pOuterSrc, depth + 1,
-                                   pSrcStack, nStack, pInnerSrc, bFound);
-      end
-      else
-        FindNestedAggDeep(pX^.x.pSelect, pOuterSrc, depth + 1,
-                          pSrcStack, nStack, bFound);
-      Exit;
-    end;
-    { resolve.c:1307..1352. Resolve aggregates in argument subqueries first,
-      even when the enclosing function is itself an aggregate. }
-    FindNestedAggExprListDeep(pX^.x.pList, pOuterSrc, pInnerSrc, depth,
-                              pSrcStack, nStack, bFound);
-    if (pX^.op = TK_AGG_FUNCTION) or isOrdinaryAggregate(pParse, pX) then
-    begin
-      { Follow resolve.c's pNC2 loop, starting at the innermost source.
-        A nearer reference in any arm, ORDER BY or FILTER wins. }
-      if sqlite3ReferencesSrcList(pParse, pX, pInnerSrc) <> 0 then Exit;
-      for j := nStack - 1 downto 0 do
-        if sqlite3ReferencesSrcList(pParse, pX, pSrcStack[j]) <> 0 then Exit;
-      if (sqlite3ReferencesSrcList(pParse, pX, pOuterSrc) = 1)
-         and not OuterColNameAlsoInStack(pX, pOuterSrc, pSrcStack, nStack) then
-      begin
-        pX^.op  := TK_AGG_FUNCTION;
-        pX^.op2 := depth;
-        bFound  := True;
-      end;
-    end;
-  end;
-
-  procedure FindNestedAggExprListDeep(pList: PExprList; pOuterSrc: PSrcList;
-    pInnerSrc: PSrcList; depth: i32;
-    const pSrcStack: array of PSrcList; nStack: i32; var bFound: Boolean);
-  var i: i32;
-  begin
-    if pList = nil then Exit;
-    for i := 0 to pList^.nExpr - 1 do
-      FindNestedAggExprDeep(ExprListItems(pList)[i].pExpr,
-                            pOuterSrc, pInnerSrc, depth,
-                            pSrcStack, nStack, bFound);
-  end;
-
-  { Descend a SELECT (and its compound arms) at the given nesting depth.
-    For each arm, scan its scalar clauses at this depth, then descend each
-    FROM-subquery at depth+1 with this arm's pSrc pushed on the stack. }
-  procedure FindNestedAggDeep(pSel: PSelect; pOuterSrc: PSrcList;
-    depth: i32; const pSrcStack: array of PSrcList; nStack: i32;
-    var bFound: Boolean);
-  var
-    pArm: PSelect;
-    pSrc: PSrcList;
-    base: PSrcItem;
-    pIt:  PSrcItem;
-    k:    i32;
-    childStack: array[0..31] of PSrcList;
-    s, nChild: i32;
-  begin
-    if (pSel = nil) or (depth > 30) or (nStack >= 31) then Exit;
-    pArm := pSel;
-    while pArm <> nil do
-    begin
-      pSrc := pArm^.pSrc;
-      FindNestedAggExprListDeep(pArm^.pEList, pOuterSrc, pSrc, depth,
-                                pSrcStack, nStack, bFound);
-      FindNestedAggExprDeep(pArm^.pHaving, pOuterSrc, pSrc, depth,
-                            pSrcStack, nStack, bFound);
-      FindNestedAggExprDeep(pArm^.pWhere, pOuterSrc, pSrc, depth,
-                            pSrcStack, nStack, bFound);
-      FindNestedAggExprListDeep(pArm^.pGroupBy, pOuterSrc, pSrc, depth,
-                                pSrcStack, nStack, bFound);
-      FindNestedAggExprListDeep(pArm^.pOrderBy, pOuterSrc, pSrc, depth,
-                                pSrcStack, nStack, bFound);
-      { Build child stack = current stack + this arm's pSrc. }
-      nChild := nStack;
-      for s := 0 to nStack - 1 do childStack[s] := pSrcStack[s];
-      if (pSrc <> nil) and (nChild < 32) then
-      begin
-        childStack[nChild] := pSrc;
-        Inc(nChild);
-      end;
-      if pSrc <> nil then
-      begin
-        base := SrcListItems(pSrc);
-        for k := 0 to pSrc^.nSrc - 1 do
-        begin
-          pIt := PSrcItem(PByte(base) + k * SizeOf(TSrcItem));
-          if (pIt^.fg.fgBits and SRCITEM_FG_IS_SUBQUERY) <> 0 then
-            if pIt^.u4.pSubq <> nil then
-              FindNestedAggDeep(PSubquery(pIt^.u4.pSubq)^.pSelect,
-                                pOuterSrc, depth + 1, childStack, nChild,
-                                bFound);
-        end;
-      end;
-      pArm := pArm^.pPrior;
     end;
   end;
 
@@ -12160,7 +12021,7 @@ var
     Result := True;
   end;
 
-  procedure ResolveExpr(pE: PExpr);
+  function ResolveExpr(pE: PExpr): i32;
   var
     pItem:  PSrcItem;
     base:   PSrcItem;
@@ -12171,8 +12032,8 @@ var
     nArg_:  i32;
     pInner: PSelect;
     bOuterID: Boolean;
-    nRefBefore: i32;
-    bNestedAgg: Boolean;
+    nRefBefore, nErrBefore: i32;
+    savedAllow, isAggCall: i32;
     pFJMatch: PExprList;  { 9.4.divbug.89.013 — FULL JOIN coalesce gather (resolve.c:297) }
     pCompArm: PSelect;   { 9.4.divbug.75 — walks pInner^.pPrior chain }
     zDb: PAnsiChar;        { 9.4.divbug.87.058 — 3-part qualifier `db.tab.col` }
@@ -12566,18 +12427,19 @@ var
       end;
     end;
 
-    { resolve.c:393..700 — continue bare name lookup in the enclosing
-      contexts after exhausting the current SELECT. }
-    function ResolveOuterName: Boolean;
+    { resolve.c:393..700 — check the columns and then the visible result
+      aliases of each SELECT. Check permissions in the context that owns
+      the alias, even when lookup began in a subquery. }
+    function ResolveBareName: Boolean;
     var
       pNC: PNameContext;
       pItem: PExprListItem;
       iCol, nSub: i32;
     begin
       Result := False;
-      pNC := pOuterNC;
-      nSub := 1;
-      while (pNC <> nil) and (pNC^.pWinSelect <> nil) do
+      pNC := @sSelectNC;
+      nSub := 0;
+      while (pNC <> nil) and ((pNC = @sSelectNC) or (pNC^.pWinSelect <> nil)) do
       begin
         if FindBareColumn(pNC^.pSrcList) then
         begin
@@ -12590,7 +12452,15 @@ var
           if iCol > 0 then
           begin
             pItem := @ExprListItems(pNC^.uNC.pEList)[iCol - 1];
-            if ExprIsOrContainsAggregate(pItem^.pExpr) = 2 then
+            if ((pNC^.ncFlags and NC_AllowAgg) = 0)
+               and ExprHasProperty(pItem^.pExpr, EP_Agg) then
+            begin
+              sqlite3ErrorMsg(pParse, PAnsiChar('misuse of aliased aggregate '
+                                              + AnsiString(pItem^.zEName)));
+              Exit(True);
+            end;
+            if ExprHasProperty(pItem^.pExpr, EP_Win)
+               and (((pNC^.ncFlags and NC_AllowWin) = 0) or (nSub <> 0)) then
             begin
               sqlite3ErrorMsg(pParse, PAnsiChar('misuse of aliased window function '
                                               + AnsiString(pItem^.zEName)));
@@ -12609,6 +12479,7 @@ var
         Inc(nSub);
       end;
       if pNC = nil then Exit;
+      if pNC = @sSelectNC then Exit(True);
       if pNC^.pWinSelect = nil then
       begin
         if (pNC^.ncFlags and NC_UBaseReg) <> 0 then
@@ -12628,7 +12499,9 @@ var
     end;
 
   begin
+    Result := WRC_Continue;
     if pE = nil then Exit;
+    if pParse^.db^.mallocFailed <> 0 then Exit(WRC_Abort);
     { ResolveOuterIDs can bind a bare name before the intervening SELECTs
       have name contexts. Count that reference now, when each subquery
       can observe its nRef change (resolve.c:845..852,1382..1388,1929..1938).
@@ -12674,7 +12547,7 @@ var
       if pE^.op = TK_TRIGGER then
       begin
         AuthReadCol(pE);  { resolve.c:835..844 lookupname_end }
-        Exit;
+        Exit(WRC_Prune);
       end;
     end;
     { Handle TK_DOT (qualified col ref: table.column) in scope order.
@@ -12739,7 +12612,7 @@ var
                  and resolveReturningColumn(pLookup, pE)) then
           begin
             if pParse^.nErr = 0 then RecordReference(pLookup);
-            Exit;
+            Exit(WRC_Prune);
           end;
           pLookup := pLookup^.pNext;
         end;
@@ -12776,7 +12649,11 @@ var
     end;
     if pE^.op = TK_ID then
     begin
-      if FindBareColumn(p^.pSrc) or ResolveOuterName then Exit;
+      if ResolveBareName then
+      begin
+        if pE^.op <> TK_ID then Result := WRC_Prune;
+        Exit;
+      end;
       { 9.4.divbug.87.068 — port resolve.c:719..746.  Before erroring on an
         unresolved bare TK_ID, if it carries EP_DblQuoted *and* DQS-DML is
         enabled (sqlite3_db_config SQLITE_DBCONFIG_DQS_DML 1, default off in
@@ -12791,7 +12668,7 @@ var
           sqlite3VdbeAddDblquoteStr(pParse^.db, pParse^.pVdbe, pE^.u.zToken);
           pE^.op := TK_STRING;
           FillChar(pE^.y, SizeOf(pE^.y), 0);
-          Exit;
+          Exit(WRC_Prune);
         end;
       end;
       { Unresolved bare identifier — try TK_ID → TK_TRUEFALSE rewrite
@@ -12822,29 +12699,26 @@ var
           sqlite3RecordErrorOffsetOfExpr(pParse^.db, pE);
           pParse^.parseFlags := pParse^.parseFlags or $200; { resolve.c:797 checkSchema }
         end;
-      end;
+      end
+      else Result := WRC_Prune;
       Exit;
     end;
-    { resolve.c:1163..1176 — SQLITE_FUNCTION authorizer.  C's resolveExprStep
-      is the preorder xExprCallback (walker.c:69 runs it BEFORE descending into
-      children), so the auth check for the parent function fires before its
-      arguments.  Mirror that ordering here by running the check ahead of the
-      child-recursion below — otherwise coalesce(min(...)) would report
-      {min coalesce} instead of C's {coalesce min} (auth2-1.6).  Guarded by
-      0==IN_RENAME_OBJECT; sqlite3AuthCheck additionally no-ops while
-      db^.init.busy (schema parse), matching C.  Arg1=NULL, Arg2=pDef^.zName
-      (the canonical function name), Arg3=NULL — see resolve.c:1165. }
-    if (pE^.op = TK_FUNCTION) and (pParse^.db^.xAuth <> nil)
-       and (not InRenameObject(pParse)) and (pE^.u.zToken <> nil)
-       and ExprUseXList(pE) then
+    { resolve.c:1128..1176 — resolve the call before walking its arguments.
+      A definition found only by the arity-independent retry is used for
+      diagnostics, never for hints, authorization or aggregate ownership. }
+    isAggCall := 0;
+    pDef_ := nil;
+    if (pE^.op = TK_FUNCTION) and (pE^.u.zToken <> nil) and ExprUseXList(pE) then
     begin
+      Result := WRC_Prune;
       if pE^.x.pList <> nil then nArg_ := pE^.x.pList^.nExpr else nArg_ := 0;
       pDef_ := sqlite3FindFunction(pParse^.db, pE^.u.zToken, nArg_,
                                    pParse^.db^.enc, 0);
-      if pDef_ = nil then
-        pDef_ := sqlite3FindFunction(pParse^.db, pE^.u.zToken, -2,
-                                     pParse^.db^.enc, 0);
-      if pDef_ <> nil then
+      resolveLikelihood(pParse, pE, pDef_, nArg_);
+      { resolve.c:1163..1176 — authorize parent calls before their
+        arguments (auth2-1.6). DENY and IGNORE prune the walk. }
+      if (pDef_ <> nil) and (pParse^.db^.xAuth <> nil)
+         and not InRenameObject(pParse) then
       begin
         i := sqlite3AuthCheck(pParse, SQLITE_FUNCTION_AUTH, nil,
                               pDef_^.zName, nil);
@@ -12852,43 +12726,20 @@ var
         begin
           if i = SQLITE_DENY then
           begin
-            sqlite3ErrorMsg(pParse, sqlite3MPrintf(pParse^.db,
-              'not authorized to use function: %s', [pDef_^.zName]));
-            { resolve.c:1170 pNC->nNcErr++ — mark resolution error. }
+            sqlite3ErrorMsgArgs(pParse,
+              'not authorized to use function: %s', [pE^.u.zToken]);
             sqlite3RecordErrorOffsetOfExpr(pParse^.db, pE);
           end;
-          { resolve.c:1172 — SQLITE_IGNORE (or DENY) rewrites the call to a
-            NULL literal and prunes the walk (no descent into args). }
           pE^.op := TK_NULL;
           Exit;
         end;
       end;
-    end;
-    { resolve.c:1178..1193 — if the resolved function may call
-      sqlite3_value_subtype() (SQLITE_SUBTYPE), or the function expression
-      itself already carries EP_SubtArg, stamp EP_SubtArg on every argument
-      expression.  This prevents where.c / sqlite3IndexedExprLookup from
-      replacing a subexpression with a value read from an index on the same
-      expression — the index value would not carry the correct subtype
-      (https://sqlite.org/forum/forumpost/68d284c86b082c3e).  Because this
-      resolver is preorder (parent before children), the flag propagates
-      transitively to grandchildren as their own functions are resolved.
-      Without this, indexexpr3-1.5/1.6 replaced json_extract() (a SUBTYPE
-      arg to json_insert) with the i2 covering-index column → one fewer
-      OP_Function than the oracle. }
-    if (pE^.op = TK_FUNCTION) and (pE^.u.zToken <> nil)
-       and ExprUseXList(pE) then
-    begin
-      if pE^.x.pList <> nil then nArg_ := pE^.x.pList^.nExpr else nArg_ := 0;
-      pDef_ := sqlite3FindFunction(pParse^.db, pE^.u.zToken, nArg_,
-                                   pParse^.db^.enc, 0);
-      if pDef_ = nil then
-        pDef_ := sqlite3FindFunction(pParse^.db, pE^.u.zToken, -2,
-                                     pParse^.db^.enc, 0);
+      { resolve.c:1178..1193 — propagate subtype requirements before
+        resolving nested functions. This prevents index substitution
+        from losing an argument's subtype (indexexpr3-1.5/1.6). }
       if (pDef_ <> nil)
          and (((pDef_^.funcFlags and SQLITE_SUBTYPE) <> 0)
-              or ExprHasProperty(pE, EP_SubtArg))
-         and (pE^.x.pList <> nil) then
+              or ExprHasProperty(pE, EP_SubtArg)) then
         for i := 0 to nArg_ - 1 do
           ExprSetProperty(ExprListItems(pE^.x.pList)[i].pExpr, EP_SubtArg);
       { resolve.c:1195..1201 — stamp EP_ConstFunc on TK_FUNCTION whose
@@ -12900,81 +12751,87 @@ var
          and ((pDef_^.funcFlags
                and (SQLITE_FUNC_CONSTANT or SQLITE_FUNC_SLOCHNG)) <> 0) then
         ExprSetProperty(pE, EP_ConstFunc);
-    end;
-    { resolve.c:1226..1231 — trusted-schema enforcement in the SELECT
-      resolver.  When the resolved function carries SQLITE_FUNC_DIRECT
-      (SQLITE_DIRECTONLY) or SQLITE_FUNC_UNSAFE (i.e. NOT registered
-      SQLITE_INNOCUOUS), run sqlite3ExprFunctionUsable, which raises
-      "unsafe use of fN()" if the call carries EP_FromDDL (set by the
-      DbFixer on view / trigger bodies in non-TEMP schemas) and
-      SQLITE_DBCONFIG_TRUSTED_SCHEMA is off (or the function is DIRECTONLY).
-      A top-level SELECT never has EP_FromDDL set, so the check is a no-op
-      there.  Gated by 0==IN_RENAME_OBJECT, matching C. }
-    if (pE^.op = TK_FUNCTION) and (pE^.u.zToken <> nil)
-       and ExprUseXList(pE) and (not InRenameObject(pParse)) then
-    begin
-      if pE^.x.pList <> nil then nArg_ := pE^.x.pList^.nExpr else nArg_ := 0;
-      pDef_ := sqlite3FindFunction(pParse^.db, pE^.u.zToken, nArg_,
-                                   pParse^.db^.enc, 0);
-      if pDef_ = nil then
-        pDef_ := sqlite3FindFunction(pParse^.db, pE^.u.zToken, -2,
-                                     pParse^.db^.enc, 0);
-      if (pDef_ <> nil)
-         and ((pDef_^.funcFlags
-               and (SQLITE_FUNC_DIRECT or SQLITE_FUNC_UNSAFE)) <> 0) then
+      { resolve.c:1215..1231 — apply trusted-schema checks to an exact
+        match, before scalar FILTER and ORDER BY diagnostics. }
+      if (pDef_ <> nil) and not InRenameObject(pParse)
+         and ((pDef_^.funcFlags and (SQLITE_FUNC_DIRECT or SQLITE_FUNC_UNSAFE)) <> 0) then
         sqlite3ExprFunctionUsable(pParse, pE, pDef_);
+      pDef_ := resolveFunctionName(pParse, pE, pDef_);
     end;
-    { walker.c:71 — only descend into pLeft / pRight when the Expr is a full
-      allocation.  Reduced (EP_TokenOnly) or leaf (EP_Leaf) nodes do not
-      have pLeft / pRight fields physically present; reading them walks past
-      the end of the allocation and (in PARSE_MODE_RENAME, where renamed
-      schema is re-parsed via reduced-Expr allocations for views/triggers)
-      surfaces as an EAccessViolation when the resolver chases a bogus
-      pLeft into unmapped memory. }
+    { resolve.c:1234..1260,1306..1334 — a disallowed aggregate still
+      resolves its arguments, but skips its ORDER BY and FILTER. An
+      invalid alias in the arguments can supply the final diagnostic. }
+    pWin_ := nil;
+    if exprIsWindowFunc(pE) then pWin_ := pE^.y.pWin;
+    if (pDef_ <> nil) and not InRenameObject(pParse) then
+    begin
+      if Assigned(pDef_^.xFinalize) then isAggCall := 1;
+      if (not Assigned(pDef_^.xValue)) and (pWin_ <> nil) then
+      begin
+        sqlite3ErrorMsg(pParse, sqlite3MPrintf(pParse^.db,
+          '%s() may not be used as a window function', [pE^.u.zToken]));
+        sqlite3RecordErrorOffsetOfExpr(pParse^.db, pE);
+      end
+      else if (isAggCall <> 0) and
+         (((sSelectNC.ncFlags and NC_AllowAgg) = 0)
+          or (((pDef_^.funcFlags and SQLITE_FUNC_WINDOW) <> 0) and (pWin_ = nil))
+          or ((pWin_ <> nil) and ((sSelectNC.ncFlags and NC_AllowWin) = 0))) then
+      begin
+        if ((pDef_^.funcFlags and SQLITE_FUNC_WINDOW) <> 0) or (pWin_ <> nil) then
+          sqlite3ErrorMsg(pParse, sqlite3MPrintf(pParse^.db,
+            'misuse of window function %s()', [pE^.u.zToken]))
+        else
+          sqlite3ErrorMsg(pParse, sqlite3MPrintf(pParse^.db,
+            'misuse of aggregate function %s()', [pE^.u.zToken]));
+        sqlite3RecordErrorOffsetOfExpr(pParse^.db, pE);
+        isAggCall := 0;
+      end;
+    end
+    else if (pE^.op = TK_FUNCTION) and InRenameObject(pParse)
+            and not ExprHasProperty(pE, EP_TokenOnly or EP_Leaf)
+            and (ExprHasProperty(pE, EP_WinFunc) or (pE^.pLeft <> nil)) then
+      isAggCall := 1;
+    { resolve.c:1292..1334 — an ordinary aggregate clears NC_AllowAgg
+      for its arguments, ORDER BY and FILTER. A window clears only
+      NC_AllowWin. A nested SELECT gets its own flags. }
     if not ExprHasProperty(pE, EP_TokenOnly or EP_Leaf) then
     begin
-      ResolveExpr(pE^.pLeft);
-      ResolveExpr(pE^.pRight);
-    end;
-    { resolve.c:1334 — walk pE^.y.pWin^.pFilter inside the TK_AGG_FUNCTION arm.
-      Without this, column refs inside a FILTER (WHERE …) clause stay as TK_ID
-      and never become TK_COLUMN, so the FILTER predicate cannot fire at
-      runtime.  Phase 6.10 step 17(e) sub-task (1).
-
-      filter1-2.2/2.3 — resolve.c:1292..1300,1323,1334. FILTER on an
-      ordinary aggregate forbids nested aggregates and windows. FILTER
-      on a window keeps NC_AllowAgg, just like its other arguments. }
-    if ExprHasProperty(pE, EP_WinFunc) and (pE^.y.pWin <> nil)
-       and (pE^.y.pWin^.pFilter <> nil) then
-    begin
-      if (pE^.op = TK_FUNCTION) and (pE^.u.zToken <> nil) and ExprUseXList(pE) then
+      if (pE^.op = TK_FUNCTION) and ExprUseXList(pE) then
       begin
-        if pE^.x.pList <> nil then nArg_ := pE^.x.pList^.nExpr else nArg_ := 0;
-        pDef_ := sqlite3FindFunction(pParse^.db, pE^.u.zToken, nArg_,
-                                     pParse^.db^.enc, 0);
-        if pDef_ = nil then
-          pDef_ := sqlite3FindFunction(pParse^.db, pE^.u.zToken, -2,
-                                       pParse^.db^.enc, 0);
+        { A call error can stop the argument walk before a subquery.
+          A missing FROM table takes precedence during expansion. }
+        if (pParse^.nErr <> 0) and ExprHasProperty(pE, EP_Subquery)
+           and ((sSelectNC.ncFlags and NC_NoSelect) = 0)
+           and (checkExprListSources(pParse, pE^.x.pList, @sSelectNC) = WRC_Abort) then
+          Exit(WRC_Abort);
+        savedAllow := sSelectNC.ncFlags and (NC_AllowAgg or NC_AllowWin);
+        if isAggCall <> 0 then
+        begin
+          sSelectNC.ncFlags := sSelectNC.ncFlags and not NC_AllowWin;
+          if pWin_ = nil then
+            sSelectNC.ncFlags := sSelectNC.ncFlags and not NC_AllowAgg;
+        end;
+        ResolveExprList(pE^.x.pList, 1);
+        if isAggCall <> 0 then
+        begin
+          ResolveExpr(pE^.pLeft);
+          if ExprHasProperty(pE, EP_WinFunc) and (pE^.y.pWin <> nil) then
+            ResolveExpr(pE^.y.pWin^.pFilter);
+        end;
+        sSelectNC.ncFlags := sSelectNC.ncFlags or savedAllow;
+        if pParse^.nErr <> 0 then Exit;
       end
       else
-        pDef_ := nil;
-      if (pDef_ <> nil) and Assigned(pDef_^.xFinalize) then
       begin
-        iCol := gNcAllowAggWin;
-        gNcAllowAggWin := gNcAllowAggWin and not NC_AllowWin;
-        if not exprIsWindowFunc(pE) then
-          gNcAllowAggWin := gNcAllowAggWin and not NC_AllowAgg;
-        ResolveExpr(pE^.y.pWin^.pFilter);
-        gNcAllowAggWin := iCol;
-      end
-      else
-        ResolveExpr(pE^.y.pWin^.pFilter);
-    end;
-    if not ExprHasProperty(pE, EP_TokenOnly or EP_Leaf) then
-    begin
-      if (pE^.flags and EP_xIsSelect) = 0 then
-        ResolveExprList(pE^.x.pList)
-      else if (pE^.x.pSelect <> nil) and ((sSelectNC.ncFlags and NC_NoSelect) = 0) then
+        { resolve.c:1365..1391,1457 — a subquery has its own callback.
+          Ordinary operators abort before visiting children on error. }
+        if (pParse^.nErr <> 0) and not ExprUseXSelect(pE) then Exit(WRC_Abort);
+        ResolveExpr(pE^.pLeft);
+        ResolveExpr(pE^.pRight);
+        if ExprUseXList(pE) then ResolveExprList(pE^.x.pList);
+      end;
+      if ((pE^.flags and EP_xIsSelect) <> 0) and (pE^.x.pSelect <> nil)
+         and ((sSelectNC.ncFlags and NC_NoSelect) = 0) then
       begin
         { Mirror resolve.c:1378 — flag the Parse so sqlite3Select can
           consider the EXISTS-to-JOIN optimisation. }
@@ -13014,17 +12871,22 @@ var
             pCompArm := pCompArm^.pPrior;
           end;
         end;
-        { resolve.c:1917..1937 — FROM subqueries inherit the outer
-          context, without visibility of the current arm's results. }
-        sqlite3SelectExpand(pParse, pInner, @sSelectNC);
-        { misc5-6.2 — if expand surfaced a missing-table error (e.g. inner
-          `FROM logs_base` against a nonexistent table), stop here so the
-          "no such table" message is preserved.  Without this gate the
-          downstream FindNestedAggDeep / outer-resolver passes and the
-          enclosing select's later LIMIT walk can call sqlite3ErrorMsg,
-          which unconditionally frees+replaces pParse^.zErrMsg, clobbering
-          the original error (memory: feedback_select1_6_8c). }
-        if pParse^.nErr > 0 then Exit;
+        { A failed enclosing call may already have expanded this SELECT.
+          Do not attach its CTEs or views a second time. }
+        nErrBefore := pParse^.nErr;
+        if (nErrBefore = 0) or ((pInner^.selFlags and SF_Expanded) = 0) then
+        begin
+          pParse^.nErr := 0;
+          sqlite3SelectExpand(pParse, pInner, @sSelectNC);
+          Inc(pParse^.nErr, nErrBefore);
+        end;
+        { misc5-6.2 — preserve a new expansion error. resolve.c:1917..1937
+          also stops on a pending error after resolving a FROM subquery,
+          before walking the result expressions. }
+        if (pParse^.nErr > nErrBefore) or (pParse^.db^.mallocFailed <> 0) then Exit;
+        if (nErrBefore <> 0) and (pInner^.pSrc <> nil) then
+          for i := 0 to pInner^.pSrc^.nSrc - 1 do
+            if SrcItemIsSubquery(SrcListItems(pInner^.pSrc)[i].fg) then Exit;
         { Check bare references in every arm of a compound SELECT. }
         if p^.pSrc <> nil then
         begin
@@ -13102,38 +12964,6 @@ var
           ExprSetProperty(pE, EP_VarSelect);
           pInner^.selFlags := pInner^.selFlags or SF_Correlated;
         end;
-        { resolve.c:1337..1352 — record ownership in the name context.
-          Set op2 even in WHERE and ORDER BY so evaluating an aggregate
-          without an accumulator still reports misuse. }
-        if (p^.pSrc <> nil) and (p^.pSrc^.nSrc > 0) then
-        begin
-          bNestedAgg := False;
-          { resolve.c iterates every arm of a compound (resolveSelectStep
-            walks the pPrior chain), so the aggregate-to-outer promotion at
-            resolve.c:1337 must run on EACH arm's clauses, not just the
-            rightmost (pInner).  Without the pPrior loop, an aggregate in a
-            non-rightmost arm — e.g. `avg(a)` in
-            `(SELECT avg(a) UNION SELECT min(a) OVER())` (colname-9.330) —
-            never promotes to the outer SELECT, so the outer query is not
-            marked SF_Aggregate and wrongly yields one row per outer row
-            instead of a single aggregated row.
-
-            9.4.divbug.24.b.3 — aggregate function may also live in the
-            inner subquery's WHERE clause, e.g. aggnested-3.11:
-              (SELECT count(*) FROM t2 WHERE value2=max(value1))
-            without this scan, max(value1) stays TK_FUNCTION and the
-            inner codegen emits OP_Function dispatch on an aggregate
-            FuncDef whose xFunc=NULL → SIGSEGV. }
-          { Depth-aware descent: pInner is one WalkSelect level below the
-            outer (depth 1).  This descends pInner's whole subtree (compound
-            arms, FROM-subqueries, expression-subqueries), stamping each
-            promoted aggregate's op2 with its true nesting depth so
-            analyzeAggregate's `walkerDepth == op2` gate fires (aggnested-8.x,
-            7.x).  An empty initial stack means only refs to p^.pSrc promote. }
-          FindNestedAggDeep(pInner, p^.pSrc, 1, [], 0, bNestedAgg);
-          if bNestedAgg then
-            sSelectNC.ncFlags := sSelectNC.ncFlags or NC_HasAgg;
-        end;
       end;
     end;
     { Phase 6.9-bis 11g.2.f sub-progress 36b — TK_IS / TK_ISNOT + TK_TRUEFALSE
@@ -13162,167 +12992,87 @@ var
         end;
       end;
     end;
-    { Phase 6.9-bis 11g.2.f sub-progress 30 — stamp EP_Unlikely on
-      TK_FUNCTION nodes whose registered definition carries SQLITE_FUNC_UNLIKELY.
-      Mirrors resolve.c:1140..1142: when sqlite3FindFunction returns a pDef
-      with SQLITE_FUNC_UNLIKELY set, ExprSetProperty(pExpr, EP_Unlikely) is
-      called.  Without this, sqlite3ExprSkipCollateAndLikely cannot detect the
-      wrapper and whereexpr.c strips only the probability hint but not the
-      function call itself — leading to OP_Function + extra ops in the WHERE
-      residual instead of the direct comparison that C emits. }
-    if pE^.op = TK_FUNCTION then
+    if (pE^.op = TK_FUNCTION) and (pDef_ <> nil) and not InRenameObject(pParse) then
     begin
-      if (pE^.u.zToken <> nil) and ExprUseXList(pE) then
+      { resolve.c:1314..1325. Resolve the window in its SELECT's
+        name context, while enclosing WITH scopes are still visible.
+        WindowUpdate first copies a named window's expression lists.
+        Correlated subqueries can revisit a resolved window. }
+      if (pWin_ <> nil) and (pParse^.nErr = 0) then
       begin
-        if pE^.x.pList <> nil then nArg_ := pE^.x.pList^.nExpr else nArg_ := 0;
-        pDef_ := resolveFunctionName(pParse, pE, nArg_);
-        if (pDef_ <> nil) and ((pDef_^.funcFlags and SQLITE_FUNC_UNLIKELY) <> 0) then
+        if pWin_^.pWFunc = nil then
         begin
-          ExprSetProperty(pE, EP_Unlikely);
-          if nArg_ = 2 then
-          begin
-            { resolve.c:1142..1149 — the second argument to likelihood() must
-              be a constant float between 0.0 and 1.0; exprProbability returns
-              the 2^27-scaled truth probability or -1 on rejection. }
-            pE^.iTable := exprProbability(ExprListItems(pE^.x.pList)[1].pExpr);
-            if pE^.iTable < 0 then
-            begin
-              sqlite3ErrorMsg(pParse, sqlite3MPrintf(pParse^.db,
-                'second argument to %s() must be a constant between 0.0 and 1.0',
-                [pE^.u.zToken]));
-              sqlite3RecordErrorOffsetOfExpr(pParse^.db, pE);
-            end;
-          end
-          else
-            { resolve.c:1159..1160 TUNING: unlikely() probability is 0.0625
-              (8388608 = 0.0625*2^27); likely() is 0.9375 (125829120). }
-            if pDef_^.zName[0] = 'u' then
-              pE^.iTable := 8388608
-            else
-              pE^.iTable := 125829120;
+          sqlite3WindowUpdate(pParse, p^.pWinDefn, pWin_, pDef_);
+          iCol := sSelectNC.ncFlags and NC_AllowWin;
+          sSelectNC.ncFlags := sSelectNC.ncFlags and not NC_AllowWin;
+          if pParse^.nErr = 0 then ResolveExprList(pWin_^.pPartition);
+          if pParse^.nErr = 0 then ResolveExprList(pWin_^.pOrderBy);
+          sSelectNC.ncFlags := sSelectNC.ncFlags or iCol;
         end;
-        { resolve.c:1234..1244 (0==IN_RENAME_OBJECT, #ifndef
-          SQLITE_OMIT_WINDOWFUNC) — post-resolve validation of a function
-          call.  pWin mirrors resolve.c:1123
-            Window *pWin = (IsWindowFunc(pExpr) ? pExpr->y.pWin : 0);
-          where IsWindowFunc(p) is EP_WinFunc set AND eFrmType<>TK_FILTER
-          (sqliteInt.h:3205).  When the resolved aggregate FuncDef has no
-          xValue callback (i.e. it was registered with step+finalize only,
-          via sqlite3_create_function rather than _window_function) and the
-          call carries an OVER/window clause, it "may not be used as a window
-          function".  Without this arm a user step-only aggregate used with
-          OVER silently runs and returns NULLs (window5-3.0). }
-        if (pDef_ <> nil) and (not InRenameObject(pParse)) then
+        sqlite3WindowLink(p, pWin_);
+        sSelectNC.ncFlags := sSelectNC.ncFlags or NC_HasWin;
+      end
+      else if Assigned(pDef_^.xFinalize) and (pParse^.nErr = 0) then
+      begin
+        { resolve.c:1330..1352 — resolve the owner before the result
+          can be copied by resolveAlias. Its depth walker adjusts
+          direct aggregates only and skips nested SELECTs. }
+        pE^.op := TK_AGG_FUNCTION;
+        pE^.op2 := 0;
+        pLookup := @sSelectNC;
+        while (pLookup <> nil)
+           and (sqlite3ReferencesSrcList(pParse, pE, pLookup^.pSrcList) = 0) do
         begin
-          pWin_ := nil;
-          if ExprHasProperty(pE, EP_WinFunc) and (pE^.y.pWin <> nil)
-             and (pE^.y.pWin^.eFrmType <> TK_FILTER) then
-            pWin_ := pE^.y.pWin;
-          if (not Assigned(pDef_^.xValue)) and (pWin_ <> nil) then
-          begin
-            sqlite3ErrorMsg(pParse, sqlite3MPrintf(pParse^.db,
-              '%s() may not be used as a window function', [pE^.u.zToken]));
-            sqlite3RecordErrorOffsetOfExpr(pParse^.db, pE);
-          end
-          else
-          { resolve.c:1245..1259 — misuse arm.  Order mirrors C exactly:
-              (is_agg && NC_AllowAgg==0)
-              || (is_agg && SQLITE_FUNC_WINDOW && !pWin)
-              || (is_agg && pWin && NC_AllowWin==0)
-            When `pDef->funcFlags & SQLITE_FUNC_WINDOW` OR `pWin` is set,
-            the diagnostic says "window function"; otherwise "aggregate
-            function".  Without this arm, an aggregate-inside-aggregate-FILTER
-            or window-inside-aggregate-FILTER misuse silently passed resolve
-            then triggered the late codegen arm with the wrong wording
-            ("misuse of aggregate: NAME()" instead of "misuse of aggregate
-            function NAME()" / "misuse of window function NAME()").
-            filter1-2.2/2.3. }
-          if Assigned(pDef_^.xFinalize)
-             and ( ((gNcAllowAggWin and NC_AllowAgg) = 0)
-                or (((pDef_^.funcFlags and SQLITE_FUNC_WINDOW) <> 0) and (pWin_ = nil))
-                or ((pWin_ <> nil) and ((gNcAllowAggWin and NC_AllowWin) = 0)) ) then
-          begin
-            if ((pDef_^.funcFlags and SQLITE_FUNC_WINDOW) <> 0) or (pWin_ <> nil) then
-              sqlite3ErrorMsg(pParse, sqlite3MPrintf(pParse^.db,
-                'misuse of window function %s()', [pE^.u.zToken]))
-            else
-              sqlite3ErrorMsg(pParse, sqlite3MPrintf(pParse^.db,
-                'misuse of aggregate function %s()', [pE^.u.zToken]));
-            sqlite3RecordErrorOffsetOfExpr(pParse^.db, pE);
-          end
-          else
-          { resolve.c:1280..1286 — FILTER may not be used with a non-aggregate
-            function.  Fires when is_agg=0 (pDef^.xFinalize nil) and the
-            parser attached a FILTER clause (EP_WinFunc set).  Required for
-            filter1-2.1: `SELECT upper(a) FILTER (WHERE a=1) FROM t1` must
-            error rather than silently dropping the FILTER and returning
-            all rows. }
-          if (not Assigned(pDef_^.xFinalize))
-             and ExprHasProperty(pE, EP_WinFunc) then
-          begin
-            sqlite3ErrorMsg(pParse, sqlite3MPrintf(pParse^.db,
-              'FILTER may not be used with non-aggregate %s()',
-              [pE^.u.zToken]));
-            sqlite3RecordErrorOffsetOfExpr(pParse^.db, pE);
-          end;
-          { resolve.c:1314..1325. Resolve the window in its SELECT's
-            name context, while enclosing WITH scopes are still visible.
-            WindowUpdate first copies a named window's expression lists.
-            Correlated subqueries can revisit a resolved window. }
-          if (pWin_ <> nil) and (pParse^.nErr = 0) then
-          begin
-            if pWin_^.pWFunc = nil then
-            begin
-              sqlite3WindowUpdate(pParse, p^.pWinDefn, pWin_, pDef_);
-              iCol := gNcAllowAggWin;
-              gNcAllowAggWin := gNcAllowAggWin and not NC_AllowWin;
-              if pParse^.nErr = 0 then ResolveExprList(pWin_^.pPartition);
-              if pParse^.nErr = 0 then ResolveExprList(pWin_^.pOrderBy);
-              gNcAllowAggWin := iCol;
-            end;
-            sqlite3WindowLink(p, pWin_);
-          end;
+          Inc(pE^.op2, 1 + pLookup^.nNestedSelect);
+          pLookup := pLookup^.pNext;
         end;
-        { divbug.14 (residual aggorderby-1.3) — resolve.c:1288..1290.  If
-          the resolved FuncDef is NOT an aggregate (xFinalize nil) and the
-          TK_FUNCTION node carries an attached ORDER BY (parser put it in
-          pLeft as a TK_ORDER node), raise
-            "ORDER BY may not be used with non-aggregate <name>()". }
-        if (pDef_ <> nil) and (not Assigned(pDef_^.xFinalize))
-           and (pE^.pLeft <> nil) then
+        if pLookup <> nil then
         begin
-          sqlite3ErrorMsg(pParse, sqlite3MPrintf(pParse^.db,
-            'ORDER BY may not be used with non-aggregate %s()',
-            [pE^.u.zToken]));
-          sqlite3RecordErrorOffsetOfExpr(pParse^.db, pE);
+          Inc(pE^.op2, pLookup^.nNestedSelect);
+          { resolve.c:1347..1353. ANYORDER has the same bit as
+            NC_OrderAgg but the opposite meaning. One order-sensitive
+            aggregate requires ordered input for its owning SELECT. }
+          pLookup^.ncFlags := pLookup^.ncFlags or NC_HasAgg
+            or i32((pDef_^.funcFlags xor SQLITE_FUNC_ANYORDER)
+                   and (SQLITE_FUNC_MINMAX or SQLITE_FUNC_ANYORDER));
         end;
       end;
     end;
   end;
 
-  procedure ResolveExprList(pList: PExprList);
+  { resolve.c:2191..2229 — keep the aggregate and window flags of each
+    expression separate, including aggregates bound here from within a
+    scalar subquery. }
+  function ResolveListExpr(pExpr: PExpr): i32;
+  const
+    aggFlags = NC_HasAgg or NC_MinMaxAgg or NC_HasWin or NC_OrderAgg;
+  var
+    savedHasAgg: i32;
+  begin
+    if pExpr = nil then Exit(WRC_Continue);
+    savedHasAgg := sSelectNC.ncFlags and aggFlags;
+    sSelectNC.ncFlags := sSelectNC.ncFlags and not aggFlags;
+    Result := ResolveExpr(pExpr);
+    ExprSetProperty(pExpr, u32(sSelectNC.ncFlags and (NC_HasAgg or NC_HasWin)));
+    sSelectNC.ncFlags := sSelectNC.ncFlags or savedHasAgg;
+  end;
+
+  procedure ResolveExprList(pList: PExprList; isFuncArg: i32);
   var
     items: PExprListItem;
-    i:     i32;
+    i, rc: i32;
   begin
     if pList = nil then Exit;
     items := ExprListItems(pList);
     for i := 0 to pList^.nExpr - 1 do
     begin
-      { Skip ORDER BY terms whose iOrderByCol was pre-tagged by the
-        alias / integer / structural-compare passes — sqlite3ResolveOrderGroupBy
-        will rewrite the term into a copy of the matching result-set
-        expression, so name-resolving the original (which may be a bare
-        alias not present in pSrcList) is unnecessary and would error
-        out.  Mirrors resolve.c:1798..1818 short-circuit. }
       if items[i].u.x.iOrderByCol <> 0 then Continue;
-      ResolveExpr(items[i].pExpr);
-      { Mirror resolve.c:1457 — `return pParse->nErr ? WRC_Abort : ...`.
-        Stop on first error so that subsequent siblings cannot overwrite
-        db^.errByteOffset and shift the CLI caret marker off the failing
-        token (e.g. the second `bit_count(0)` in
-        `SELECT bit_count(7), bit_count(0)`). }
-      if pParse^.nErr > 0 then Break;
+      rc := ResolveListExpr(items[i].pExpr);
+      { resolve.c:1105,1306,1361,1457 and walker.c:106..114 — function
+        arguments form a single walk. A resolved name or nested call
+        returns WRC_Prune and allows the next argument to be visited.
+        Separate result expressions always stop on the first error. }
+      if (pParse^.nErr <> 0) and ((isFuncArg = 0) or (rc <> WRC_Prune)) then Break;
     end;
   end;
 
@@ -13372,25 +13122,10 @@ var
     end;
   end;
 
-  { resolve.c:1797..1806 — alias-arm tagging for ORDER BY terms.  Walks
-    pOrderBy and, for each bare-TK_ID term, sets u.x.iOrderByCol when an
-    AS-name match is found in p^.pEList.  In C, GROUP BY skips this step
-    because lookupName's NC_UEList fallback handles it; the Pas port
-    invokes this for GROUP BY too because its simplified ResolveExpr
-    lacks the NC_UEList fallback.
-
-    9.4.divbug.87.063 — for GROUP BY (forGroupBy=True) we must still
-    honour C's resolve.c:1797 "skip alias arm" by NOT pre-tagging when
-    the bare TK_ID also matches a column in the FROM clause.  Ticket
-    [1c69be2dafc28] (resolver01-5.1): `SELECT count(*), substr(m,2,1)
-    AS m FROM t5 GROUP BY m` must group by input t5.m (3 distinct
-    values) rather than the alias substr(m,2,1) (2 distinct).  The
-    alias-tag path is kept as a fallback for the case where no input
-    column matches (resolver01-5.3 `GROUP BY mx`). }
-  function ColumnInFromClause(zName: PAnsiChar): Boolean; forward;
-  procedure ResolveAliasInHaving(pE: PExpr); forward;
-
-  procedure ResolveAliasOrderByCol(pList: PExprList; forGroupBy: Boolean);
+  { resolve.c:1797..1824 — only ORDER BY gives an alias priority over
+    input columns. Check positions before resolving names. A GROUP BY
+    alias can expand to an integer constant that is still a group key. }
+  procedure ResolveOrderGroupTerms(pList: PExprList; zType: PAnsiChar);
   var
     i, iCol: i32;
     items: PExprListItem;
@@ -13400,22 +13135,31 @@ var
     items := ExprListItems(pList);
     for i := 0 to pList^.nExpr - 1 do
     begin
-      { resolve.c:1818 — a result position belongs to the current SELECT.
-        Clear it before the alias, integer and expression passes. A window
-        rewrite moves GROUP BY to a subquery with a different result list. }
+      { A window rewrite can move GROUP BY to a different result list. }
       items[i].u.x.iOrderByCol := 0;
       pE2 := sqlite3ExprSkipCollateAndLikely(items[i].pExpr);
       if pE2 = nil then Continue;
-      if forGroupBy and (pE2^.op = TK_ID) and (pE2^.u.zToken <> nil)
-         and ColumnInFromClause(pE2^.u.zToken) then
+      if zType[0] <> 'G' then
+      begin
+        iCol := ResolveAsName(p^.pEList, pE2);
+        if iCol > 0 then
+        begin
+          items[i].u.x.iOrderByCol := u16(iCol);
+          Continue;
+        end;
+      end;
+      if sqlite3ExprIsInteger(pE2, @iCol, nil) <> 0 then
+      begin
+        if (iCol < 1) or (iCol > $FFFF) then
+        begin
+          resolveOutOfRangeError(pParse, zType, i + 1, p^.pEList^.nExpr, pE2);
+          Exit;
+        end;
+        items[i].u.x.iOrderByCol := u16(iCol);
         Continue;
-      iCol := ResolveAsName(p^.pEList, pE2);
-      if iCol > 0 then
-        items[i].u.x.iOrderByCol := u16(iCol)
-      else
-        { resolve.c:658..698 — expressions such as GROUP BY z+0 and
-          ORDER BY +z can contain aliases below the root. }
-        ResolveAliasInHaving(items[i].pExpr);
+      end;
+      ResolveListExpr(items[i].pExpr);
+      if pParse^.nErr <> 0 then Exit;
     end;
   end;
 
@@ -13449,43 +13193,6 @@ var
     end;
   end;
 
-  { resolve.c:1778 integer-arm — for any ORDER BY / GROUP BY term that is
-    an integer literal in [1, 0xffff], mark iOrderByCol so the subsequent
-    sqlite3ResolveOrderGroupBy call rewrites it into a copy of the iCol-th
-    result-set expression.  Without this, "ORDER BY 1" codes a literal
-    Integer 1 and the sort becomes a no-op. }
-  procedure ResolveIntegerOrderByCol(pList: PExprList; zType: PAnsiChar);
-  var
-    i, iCol: i32;
-    items: PExprListItem;
-    pE2: PExpr;
-    nResult: i32;
-  begin
-    if (pList = nil) or (p^.pEList = nil) then Exit;
-    items := ExprListItems(pList);
-    nResult := p^.pEList^.nExpr;
-    for i := 0 to pList^.nExpr - 1 do
-    begin
-      if items[i].u.x.iOrderByCol <> 0 then Continue;
-      pE2 := sqlite3ExprSkipCollateAndLikely(items[i].pExpr);
-      if pE2 = nil then Continue;
-      if sqlite3ExprIsInteger(pE2, @iCol, nil) <> 0 then
-      begin
-        { resolve.c:1812..1818 — integer ORDER BY/GROUP BY term out of the
-          1..0xffff window is an error.  Without this gate negative-integer
-          terms like `ORDER BY -1` silently produce empty iOrderByCol and
-          the term is left as a constant expression (select1-4.10.2 wants
-          the diagnostic). }
-        if (iCol < 1) or (iCol > $FFFF) then
-        begin
-          resolveOutOfRangeError(pParse, zType, i + 1, nResult, pE2);
-          Exit;
-        end;
-        items[i].u.x.iOrderByCol := u16(iCol);
-      end;
-    end;
-  end;
-
   { resolve.c:1589 — resolveCompoundOrderBy.  The ORDER BY clause of a
     compound SELECT hangs off the top-most select but its terms must be
     matched against the result-set of each element of the compound,
@@ -13508,8 +13215,6 @@ var
     pELItems: PExprListItem;
     i, j:     i32;
     iCol:     i32;
-    w: TWalker;
-    pOrderWith: PWith;
     pE, pDup, pNew: PExpr;
 
     { resolve.c:1514..1549,2160 — resolve a term in the candidate arm
@@ -13561,16 +13266,7 @@ var
     if pOrderBy = nil then Exit;
     if p^.pEList = nil then Exit;
     pItems := ExprListItems(pOrderBy);
-    { walker.c:141..151. The expansion walker also visits named WINDOW
-      definitions (window1-67.1). On abort its pop callbacks do not run. }
-    FillChar(w, SizeOf(w), 0);
-    w.pParse := pParse;
-    w.xExprCallback := @sqlite3ExprWalkNoop;
-    w.xSelectCallback := @checkOrderBySources;
-    w.xSelectCallback2 := @sqlite3SelectPopWith;
-    pOrderWith := pParse^.pWith;
-    sqlite3WalkExprList(@w, pOrderBy);
-    pParse^.pWith := pOrderWith;
+    checkExprListSources(pParse, pOrderBy);
     if pParse^.nErr <> 0 then Exit;
     { resolve.c:1606..1608 — clear the per-term done flag (fg.done, eBits bit 2
       = $04).  Under PARSE_MODE_RENAME iOrderByCol is left untouched, so done
@@ -13707,384 +13403,8 @@ var
       end;
   end;
 
-  { resolve.c:619..658 — a visible rowid takes precedence over an alias
-    just like a declared column. }
-  function ColumnInFromClause(zName: PAnsiChar): Boolean;
-  var
-    pMatch: PSrcItem;
-    iCol: i32;
-  begin
-    if (zName = nil) or (zName^ = #0) then Exit(False);
-    Result := ColumnInSrcList(p^.pSrc, zName, pMatch, iCol)
-           or ((sqlite3IsRowid(zName) <> 0) and SrcListHasVisibleRowid(p^.pSrc));
-  end;
-
-  { 9.4.divbug.70.c — ExprIsOrContainsAggregate is consulted by the alias
-    arm below when descending into the args of an aggregate function call
-    inside HAVING (resolve.c:670..683 aliased-aggregate misuse detection);
-    ResolveOuterName uses it for window1-43.x. }
-  function IsAggregateFunctionCall(pX: PExpr): Boolean;
-  var
-    pDef: PTFuncDef;
-    n:    i32;
-  begin
-    Result := False;
-    if pX = nil then Exit;
-    if (pX^.op <> TK_FUNCTION) or (pX^.u.zToken = nil) then Exit;
-    if not ExprUseXList(pX) then Exit;
-    if pX^.x.pList <> nil then n := pX^.x.pList^.nExpr else n := 0;
-    pDef := sqlite3FindFunction(pParse^.db, pX^.u.zToken, n,
-                                pParse^.db^.enc, 0);
-    if (pDef = nil) and (n <> 0) then
-      pDef := sqlite3FindFunction(pParse^.db, pX^.u.zToken, -1,
-                                  pParse^.db^.enc, 0);
-    Result := (pDef <> nil) and Assigned(pDef^.xFinalize);
-  end;
-
-  procedure ResolveAliasInHavingEx(pE: PExpr; inAgg: Boolean); forward;
-
-  procedure ResolveAliasInHavingList(pList: PExprList; inAgg: Boolean);
-  var
-    i:     i32;
-    items: PExprListItem;
-  begin
-    if pList = nil then Exit;
-    items := ExprListItems(pList);
-    for i := 0 to pList^.nExpr - 1 do
-      ResolveAliasInHavingEx(items[i].pExpr, inAgg);
-  end;
-
-  procedure ResolveAliasInHavingEx(pE: PExpr; inAgg: Boolean);
-  var
-    iCol:    i32;
-    items:   PExprListItem;
-    pOrig:   PExpr;
-    zAs:     PAnsiChar;
-    aggKind: i32;
-    childAgg: Boolean;
-  begin
-    if pE = nil then Exit;
-    if pE^.op = TK_DOT then Exit;
-    if (pE^.op = TK_ID)
-       and ((pE^.flags and EP_IntValue) = 0)
-       and (pE^.u.zToken <> nil) and (pE^.u.zToken^ <> #0) then
-    begin
-      if ColumnInFromClause(pE^.u.zToken) then Exit;
-      iCol := ResolveAsName(p^.pEList, pE);
-      if iCol > 0 then
-      begin
-        if inAgg then
-        begin
-          items := ExprListItems(p^.pEList);
-          pOrig := items[iCol - 1].pExpr;
-          zAs := items[iCol - 1].zEName;
-          aggKind := ExprIsOrContainsAggregate(pOrig);
-          if aggKind = 1 then
-          begin
-            sqlite3ErrorMsg(pParse,
-              PAnsiChar('misuse of aliased aggregate ' + AnsiString(zAs)));
-            Exit;
-          end;
-          if aggKind = 2 then
-          begin
-            sqlite3ErrorMsg(pParse,
-              PAnsiChar('misuse of aliased window function ' + AnsiString(zAs)));
-            Exit;
-          end;
-        end;
-        resolveAlias(pParse, p^.pEList, iCol - 1, pE, 0);
-      end;
-      Exit;
-    end;
-    ResolveAliasInHavingEx(pE^.pLeft, inAgg);
-    ResolveAliasInHavingEx(pE^.pRight, inAgg);
-    if not ExprHasProperty(pE, EP_TokenOnly or EP_Leaf) then
-    begin
-      if not ExprHasProperty(pE, EP_xIsSelect) then
-      begin
-        { 9.4.divbug.70.c — set inAgg when descending into the args of an
-          aggregate function call (resolve.c clears NC_AllowAgg in that
-          context, so aliased aggregates trip the misuse arm). }
-        childAgg := inAgg or IsAggregateFunctionCall(pE);
-        ResolveAliasInHavingList(pE^.x.pList, childAgg);
-      end;
-      { Subselects: skip — they have their own pEList scope; avoid
-        accidentally rebinding a correlated alias reference. }
-      if ExprHasProperty(pE, EP_WinFunc) and (pE^.y.pWin <> nil)
-         and (pE^.y.pWin^.pFilter <> nil) then
-        ResolveAliasInHavingEx(pE^.y.pWin^.pFilter, inAgg);
-    end;
-  end;
-
-  { resolve.c:658..698 — substitute resolved result aliases in HAVING
-    and in expressions inside GROUP BY and ORDER BY. }
-  procedure ResolveAliasInHaving(pE: PExpr);
-  begin
-    ResolveAliasInHavingEx(pE, False);
-  end;
-
-  { ResolveAliasInWhere — mirrors ResolveAliasInHaving for the
-    name-context that applies to WHERE.  resolve.c:1948..1989 resolves
-    WHERE with NC_AllowAgg still set (for an aggregate query) but
-    NC_AllowWin cleared (line 1954).  Per the alias arm at
-    resolve.c:674..683, an alias to an aggregate is therefore EXPANDED in
-    WHERE (resolveAlias) rather than rejected; the resulting aggregate
-    node carries no AggInfo so the codegen TK_AGG_FUNCTION misuse arm
-    (expr.c:5320) reports "misuse of aggregate: NAME()" (tkt3508-1.1).
-    An alias to a *window* function, by contrast, stays illegal because
-    NC_AllowWin==0 → "misuse of aliased window function" (resolve.c:681). }
-  procedure ResolveAliasInWhere(pE: PExpr); forward;
-
-  procedure ResolveAliasInWhereList(pList: PExprList);
-  var
-    i:     i32;
-    items: PExprListItem;
-  begin
-    if pList = nil then Exit;
-    items := ExprListItems(pList);
-    for i := 0 to pList^.nExpr - 1 do
-      ResolveAliasInWhere(items[i].pExpr);
-  end;
-
-  function ExprIsOrContainsAggregate(pX: PExpr): i32;
-    { Returns 1 if pX (or any descendant) is an aggregate function call,
-      2 if it contains a window function, else 0.  The Pas port has not
-      yet rewritten TK_FUNCTION to TK_AGG_FUNCTION at this point in the
-      resolution pipeline (markAggregateInExprList runs later), so the
-      check probes FuncDef^.xFinalize via sqlite3FindFunction. }
-  var
-    pDef: PTFuncDef;
-    db:   PTsqlite3;
-    n:    i32;
-    sub:  i32;
-    items: PExprListItem;
-    i:    i32;
-  begin
-    Result := 0;
-    if pX = nil then Exit;
-    if ExprHasProperty(pX, EP_WinFunc) then begin Result := 2; Exit; end;
-    if pX^.op = TK_AGG_FUNCTION then begin Result := 1; Exit; end;
-    if (pX^.op = TK_FUNCTION) and (pX^.u.zToken <> nil) then
-    begin
-      if ExprUseXList(pX) and (pX^.x.pList <> nil) then
-        n := pX^.x.pList^.nExpr
-      else
-        n := 0;
-      db := pParse^.db;
-      pDef := sqlite3FindFunction(db, pX^.u.zToken, n, db^.enc, 0);
-      if (pDef = nil) and (n <> 0) then
-        pDef := sqlite3FindFunction(db, pX^.u.zToken, -1, db^.enc, 0);
-      if (pDef <> nil) and Assigned(pDef^.xFinalize) then begin Result := 1; Exit; end;
-    end;
-    if not ExprHasProperty(pX, EP_TokenOnly or EP_Leaf) then
-    begin
-      sub := ExprIsOrContainsAggregate(pX^.pLeft);
-      if sub <> 0 then begin Result := sub; Exit; end;
-      sub := ExprIsOrContainsAggregate(pX^.pRight);
-      if sub <> 0 then begin Result := sub; Exit; end;
-      if not ExprHasProperty(pX, EP_xIsSelect) and (pX^.x.pList <> nil) then
-      begin
-        items := ExprListItems(pX^.x.pList);
-        for i := 0 to pX^.x.pList^.nExpr - 1 do
-        begin
-          sub := ExprIsOrContainsAggregate(items[i].pExpr);
-          if sub <> 0 then begin Result := sub; Exit; end;
-        end;
-      end;
-    end;
-  end;
-
-  procedure ResolveAliasInWhere(pE: PExpr);
-  var
-    iCol:    i32;
-    items:   PExprListItem;
-    pOrig:   PExpr;
-    zAs:     PAnsiChar;
-    aggKind: i32;
-  begin
-    if pE = nil then Exit;
-    if pE^.op = TK_DOT then Exit;
-    if (pE^.op = TK_ID)
-       and ((pE^.flags and EP_IntValue) = 0)
-       and (pE^.u.zToken <> nil) and (pE^.u.zToken^ <> #0) then
-    begin
-      if ColumnInFromClause(pE^.u.zToken) then Exit;
-      iCol := ResolveAsName(p^.pEList, pE);
-      if iCol > 0 then
-      begin
-        items := ExprListItems(p^.pEList);
-        pOrig := items[iCol - 1].pExpr;
-        zAs := items[iCol - 1].zEName;
-        aggKind := ExprIsOrContainsAggregate(pOrig);
-        { resolve.c:678..683 — NC_AllowWin is cleared for WHERE, so an
-          aliased *window* function is rejected here.  NC_AllowAgg is
-          still set, so an aliased aggregate is NOT rejected: fall through
-          to resolveAlias and let codegen's misuse-of-aggregate arm fire. }
-        if aggKind = 2 then
-        begin
-          sqlite3ErrorMsg(pParse,
-            PAnsiChar('misuse of aliased window function ' + AnsiString(zAs)));
-          Exit;
-        end;
-        resolveAlias(pParse, p^.pEList, iCol - 1, pE, 0);
-      end;
-      Exit;
-    end;
-    ResolveAliasInWhere(pE^.pLeft);
-    ResolveAliasInWhere(pE^.pRight);
-    if not ExprHasProperty(pE, EP_TokenOnly or EP_Leaf) then
-    begin
-      if not ExprHasProperty(pE, EP_xIsSelect) then
-        ResolveAliasInWhereList(pE^.x.pList);
-      if ExprHasProperty(pE, EP_WinFunc) and (pE^.y.pWin <> nil)
-         and (pE^.y.pWin^.pFilter <> nil) then
-        ResolveAliasInWhere(pE^.y.pWin^.pFilter);
-    end;
-  end;
-
-  { 9.4.divbug.70.c — port of resolve.c:1245..1265 misuse detection for
-    aggregates nested inside aggregate-function argument lists.  C clears
-    NC_AllowAgg before resolving an aggregate's args; the pas resolver
-    skips that, so we re-walk the resolved tree and complain if any
-    aggregate function call has another aggregate (or window) call inside
-    its argument list.  Mirrors the "misuse of aggregate function NAME()"
-    text emitted at resolve.c:1262. }
-  procedure CheckNestedAggInList(pList: PExprList); forward;
-
-  procedure CheckNestedAggInExpr(pX: PExpr; inAgg: Boolean);
-  var
-    childAgg: Boolean;
-    j:        i32;
-    items:    PExprListItem;
-  begin
-    if pX = nil then Exit;
-    if pParse^.nErr > 0 then Exit;
-    if (pX^.op = TK_AGG_FUNCTION) or IsAggregateFunctionCall(pX) then
-    begin
-      if inAgg and (pX^.u.zToken <> nil)
-         and ((pX^.flags and EP_IntValue) = 0) then
-      begin
-        sqlite3ErrorMsg(pParse, sqlite3MPrintf(pParse^.db,
-          'misuse of aggregate function %s()', [pX^.u.zToken]));
-        Exit;
-      end;
-      { resolve.c:1292..1300 — entering an aggregate's argument list clears
-        NC_AllowWin and, only when this is NOT a window function (pWin=0),
-        NC_AllowAgg.  A window function (sum(...) OVER ()) keeps NC_AllowAgg
-        set for its args, so aggregates ARE legal inside a window function's
-        arguments (window4-11.5/11.7/11.8: `sum(min(t)) OVER ()`).  This
-        checker only flags nested AGGREGATES, so a window-function node must
-        leave the inAgg restriction unchanged rather than asserting it. }
-      if ((pX^.flags and EP_WinFunc) <> 0) and (pX^.y.pWin <> nil)
-         and (pX^.y.pWin^.eFrmType <> TK_FILTER) then
-        childAgg := inAgg
-      else
-        childAgg := True;
-    end
-    else
-      childAgg := inAgg;
-    if not ExprHasProperty(pX, EP_TokenOnly or EP_Leaf) then
-    begin
-      CheckNestedAggInExpr(pX^.pLeft,  childAgg);
-      CheckNestedAggInExpr(pX^.pRight, childAgg);
-      if not ExprHasProperty(pX, EP_xIsSelect) and (pX^.x.pList <> nil) then
-      begin
-        items := ExprListItems(pX^.x.pList);
-        for j := 0 to pX^.x.pList^.nExpr - 1 do
-          CheckNestedAggInExpr(items[j].pExpr, childAgg);
-      end;
-    end;
-  end;
-
-  procedure CheckNestedAggInList(pList: PExprList);
-  var
-    i:     i32;
-    items: PExprListItem;
-  begin
-    if pList = nil then Exit;
-    items := ExprListItems(pList);
-    for i := 0 to pList^.nExpr - 1 do
-    begin
-      if pParse^.nErr > 0 then Exit;
-      CheckNestedAggInExpr(items[i].pExpr, False);
-    end;
-  end;
-
-  { MarkOrRejectAggInWhere — post-resolution pass over the WHERE clause
-    that mirrors resolve.c:1112..1266 for an aggregate-function TK_FUNCTION
-    node encountered while resolving WHERE.
-
-    resolve.c resolves WHERE with NC_AllowAgg set iff the query is an
-    aggregate (pGroupBy || NC_HasAgg, resolve.c:1961..1967).  When it is
-    set, an aggregate-function call is rewritten to TK_AGG_FUNCTION with no
-    AggInfo (WHERE aggregates are never analysed) → codegen's misuse arm
-    (expr.c:5320) emits "misuse of aggregate: NAME()" (tkt1514-1.1).  When
-    NC_AllowAgg is *not* set (non-aggregate query), resolve.c:1245..1257
-    emits "misuse of aggregate function NAME()" up front.
-
-    The pas resolver lacks NC_AllowAgg tracking and does not rewrite scalar
-    TK_FUNCTION calls to TK_AGG_FUNCTION (markAggregate runs only over the
-    result set / HAVING / ORDER BY of an aggregate query), so without this
-    a WHERE aggregate stayed TK_FUNCTION and codegen hit the unknown-function
-    arm (expr.c:5363) → "unknown function: NAME()". }
-  procedure MarkOrRejectAggInWhere(pX: PExpr; allowAgg: Boolean);
-  var
-    pDef:  PTFuncDef;
-    n:     i32;
-    items: PExprListItem;
-    j:     i32;
-  begin
-    if pX = nil then Exit;
-    if pParse^.nErr > 0 then Exit;
-    if (pX^.op = TK_FUNCTION) and (pX^.u.zToken <> nil) then
-    begin
-      if ExprUseXList(pX) and (pX^.x.pList <> nil) then
-        n := pX^.x.pList^.nExpr
-      else
-        n := 0;
-      pDef := sqlite3FindFunction(pParse^.db, pX^.u.zToken, n,
-                                  pParse^.db^.enc, 0);
-      if (pDef = nil) and (n <> 0) then
-        pDef := sqlite3FindFunction(pParse^.db, pX^.u.zToken, -1,
-                                    pParse^.db^.enc, 0);
-      if (pDef <> nil) and Assigned(pDef^.xFinalize) then
-      begin
-        if allowAgg then
-        begin
-          { resolve.c:1330-style rewrite: leave pAggInfo NULL so codegen's
-            TK_AGG_FUNCTION misuse arm fires. }
-          pX^.op  := TK_AGG_FUNCTION;
-          pX^.op2 := 0;
-        end
-        else if (pX^.flags and EP_IntValue) = 0 then
-        begin
-          { resolve.c:1256/1262 — "misuse of aggregate function NAME()". }
-          sqlite3ErrorMsg(pParse, sqlite3MPrintf(pParse^.db,
-            'misuse of aggregate function %s()', [pX^.u.zToken]));
-          sqlite3RecordErrorOffsetOfExpr(pParse^.db, pX);
-          Exit;
-        end;
-      end;
-    end;
-    if not ExprHasProperty(pX, EP_TokenOnly or EP_Leaf) then
-    begin
-      MarkOrRejectAggInWhere(pX^.pLeft,  allowAgg);
-      MarkOrRejectAggInWhere(pX^.pRight, allowAgg);
-      if not ExprHasProperty(pX, EP_xIsSelect) and (pX^.x.pList <> nil) then
-      begin
-        items := ExprListItems(pX^.x.pList);
-        for j := 0 to pX^.x.pList^.nExpr - 1 do
-        begin
-          if pParse^.nErr > 0 then Exit;
-          MarkOrRejectAggInWhere(items[j].pExpr, allowAgg);
-        end;
-      end;
-    end;
-  end;
-
 var
   pTopSel:    PSelect;
-  bDmlAgg:    Boolean;
   pSavedWith: PWith;
   isCompound: Boolean;
   deferOB:    Boolean;
@@ -14092,21 +13412,11 @@ var
   i_:         i32;          { 9.4.divbug.30 — ORDER BY alias walk index }
   items_:     PExprListItem; { 9.4.divbug.30 — ORDER BY alias walk items }
   pWinDef:    PWindow;       { altertab3-1.x — IN_RENAME_OBJECT window-def resolve }
-  savedNcAllowAggWin: i32;   { filter1-2.2/2.3 — save/restore for nested calls
-                               on the unit-level gNcAllowAggWin (resolve.c:1948
-                               re-inits sNC.ncFlags per Select; we save/restore
-                               around each top-level invocation so recursive
-                               sub-SELECT resolution is isolated). }
   sNCLimit:   TNameContext;  { resolve.c:1885 — empty NameContext for LIMIT/OFFSET }
 begin
   if (pParse = nil) or (p = nil) then Exit;
   if pParse^.db^.mallocFailed <> 0 then Exit;
-  { resolve.c:1948 sNC.ncFlags = NC_AllowAgg|NC_AllowWin; both flags default
-    set at top-level SELECT resolution.  Cleared in C when descending into an
-    aggregate function's FILTER subtree (resolve.c:1297 with !pWin). }
   pInnerNC := nil;
-  savedNcAllowAggWin := gNcAllowAggWin;
-  gNcAllowAggWin := NC_AllowAgg or NC_AllowWin;
   { In C, selectExpander visits expression subqueries before the WITH
     stack is popped. This resolver expands them lazily in ResolveExpr.
     Reuse the chain linked by sqlite3SelectExpand for that traversal. }
@@ -14133,22 +13443,17 @@ begin
   sSelectNC.pSrcList := p^.pSrc;
   sSelectNC.pWinSelect := p;
   sSelectNC.pNext := pOuterNC;
+  sSelectNC.ncFlags := NC_AllowAgg or NC_AllowWin;
   ResolveExprList(p^.pEList);
-  { resolve.c:1953..1966 — only promote the SELECT for an outer-bound
-    aggregate found while resolving its result list. Later clauses can
-    also set NC_HasAgg without changing the number of result rows. }
-  if (sSelectNC.ncFlags and NC_HasAgg) <> 0 then
-    p^.selFlags := p^.selFlags or SF_Aggregate;
+  sSelectNC.ncFlags := sSelectNC.ncFlags and not NC_AllowWin;
+  { resolve.c:1953..1966 — check NC_HasAgg after the result list,
+    including any subqueries that bind an aggregate to this SELECT.
+    Later clauses cannot change the number of result rows. }
+  if (p^.pGroupBy <> nil) or ((sSelectNC.ncFlags and NC_HasAgg) <> 0) then
+    p^.selFlags := p^.selFlags or SF_Aggregate
+      or u32(sSelectNC.ncFlags and (NC_MinMaxAgg or NC_OrderAgg));
   sSelectNC.uNC.pEList := p^.pEList;
   sSelectNC.ncFlags := sSelectNC.ncFlags or NC_UEList;
-  { 9.4.divbug.70.c — port of resolve.c:1261..1265 nested-aggregate detection.
-    `SELECT SUM(min(f1))…` clears NC_AllowAgg when descending into SUM's args;
-    if min is then detected as aggregate, resolve.c emits
-    "misuse of aggregate function NAME()".  The pas resolver does not track
-    NC_AllowAgg, so re-scan pEList / pHaving / pOrderBy here for any aggregate
-    function call that contains a nested aggregate in its argument list. }
-  if pParse^.nErr = 0 then
-    CheckNestedAggInList(p^.pEList);
   { resolve.c:1956..1985. Decide before resolving HAVING, WHERE or ORDER BY.
     An aggregate only in one of these clauses cannot qualify the SELECT. }
   if pParse^.nErr <> 0 then Break;
@@ -14188,16 +13493,14 @@ begin
     (see also the analogous walker pas-port at codegen.pas:9736). }
   if p^.pSrc <> nil then
     ResolveTabFuncArgs(p^.pSrc);
-  { resolve.c:1987..1989 — NC_UEList is in effect when resolving WHERE,
-    so a bare TK_ID that does not match a FROM column may bind to a
-    result-set alias.  This port lacks the NC_UEList fallback in its
-    simplified ResolveExpr; reuse the HAVING alias-rewriter, which walks
-    the tree pre-resolution and swaps any alias-matching TK_ID for the
-    underlying pEList expression. }
-  if p^.pWhere <> nil then
-    ResolveAliasInWhere(p^.pWhere);
   if pParse^.nErr = 0 then
-    ResolveExpr    (p^.pWhere);
+  begin
+    { resolve.c:1961..1966,1987..1989 — only aggregate queries allow
+      aggregate calls in WHERE through name resolution. }
+    if not isAgg then sSelectNC.ncFlags := sSelectNC.ncFlags and not NC_AllowAgg;
+    ResolveExpr(p^.pWhere);
+    sSelectNC.ncFlags := sSelectNC.ncFlags or NC_AllowAgg;
+  end;
   { resolve.c:1022..1062 / 1987 — apply NOT NULL strength reduction to
     pWhere now that columns are bound (so sqlite3ExprCanBeNull can consult
     aCol[i].notNull).  In C this runs inline in resolveExprStep gated by
@@ -14206,54 +13509,30 @@ begin
     `0==1` constant-folds to FALSE during planning). }
   if (pParse^.nErr = 0) and (p^.pWhere <> nil) then
     ApplyNotNullStrengthReductionWhere(pParse, p^.pWhere);
-  { resolve.c:1954/1248..1257 — WHERE is resolved with NC_AllowWin cleared, so
-    a window-function call here is "misuse of window function NAME()".  Check
-    before the aggregate-misuse pass so the window wording wins (a window func
-    is also an aggregate, but C's pWin!=0 selects zType="window").
-    window1-3.1. }
+  { resolve.c:1954/1248..1257 — WHERE also disallows window functions
+    in aggregate queries (window1-3.1). }
   if (pParse^.nErr = 0) and (p^.pWhere <> nil) then
     reportWindowMisuse(pParse, p^.pWhere);
-  { resolve.c:1112..1266 — an aggregate-function call resolved in WHERE is
-    illegal.  In an aggregate query (NC_AllowAgg set) rewrite it to
-    TK_AGG_FUNCTION so codegen emits "misuse of aggregate: NAME()"
-    (tkt1514-1.1 / tkt3508-1.1); in a non-aggregate query emit
-    "misuse of aggregate function NAME()" directly (select1-2.x). }
-  if (pParse^.nErr = 0) and (p^.pWhere <> nil) then
-    MarkOrRejectAggInWhere(p^.pWhere, isAgg);
   { 9.4.divbug.72 — vector-size consistency check on the WHERE clause.
     Mirrors resolve.c:1420..1453's per-step comparison/BETWEEN check that
     Pas's lean ResolveExpr lacks; without it `WHERE (b,b) <= 1` slips
     through resolution and SIGSEGVs in whereRangeVectorLen. }
   if (pParse^.nErr = 0) and (p^.pWhere <> nil) then
     checkRowValueMisuse(pParse, p^.pWhere);
-  { Pas-port deviation from resolve.c:1797 (which skips alias-tagging for
-    GROUP BY because lookupName's NC_UEList fallback handles it during
-    sqlite3ResolveExprNames).  This port lacks the NC_UEList fallback in
-    its simplified ResolveExpr, so a bare TK_ID alias in GROUP BY would
-    otherwise hit "no such column: <alias>".  Pre-tag aliases via the
-    same iOrderByCol mechanism used for ORDER BY; sqlite3ResolveOrderGroupBy
-    below rewrites the term into a copy of the matching result-set expr. }
-  if p^.pGroupBy <> nil then
-    ResolveAliasOrderByCol(p^.pGroupBy, True);
   { resolve.c:1954/2049/1248..1257 — GROUP BY is resolved with NC_AllowWin
     cleared; a window-function term is "misuse of window function NAME()".
     window1-3.2. }
   if (pParse^.nErr = 0) and (p^.pGroupBy <> nil) then
     reportWindowMisuseList(pParse, p^.pGroupBy);
   if pParse^.nErr = 0 then
-    ResolveExprList(p^.pGroupBy);
+    ResolveOrderGroupTerms(p^.pGroupBy, 'GROUP');
   { resolve.c:1954/1248..1257 — HAVING is resolved with NC_AllowWin cleared;
     a window-function call is "misuse of window function NAME()".
     window1-3.3. }
   if (pParse^.nErr = 0) and (p^.pHaving <> nil) then
     reportWindowMisuse(pParse, p^.pHaving);
-  if (pParse^.nErr = 0) and (p^.pHaving <> nil) then
-    ResolveAliasInHaving(p^.pHaving);
-  { 9.4.divbug.70.c — skip ResolveExpr when ResolveAliasInHaving already
-    raised "misuse of aliased aggregate <m>", otherwise a stale TK_ID
-    left in place would trigger "no such column: m" and overwrite it. }
-  if pParse^.nErr = 0 then
-    ResolveExpr    (p^.pHaving);
+  if pParse^.nErr = 0 then ResolveExpr(p^.pHaving);
+  sSelectNC.ncFlags := sSelectNC.ncFlags or NC_AllowWin;
 
   { resolve.c:2040..2045 — the ORDER BY clause is resolved only AFTER the
     result set (resolve.c:1953).  In C, if result-set resolution detects an
@@ -14265,10 +13544,7 @@ begin
     ORDER BY f2 overwrote it).  Gate the whole ORDER BY resolution on
     nErr=0 so the FIRST-resolved error (the result set) is preserved. }
   if (p^.pOrderBy <> nil) and (not deferOB) and (pParse^.nErr = 0) then
-    ResolveAliasOrderByCol(p^.pOrderBy, False);
-
-  if (not deferOB) and (pParse^.nErr = 0) then
-    ResolveExprList(p^.pOrderBy);
+    ResolveOrderGroupTerms(p^.pOrderBy, 'ORDER');
 
   { 9.4.divbug.1 — for a non-aggregate query, tag aggregate-function
     calls in ORDER BY as TK_AGG_FUNCTION (resolve.c:1330).  Their
@@ -14280,13 +13556,10 @@ begin
      and (not isAgg) then
     markAggregateInExprList(pParse, p^.pOrderBy);
 
-  { Integer-arm tagging + structural-compare match + alias rewrite for
-    ORDER BY / GROUP BY (resolve.c:1793..1834).  The structural-compare
-    pass runs after the integer arm so an explicit positional reference
-    is not overridden by a coincidental structural match. }
+  { resolve.c:1820..1834 — compare resolved expressions only for terms
+    without an explicit position or ORDER BY alias. }
   if (p^.pOrderBy <> nil) and (not deferOB) and (pParse^.nErr = 0) then
   begin
-    ResolveIntegerOrderByCol(p^.pOrderBy, 'ORDER');
     ResolveStructuralOrderByCol(p^.pOrderBy);
     sqlite3ResolveOrderGroupBy(pParse, p, p^.pOrderBy, 'ORDER');
   end;
@@ -14298,26 +13571,18 @@ begin
     u.x.iOrderByCol set, which is what multiSelectOrderBy consumes. }
   if isCompound and (p^.pPrior = nil) and (pTopSel^.pOrderBy <> nil) then
     ResolveCompoundOrderBy(pTopSel);
-  if p^.pGroupBy <> nil then
+  if (p^.pGroupBy <> nil) and (pParse^.nErr = 0) then
   begin
-    ResolveIntegerOrderByCol(p^.pGroupBy, 'GROUP');
     ResolveStructuralOrderByCol(p^.pGroupBy);
     sqlite3ResolveOrderGroupBy(pParse, p, p^.pGroupBy, 'GROUP');
-    { resolve.c:2051..2066 — after resolving the GROUP BY clause, make sure
-      it does not contain aggregate functions.  An ordinal GROUP BY term that
-      points at an aggregate result-set column (e.g. `GROUP BY 2` over
-      `SELECT id, max(v) ...`) is rewritten by sqlite3ResolveOrderGroupBy into
-      an alias copy of that result-set expression, which carries the aggregate
-      call; C detects this via EP_Agg and rejects it here.  This port does not
-      stamp EP_Agg on the top expression the way C does, so reuse
-      ExprIsOrContainsAggregate (the port's aggregate detector) instead.
-      C returns WRC_Abort; we set the error and break out of the per-arm loop. }
+    { resolve.c:2051..2066 — a GROUP BY term may now be a copy of
+      a result expression. Check the aggregate flag after substitution. }
     if pParse^.nErr = 0 then
     begin
       items_ := ExprListItems(p^.pGroupBy);
       for i_ := 0 to p^.pGroupBy^.nExpr - 1 do
       begin
-        if ExprIsOrContainsAggregate(items_[i_].pExpr) = 1 then
+        if ExprHasProperty(items_[i_].pExpr, EP_Agg) then
         begin
           sqlite3ErrorMsg(pParse,
             'aggregate functions are not allowed in the GROUP BY clause');
@@ -14406,23 +13671,7 @@ begin
   p := p^.pPrior;
   end;
   p := pTopSel;
-  { resolve.c:1337..1352 — a subquery aggregate that references only
-    the target row belongs to the enclosing DML context. Assign its
-    depth as for a SELECT. DML has no aggregate accumulator, so the
-    TK_AGG_FUNCTION check in sqlite3ExprCodeTarget reports misuse. }
-  if (pParse^.nErr = 0) and (pOuterNC <> nil)
-     and (pOuterNC^.pWinSelect = nil) and (pOuterNC^.pSrcList <> nil)
-     and (pOuterNC^.pSrcList^.nSrc > 0) then
-  begin
-    bDmlAgg := False;
-    FindNestedAggDeep(p, pOuterNC^.pSrcList, 1, [], 0, bDmlAgg);
-  end;
   pParse^.pWith := pSavedWith;
-  { filter1-2.2/2.3 — restore the unit-level NC_AllowAgg/NC_AllowWin tracker
-    so that an outer (caller's) sqlite3ResolveSelectNames invocation sees
-    its own previously-saved flag state.  The local 'savedNcAllowAggWin' was
-    snapshotted at the head of begin (before we set it to the default). }
-  gNcAllowAggWin := savedNcAllowAggWin;
 end;
 
 { resolve.c:1226..1231 — DDL self-reference trusted-schema enforcement.
@@ -15242,30 +14491,6 @@ begin
   Result := 0;
 end;
 
-{ compoundFlatten17abe — return 1 when every arm of compound subquery p
-  satisfies flatten restrictions (17a) all compound operators are UNION ALL,
-  (17b) no arm is DISTINCT or aggregate, and (17e) no arm has a window
-  function (select.c:4197..4205 / codegen.pas:16802..16805).  Used by the
-  push-down gate to predict whether the late single-source flatten will be
-  able to absorb a compound FROM-subquery.  A UNION/INTERSECT/EXCEPT (i.e.
-  non-UNION-ALL) compound is NOT flattenable, so push-down must still run. }
-function compoundFlatten17abe(p: PSelect): i32;
-var
-  pSub1: PSelect;
-begin
-  pSub1 := p;
-  while pSub1 <> nil do
-  begin
-    if ((pSub1^.selFlags and (SF_Distinct or SF_Aggregate)) <> 0)  { (17b) }
-       or ((pSub1^.pPrior <> nil) and (pSub1^.op <> TK_ALL))       { (17a) }
-       or (pSub1^.pWin <> nil)                                     { (17e) }
-    then
-    begin Result := 0; Exit; end;
-    pSub1 := pSub1^.pPrior;
-  end;
-  Result := 1;
-end;
-
 { Recover an unlinked window for the push-down restrictions. }
 function selectEListHasWinFunc(pList: PExprList): Boolean;
 
@@ -15870,13 +15095,15 @@ begin
   pParent := p;
   while pParent <> nil do
   begin
+    { select.c:4574,4595..4599,4617. Only enlarging a FROM list
+      changes pSubitem. Rebinding it on every UNION ALL arm would
+      also impose the outer CROSS JOIN on earlier single-source arms. }
+    jointype := pSubitem^.fg.jointype;
     Assert(pSub <> nil);
     pSubSrc := pSub^.pSrc;
     nSubSrc := pSubSrc^.nSrc;
     pSrc := pParent^.pSrc;
     pSrcItems := SrcListItems(pSrc);
-    pSubitem := @pSrcItems[iFrom];
-    jointype := pSubitem^.fg.jointype;
 
     if nSubSrc > 1 then
     begin
@@ -15974,15 +15201,8 @@ begin
   Result := 1;
 end;
 
-{ existsToJoinSelectIsAggregate — top-level analog of the nested
-  SelectIsAggregate helper, usable from the top-level existsToJoin.
-  C sets SF_Aggregate on a SELECT at resolve time (resolve.c:1964 when
-  pGroupBy or NC_HasAgg). This port defers marking direct aggregate
-  calls until code generation. So at existsToJoin time the inner
-  `SELECT count(*)` subquery has selFlags & SF_Aggregate == 0 and the C
-  guard `(pSub->selFlags & SF_Aggregate)==0` (select.c:7341) would wrongly
-  pass.  This mirrors the SF_Aggregate intent by checking for a GROUP BY
-  or any aggregate function call in the result set / HAVING. }
+{ Check the aggregate scope of an EXISTS subquery before rewriting it
+  as a join (select.c:7341). }
 function existsToJoinExprHasAgg(pParse: PParse; pX: PExpr): Boolean;
 var
   pDef: PTFuncDef;
@@ -18366,7 +17586,9 @@ end;
 
 function sqlite3WhereIsOrdered(pWInfo: PWhereInfo): i32;
 begin
+  { where.c:75. A negative value denotes unknown ordering. }
   Result := pWInfo^.nOBSat;
+  if Result < 0 then Result := 0;
 end;
 
 function sqlite3WhereIsSorted(pWInfo: PWhereInfo): i32;
@@ -18930,8 +18152,8 @@ end;
 
     H1 — generic predicate: nOut -= 1 (≈93.75%) per leftover term unless the
          application supplied an explicit truthProb via likelihood().
-    H2 — `x==EXPR`: cap iReduce at 10 (boolean / -1/0/1 literal) or 20 (other
-         constant); flag the term TERM_HEURTRUTH so it is not double-counted.
+    H2 — `x==EXPR`: reduce the output cap by 10 (-1/0/1 literal) or 20
+         (otherwise). TERM_HEURTRUTH records the estimate for STAT4.
     H3 — LIKE/GLOB/MATCH/REGEXP: subtract 2*pattern-length LogEst points.
          estLikePatternLength walks the pattern once and remembers the longest
          literal run between wildcards; longer literals → tighter selectivity.
@@ -18939,9 +18161,8 @@ end;
   No interaction with codegen — purely the planner's nOut book-keeping ahead of
   whereLoopAddBtreeIndex (step 11g.2.d-iii) and wherePathSolver (step 11g.2.d-x).
 
-  TERM_HIGHTRUTH is compiled out (the project does not enable
-  SQLITE_ENABLE_STAT4) so the `tag-20200224-1` guard collapses to a no-op —
-  matching upstream behaviour for non-STAT4 builds.
+  Apply H2 to every candidate scan unless STAT4 has marked the term
+  TERM_HIGHTRUTH (where.c:3504..3525).
   =========================================================================== }
 
 { where.c:700.  N≤10 → 0; otherwise sqlite3LogEst(N) - 33 (== logest(N/10)). }
@@ -19095,7 +18316,7 @@ begin
         pLoop^.nOut := i16(pLoop^.nOut - 1);             { H1: -1 LogEst }
 
         if ((pTerm^.eOperator and (WO_EQ or WO_IS)) <> 0)
-          and ((pTerm^.wtFlags and TERM_HEURTRUTH) = 0) { TERM_HIGHTRUTH=0 here }
+          and ((pTerm^.wtFlags and TERM_HIGHTRUTH) = 0) { tag-20200224-1 }
         then begin
           pRight := pOpExpr^.pRight;
           k := 0;
@@ -24414,11 +23635,10 @@ end;
         the index covers every column the query needs); cost = LogEst(15) = 39.
   Returns 1 on hit (populates pBuilder^.pNew and pWInfo^.a[0]), 0 on miss.
 
-  Today this function returns 0 for every corpus shape because exprAnalyze
-  (whereexpr.c:1122) is still stubbed — until terms get populated eOperator /
-  leftCursor / u.x.leftColumn / prereqRight, the inner whereScanInit walk
-  finds nothing.  The function lands now so 11g.2.c can wire it in
-  immediately after exprAnalyze starts populating WhereTerm fields.
+  For DISTINCT, keep exactly these two WHERE_ONEROW cases.
+  The Pascal-only rowid IN and range shortcuts can visit multiple rows.
+  Leave those to wherePathSolver for duplicate handling, scan order and
+  the DISTINCT row estimate (where.c:6185..6203,7079..7121).
 
   Helpers consumed:
     * whereScanInit / whereScanNext (already ported, see banner above)
@@ -24467,7 +23687,7 @@ begin
     { TUNING: cost of a rowid lookup is 10 → sqlite3LogEst(10) = 33. }
     pLoop^.rRun := 33;
   end
-  else
+  else if (pWInfo^.wctrlFlags and WHERE_WANT_DISTINCT) = 0 then
   begin
     { Phase 6.9-bis 11g.2.f sub-progress 20 — WO_IN arm: rowid IN
       literal-list scan plan.  The C planner places the IPK-IN scan plan
@@ -24568,6 +23788,10 @@ begin
     shortcut so simple `WHERE rowid>?` cases don't pay the planner cost. }
   if pLoop^.wsFlags = 0 then
   begin
+    { ORDER BY still determines which duplicate survives when
+      SQLITE_DistinctOpt is disabled and WHERE_WANT_DISTINCT is clear. }
+    if (pWInfo^.pOrderBy <> nil)
+       or ((pWInfo^.wctrlFlags and WHERE_WANT_DISTINCT) <> 0) then Exit(0);
     { 9.4.divbug.87.029 (indexA-1.2) — defer to the cost-based planner
       whenever pTab has ANY index, partial or not.  A partial index whose
       WHERE clause is implied by the query's WHERE terms is a valid (and
@@ -24651,22 +23875,15 @@ begin
     pLoop^.maskSelf := 1; { sqlite3WhereGetMask(&pWInfo^.sMaskSet, iCur) }
     whereInfoLevels(pWInfo)[0].iTabCur := iCur;
     pWInfo^.nRowOut := pLoop^.nOut;
-    { where.c whereShortCut sets nOBSat = pOrderBy->nExpr unconditionally
-      because every plan it produces is WHERE_ONEROW (IPK-EQ / IN /
-      unique-index-EQ): a one-row result trivially satisfies any ORDER BY.
-      The Pascal port additionally folds an IPK *range* scan into this
-      shortcut (a stand-in for the full whereLoopAddBtree path); a range
-      scan visits many rows, so its b-tree traversal order only satisfies
-      ORDER BY rowid — never ORDER BY on an arbitrary column.  Claiming
-      nOBSat = nExpr there made select.c skip the sorter and emit rows in
-      raw rowid order (9.4.divbug.13).  Restrict the nOBSat=nExpr claim to
-      genuine ONEROW plans; range plans leave nOBSat at its zeroed default
-      so select.c installs the sorter. }
-    if (pWInfo^.pOrderBy <> nil)
-       and ((pLoop^.wsFlags and WHERE_ONEROW) <> 0) then
-      pWInfo^.nOBSat := i8(pWInfo^.pOrderBy^.nExpr);
-    if (pWInfo^.wctrlFlags and WHERE_WANT_DISTINCT) <> 0 then
-      pWInfo^.eDistinct := WHERE_DISTINCT_UNIQUE;
+    { where.c:6424..6427 — only a one-row lookup trivially satisfies
+      both ORDER BY and DISTINCT (9.4.divbug.13, 9.4.8.f.3.r). }
+    if (pLoop^.wsFlags and WHERE_ONEROW) <> 0 then
+    begin
+      if pWInfo^.pOrderBy <> nil then
+        pWInfo^.nOBSat := i8(pWInfo^.pOrderBy^.nExpr);
+      if (pWInfo^.wctrlFlags and WHERE_WANT_DISTINCT) <> 0 then
+        pWInfo^.eDistinct := WHERE_DISTINCT_UNIQUE;
+    end;
     if scan.iEquiv > 1 then
       pLoop^.wsFlags := pLoop^.wsFlags or WHERE_TRANSCONS;
     {$IFDEF SQLITE_DEBUG}
@@ -25352,8 +24569,7 @@ procedure explainConstantRow(pParse: PParse; p: PSelect);
 var
   v: PVdbe;
 begin
-  if (p = nil) or ((p^.selFlags and SF_MultiValue) <> 0)
-     or (pParse^.nMultiValueSuppress <> 0) then Exit;
+  if (p = nil) or ((p^.selFlags and SF_MultiValue) <> 0) then Exit;
   v := sqlite3GetVdbe(pParse);
   if v = nil then Exit;
   sqlite3VdbeAddOp4(v, OP_Explain, sqlite3VdbeCurrentAddr(v),
@@ -25417,6 +24633,22 @@ var
   fScWantOneRow: Boolean;        { in7-1.1.3 — restore WHERE_ONEROW on chosen loop }
   pLoopChosen: PWhereLoop;       { in7-1.1.3 — level-0 chosen WhereLoop }
   addrExplainScan: i32;          { Phase 8.2.1 — scanstatus wiring }
+
+  { where.c:7439..7452.  Call the fill subroutine only when execution
+    reaches this loop, before building any index or reading the cursor.
+    The single-table shortcut and the full planner share this step. }
+  procedure CodeMaterialization(pSource: PSrcItem);
+  var
+    addrOnce: i32;
+  begin
+    if (pSource^.fg.fgBits and SRCITEM_FG_IS_MATERIALIZED) = 0 then Exit;
+    addrOnce := 0;
+    if (pSource^.fg.fgBits and SRCITEM_FG_IS_CORRELATED) = 0 then
+      addrOnce := sqlite3VdbeAddOp0(v, OP_Once);
+    sqlite3VdbeAddOp2(v, OP_Gosub, pSource^.u4.pSubq^.regReturn,
+                      pSource^.u4.pSubq^.addrFillSub);
+    if addrOnce <> 0 then sqlite3VdbeJumpHere(v, addrOnce);
+  end;
 
   { Phase 6.9-bis 11g.2.f sub-progress 21 — hoist nested helper.
     Walks every base WHERE term whose root is a TK_IN with a literal-list
@@ -26246,6 +25478,7 @@ begin
       end;
       pLevel  := @whereInfoLevels(pWInfo)[ii];
       pLoop   := pLevel^.pWLoop;
+      CodeMaterialization(@SrcListItems(pTabList)[pLevel^.iFrom]);
       { where.c:7454..7463 — build automatic index or Bloom filter if needed.
         wsFlags is read from the loop BEFORE constructAutomaticIndex modifies it. }
       if (pLoop^.wsFlags and (WHERE_AUTO_INDEX or WHERE_BLOOMFILTER)) <> 0 then
@@ -26391,6 +25624,8 @@ begin
     end;
     sqlite3VdbeChangeP5(v, 0);
   end;
+
+  CodeMaterialization(pTabItem);
 
   { Phase 6.9-bis 11g.2.f sub-progress 20 — pre-allocate the rowid-seek
     register for IPK-IN scan plans, BEFORE the pre-loop IN-RHS hoist
@@ -27280,7 +26515,6 @@ begin
       end;
       ljNullRowFixup(pPrs, v, pWInfo, pLevel);
     end;
-    sqlite3VdbeResolveLabel(v, pWInfo^.iBreak);
 
     { where.c:7732..7748 — RIGHT JOIN unmatched-rows pass.  After all
       level-bodies are closed, walk forward and emit
@@ -27297,6 +26531,9 @@ begin
           sqlite3WhereRightJoinLoop(pWInfo, i, pLevel);
       end;
     end;
+    { where.c:7892 — LIMIT and constant-false WHERE terms must skip
+      every unmatched-row scan, even when no cursors were opened. }
+    sqlite3VdbeResolveLabel(v, pWInfo^.iBreak);
   end;
 
   pPrs^.nQueryLoop := i16(pWInfo^.savedNQueryLoop);
@@ -28731,7 +27968,8 @@ begin
   pTabItem   := @origItems[pLevel^.iFrom];
   mAll       := 0;
 
-  { ExplainQueryPlan no-op until EQP text lands (Phase 6.10). }
+  { wherecode.c:2855,2942.  Nest the unmatched-row scan under its join. }
+  sqlite3VdbeExplain(pPrs, 1, 'RIGHT-JOIN %s', [pTabItem^.pSTab^.zName]);
   sqlite3VdbeNoJumpsOutsideSubrtn(v, pRJ^.addrSubrtn, pRJ^.endSubrtn,
                                   pRJ^.regReturn);
 
@@ -28780,7 +28018,12 @@ begin
     variable-length in pas-sqlite3. }
   szSrc := u64(SZ_SRCLIST_HEADER) + u64(SZ_SRCLIST_ITEM);
   pFrom := PSrcList(sqlite3DbMallocRawNN(pPrs^.db, szSrc));
-  if pFrom = nil then Exit;
+  if pFrom = nil then
+  begin
+    sqlite3VdbeExplainPop(pPrs);
+    sqlite3ExprDelete(pPrs^.db, pSubWhere);
+    Exit;
+  end;
   pFrom^.nSrc   := 1;
   pFrom^.nAlloc := 1;
   Move(pTabItem^, SrcListItems(pFrom)[0], SizeOf(TSrcItem));
@@ -28820,6 +28063,7 @@ begin
   end;
   sqlite3ExprDelete(pPrs^.db, pSubWhere);
   sqlite3DbFreeNN(pPrs^.db, pFrom);
+  sqlite3VdbeExplainPop(pPrs);
   Assert(pPrs^.withinRJSubrtn > 0);
   Dec(pPrs^.withinRJSubrtn);
 end;
@@ -29257,6 +28501,31 @@ begin
     sqlite3VdbeAddOp3(v, OP_IfPos, iOffset, iContinue, 1);
 end;
 
+{ SRT_Set (select.c:1384..1405,1837..1843,3191..3206). Every producer
+  must insert the same keys into the IN index and its optional Bloom
+  filter. A sorter clears iSDParm2 before its output reaches this code. }
+procedure EmitSetRow(pParse: PParse; pDest: PSelectDest;
+  regResult, nResultCol: i32);
+var
+  v: PVdbe;
+  r1: i32;
+begin
+  Assert(pDest^.eDest = SRT_Set);
+  v := pParse^.pVdbe;
+  r1 := sqlite3GetTempReg(pParse);
+  sqlite3VdbeAddOp4(v, OP_MakeRecord, regResult, nResultCol,
+                    r1, pDest^.zAffSdst, nResultCol);
+  sqlite3VdbeAddOp4Int(v, OP_IdxInsert, pDest^.iSDParm, r1,
+                       regResult, nResultCol);
+  if pDest^.iSDParm2 <> 0 then
+  begin
+    sqlite3VdbeAddOp4Int(v, OP_FilterAdd, pDest^.iSDParm2, 0,
+                         regResult, nResultCol);
+    sqlite3VdbeExplain(pParse, 0, 'CREATE BLOOM FILTER', []);
+  end;
+  sqlite3ReleaseTempReg(pParse, r1);
+end;
+
 { generateOutputSubroutine — port of select.c:3097..3303.  Emit the body of a
   per-row subroutine that takes one row from a co-routine source (pIn,
   SRT_Coroutine) and dispatches it into pDest according to pDest^.eDest.
@@ -29334,21 +28603,7 @@ begin
     end;
 
     SRT_Set:
-    begin
-      r1 := sqlite3GetTempReg(pParse);
-      sqlite3VdbeAddOp4(v, OP_MakeRecord, pIn^.iSdst, pIn^.nSdst,
-        r1, pDest^.zAffSdst, pIn^.nSdst);
-      sqlite3VdbeAddOp4Int(v, OP_IdxInsert, pDest^.iSDParm, r1,
-        pIn^.iSdst, pIn^.nSdst);
-      if pDest^.iSDParm2 > 0 then begin
-        sqlite3VdbeAddOp4Int(v, OP_FilterAdd, pDest^.iSDParm2, 0,
-          pIn^.iSdst, pIn^.nSdst);
-        { select.c:1402 — narrate the Bloom filter populated for this IN-RHS
-          materialisation as a child of the enclosing LIST SUBQUERY node. }
-        sqlite3VdbeExplain(pParse, 0, 'CREATE BLOOM FILTER', []);
-      end;
-      sqlite3ReleaseTempReg(pParse, r1);
-    end;
+      EmitSetRow(pParse, pDest, pIn^.iSdst, pIn^.nSdst);
 
     SRT_Mem:
     begin
@@ -29885,14 +29140,7 @@ begin
     end;
 
     SRT_Set:
-    begin
-      r1 := sqlite3GetTempReg(pParse);
-      sqlite3VdbeAddOp4(v, OP_MakeRecord, regResult, nResultCol, r1,
-        pDest^.zAffSdst, nResultCol);
-      sqlite3VdbeAddOp4Int(v, OP_IdxInsert, pDest^.iSDParm, r1,
-        regResult, nResultCol);
-      sqlite3ReleaseTempReg(pParse, r1);
-    end;
+      EmitSetRow(pParse, pDest, regResult, nResultCol);
 
     SRT_Exists:
     begin
@@ -30422,22 +29670,6 @@ begin
           zName := pX^.zEName;
       end else
         zName := pX^.zEName;
-      { In C, sqlite3ColumnsFromExprList runs during selectExpander BEFORE the
-        subquery's pEList is name-resolved, so a synthesised USING leading term
-        (added by expandStar under SF_NestedFrom as a bare TK_ID with
-        zEName "..<col>" / eEName=ENAME_TAB; select.c:6192..6200) is still a
-        TK_ID and C derives the column name "<col>" from its token (select.c:
-        2279..2281).  This port resolves that bare TK_ID into a coalesce()
-        TK_FUNCTION (for a RIGHT/FULL join) before this routine runs, so the
-        op is neither TK_COLUMN nor TK_ID and the fallback above grabbed the
-        raw zEName "..<col>" — which then fails the parent expandStar's USING
-        omission (sqlite3IdListIndex looks up "<col>", not "..<col>") and
-        duplicates the join key column.  Recover the bare "<col>" name from
-        the unambiguous "..%s" USING-term marker so the column name matches C. }
-      if (zName <> nil) and (zName = pX^.zEName)
-         and ((pX^.fg.eBits and $03) = ENAME_TAB)
-         and (zName[0] = '.') and (zName[1] = '.') then
-        zName := zName + 2;
     end;
     if (zName <> nil) and (sqlite3IsTrueOrFalse(zName) = 0) then
       zName := sqlite3DbStrDup(db, zName)
@@ -30612,8 +29844,10 @@ begin
       zNew := PAnsiChar(sqlite3DbReallocOrFree(db, pCol^.zCnName,
                                                u64(n + k + 2)));
       pCol^.zCnName := zNew;
+      { Keep the mask 16-bit. FPC can otherwise load four bytes from
+        colFlags, the last two bytes of the final TColumn. }
       pCol^.colFlags := pCol^.colFlags and
-                        not (COLFLAG_HASTYPE or COLFLAG_HASCOLL);
+                        u16(not (COLFLAG_HASTYPE or COLFLAG_HASCOLL));
       if pCol^.zCnName <> nil then
       begin
         Move(zType^, (pCol^.zCnName + n + 1)^, k + 1);
@@ -30763,17 +29997,15 @@ end;
 { sqlite3SelectExpand and sqlite3SelectAddTypeInfo forward-declared earlier
   (before sqlite3ResolveSelectNames) so nested procs can reference them. }
 
-{ sqlite3SelectPrep — prepare a SELECT before code generation }
-procedure sqlite3SelectPrep(pParse: PParse; p: PSelect;
+{ select.c:6463..6467. FROM subqueries and CTEs must derive column names
+  after wildcard expansion and before TK_ID becomes TK_COLUMN. }
+procedure finishSelectPrep(pParse: PParse; p: PSelect;
   pOuterNC: PNameContext);
 var
   pArm: PSelect;
 begin
-  if pParse^.db^.mallocFailed <> 0 then Exit;
-  if p = nil then Exit;
+  if (pParse^.nErr <> 0) or (pParse^.db^.mallocFailed <> 0) then Exit;
   if (p^.selFlags and SF_HasTypeInfo) <> 0 then Exit;
-  sqlite3SelectExpand(pParse, p, pOuterNC);
-  if pParse^.nErr <> 0 then Exit;
   { resolve.c:2069..2074 — every arm of a compound SELECT (including a
     multi-row VALUES, which is a compound of SF_Values arms) must have the
     same number of result columns.  C checks this in resolveSelectStep, so
@@ -30810,6 +30042,16 @@ begin
   sqlite3ResolveSelectNames(pParse, p, pOuterNC);
   if pParse^.nErr <> 0 then Exit;
   sqlite3SelectAddTypeInfo(pParse, p);
+end;
+
+procedure sqlite3SelectPrep(pParse: PParse; p: PSelect;
+  pOuterNC: PNameContext);
+begin
+  if pParse^.db^.mallocFailed <> 0 then Exit;
+  if p = nil then Exit;
+  if (p^.selFlags and SF_HasTypeInfo) <> 0 then Exit;
+  sqlite3SelectExpand(pParse, p, pOuterNC);
+  finishSelectPrep(pParse, p, pOuterNC);
 end;
 
 { sqlite3SelectExpand (internal walker-based expand pass).
@@ -31954,6 +31196,11 @@ begin
   end;
 end;
 
+{ When a fixed CTE width is already invalid, complete expansion but
+  do not resolve nested result expressions (select.c:5793..5831). }
+procedure expandSelect(pParse: PParse; pSelect: PSelect;
+  pOuterNC: PNameContext; expandOnly: Boolean); forward;
+
 { select.c:5670 — resolveFromTermToCte.  Match pFrom against an in-scope
   CTE; on match, attach pCt^.pSelect as a subquery of pFrom and synthesise
   the ephemeral Table* for column-resolution.  Returns 0 on no match,
@@ -31961,7 +31208,7 @@ end;
   parse error if SF_Compound is detected on the CTE body so the caller
   surfaces a graceful failure rather than silently producing wrong rows. }
 function resolveFromTermToCte(pParse: PParse; pFrom: PSrcItem;
-  pOuterNC: PNameContext): i32;
+  pOuterNC: PNameContext; expandOnly: Boolean): i32;
 var
   pCt:   PCte;
   pWthC: Pointer;
@@ -32113,22 +31360,9 @@ begin
     pRecTerm := pRecTerm^.pPrior;
   end;
 
-  { Recurse into the CTE's SELECT to resolve its FROM/expressions before
-    we read its result-set column names.  Set pCt^.zCteErr first so a
-    self-reference inside the CTE body trips the zCteErr arm above on
-    re-entry instead of looping forever (select.c:5793..5840).
-
-    For SF_Recursive with explicit `r(col,...)` column list — populate
-    pTab^.aCol from pCt^.pCols BEFORE prep'ing the compound, so the
-    recursive arm's column references (e.g. `n` in `SELECT n+1 FROM r`)
-    resolve via the now-populated pTab^.aCol attached on the recursive
-    SrcItem.  Mirrors the C order in select.c:5793..5839: walk setup
-    term, set columns, walk whole compound.  In Pas we collapse that
-    to: set columns up-front (when explicit), then a single SelectPrep
-    of the whole compound.  When pCt^.pCols is nil (no explicit list)
-    we fall back to the prior single-pass path; that case still fails
-    for recursive CTEs but the explicit-column form covers the common
-    `WITH RECURSIVE r(...) AS (...)` shape. }
+  { select.c:5793..5840. A recursive arm needs its column names before
+    expanding the whole compound. Use the explicit list or expand just
+    the setup terms to infer those names. }
   if ((pSel^.selFlags and SF_Recursive) <> 0) and (pTab^.nCol = 0) then
   begin
     if pCt^.pCols <> nil then
@@ -32154,7 +31388,7 @@ begin
       pCt^.zCteErr := PAnsiChar('circular reference: %s');
       Assert(pRecTerm^.pWith = nil);
       pRecTerm^.pWith := pSel^.pWith;
-      sqlite3SelectExpand(pParse, pRecTerm, pOuterNC);
+      expandSelect(pParse, pRecTerm, pOuterNC, expandOnly);
       pRecTerm^.pWith := nil;
       pCt^.zCteErr := nil;
       pParse^.pWith := pSavedWith;
@@ -32175,27 +31409,8 @@ begin
     CTEs visible where this CTE was DEFINED, then restore the use-site With. }
   pSavedWith := pParse^.pWith;
   pParse^.pWith := PWith(pWthC);
-  { select.c:5794..5841 — set zCteErr so a recursive self-reference inside the
-    body trips the zCteErr arm above, then prep the body in its DEFINITION
-    scope.  C runs withExpand's column-count check during EXPANSION, before
-    resolveSelectStep's own pNext-gated arity check; this port preps (expand +
-    resolve) in one shot, so to keep the C error ORDER we pass bSkipArityCheck
-    to suppress resolveSelectStep's "SELECTs ... do not have the same number of
-    result columns" while prepping a CTE body — the authoritative
-    "table %s has %d values for %d columns" check below fires instead
-    (with1-5.6.4).
-
-    C performs withExpand's column-count check during EXPANSION, before the
-    separate resolve pass runs resolveSelectStep's own pNext-gated arity check.
-    This port preps (expand+resolve) in one shot, so to preserve the C error
-    ORDER for the common case we do an EARLY column-count check here against
-    the leftmost arm's UNEXPANDED result list whenever the CTE declares an
-    explicit column list AND that leftmost arm contains no "*" to expand (so
-    its expr count is already final).  This catches e.g.
-    `i(x) AS (SELECT 1,2 UNION ALL SELECT 1)` (2 vs 1) ahead of resolve,
-    reporting "table i has 2 values for 1 columns" instead of the wrong-num
-    message.  Cases whose leftmost arm has a "*" (count not yet final) fall
-    through to the post-prep check below, exactly as before. }
+  { select.c:5796..5831. A fixed width mismatch precedes resolution
+    errors, but only after expansion has checked the setup sources. }
   if pCt^.pCols <> nil then
   begin
     pLeft := pSel;
@@ -32216,12 +31431,20 @@ begin
        and (not leftHasStar)
        and (pLeft^.pEList^.nExpr <> pCt^.pCols^.nExpr) then
     begin
-      zMsg := sqlite3MPrintf(db,
-        'table %s has %d values for %d columns',
-        [pCt^.zName, pLeft^.pEList^.nExpr, pCt^.pCols^.nExpr]);
-      if zMsg <> nil then begin
-        sqlite3ErrorMsg(pParse, zMsg);
-        sqlite3DbFree(db, zMsg);
+      { pRecTerm is the entire body for a nonrecursive CTE. For a
+        recursive CTE, expand only its setup terms under the same WITH. }
+      if pRecTerm <> pSel then pRecTerm^.pWith := pSel^.pWith;
+      expandSelect(pParse, pRecTerm, pOuterNC, True);
+      if pRecTerm <> pSel then pRecTerm^.pWith := nil;
+      if (pParse^.nErr = 0) and (db^.mallocFailed = 0) then
+      begin
+        zMsg := sqlite3MPrintf(db,
+          'table %s has %d values for %d columns',
+          [pCt^.zName, pLeft^.pEList^.nExpr, pCt^.pCols^.nExpr]);
+        if zMsg <> nil then begin
+          sqlite3ErrorMsg(pParse, zMsg);
+          sqlite3DbFree(db, zMsg);
+        end;
       end;
       pParse^.pWith := pSavedWith;
       pCt^.zCteErr := nil;
@@ -32229,33 +31452,13 @@ begin
       Exit;
     end;
   end;
-  { select.c:5796..5839 — C walks the CTE body in TWO phases.
-      Phase 1 (zCteErr = "circular reference: %s"):
-        - SF_Recursive body: walk ONLY the setup/anchor term chain
-          (pRecTerm and its pPrior), leaving the recursive arms unexpanded.
-          A self-reference inside a SETUP term (e.g. the anchor's subquery,
-          with1-7.6) trips "circular reference" here.
-        - non-recursive body: walk the FULL compound.  A self-reference
-          reached this way (with1-7.4) trips "circular reference" here.
-      Phase 2 (bMayRecursive only): re-set zCteErr to
-        "multiple recursive references: %s"  (SF_Recursive) or
-        "recursive reference in a subquery: %s"  (else), then walk the FULL
-        compound.  This expands the recursive arms; an EXTRA, unmarked
-        self-reference there (with1-7.5) trips the phase-2 message.
-    C's two walks are EXPAND-only (selectExpander); name resolution happens
-    later.  So this port maps each C walk to sqlite3SelectExpand (idempotent
-    via SF_Expanded) and runs ONE sqlite3SelectPrep afterwards for resolution.
-    selectExpander follows pPrior only, so expanding pRecTerm reaches exactly
-    the setup terms; the recursive arms (linked via pNext) stay unexpanded
-    until the phase-2 full-compound expand. }
   if (pSel^.selFlags and SF_Recursive) = 0 then
   begin
-    { Non-recursive body (select.c:5810..5814 else-branch): a single full prep
-      with zCteErr="circular reference" matches the original behaviour and
-      catches an in-subquery self-reference as "circular reference"
-      (with1-7.4). }
-    sqlite3SelectPrep(pParse, pSel, pOuterNC);
-    if pParse^.nErr <> 0 then
+    { select.c:5810..5831. Infer names from the expanded leftmost
+      result list while its original identifier tokens are still intact. }
+    if (pSel^.selFlags and SF_HasTypeInfo) = 0 then
+      expandSelect(pParse, pSel, pOuterNC, expandOnly);
+    if (pParse^.nErr <> 0) or (db^.mallocFailed <> 0) then
     begin
       pParse^.pWith := pSavedWith;
       pCt^.zCteErr := nil;
@@ -32287,15 +31490,15 @@ begin
        and cteRecursiveArmsHaveExtraRef(pSel, pRecTerm, pCt^.zName) then
       pCt^.zCteErr := PAnsiChar('multiple recursive references: %s');
 
-    sqlite3SelectPrep(pParse, pSel, pOuterNC);
+    if expandOnly then
+      expandSelect(pParse, pSel, pOuterNC, True)
+    else
+      sqlite3SelectPrep(pParse, pSel, pOuterNC);
     { A self-reference bound during the prep trips zCteErr (the pre-classified
       message).  Defer the bail to AFTER the column-count check below so a
       wrong-width anchor whose expand also raised "no tables specified"
       (with1-13.3) is overridden by the more specific column-count message. }
   end;
-  pParse^.pWith := pSavedWith;
-  pCt^.zCteErr := nil;
-
   { Walk to leftmost SELECT for the result-set column list (select.c:5818). }
   pLeft := pSel;
   while pLeft^.pPrior <> nil do pLeft := pLeft^.pPrior;
@@ -32311,18 +31514,17 @@ begin
         sqlite3ErrorMsg(pParse, zMsg);
         sqlite3DbFree(db, zMsg);
       end;
-      Result := 2;
-      Exit;
     end;
     pEList := pCt^.pCols;
   end;
-  { Any prep error not converted into the more specific column-count message
-    above is authoritative; bail now (select.c:5806..5814). }
-  if pParse^.nErr <> 0 then begin Result := 2; Exit; end;
-  { sqlite3ColumnsFromExprList (select.c:5831).  Skip if columns were already
-    populated up-front for the recursive arm. }
-  if pTab^.nCol = 0 then
+  { select.c:5831. Recursive arms already have their column list. }
+  if (pParse^.nErr = 0) and (pTab^.nCol = 0) then
     sqlite3ColumnsFromExprList(pParse, pEList, @pTab^.nCol, @pTab^.aCol);
+  if not expandOnly and ((pSel^.selFlags and SF_Recursive) = 0) then
+    finishSelectPrep(pParse, pSel, pOuterNC);
+  pParse^.pWith := pSavedWith;
+  pCt^.zCteErr := nil;
+  if pParse^.nErr <> 0 then begin Result := 2; Exit; end;
   Result := 1;
 end;
 
@@ -32543,10 +31745,20 @@ begin
   Result := WRC_Continue;
 end;
 
+{ Normally the resolver visits expression subqueries. When stopping
+  after expansion, check their sources here too (walker.c:133..152). }
+function expandExprSubquery(pWalker: PWalker; pSel: PSelect): i32; cdecl;
+begin
+  expandSelect(pWalker^.pParse, pSel, pWalker^.u.pNC, True);
+  if pWalker^.pParse^.nErr <> 0 then Exit(WRC_Abort);
+  Result := WRC_Prune;
+end;
+
 { Iterative equivalent of selectExpander for the terms of a compound. }
 procedure expandSelectTerms(pParse: PParse; pSelect: PSelect;
-  pOuterNC: PNameContext);
+  pOuterNC: PNameContext; expandOnly: Boolean);
 var
+  w:        TWalker;
   pSrc:     PSrcList;
   pItem:    PSrcItem;
   base:     PSrcItem;
@@ -32607,14 +31819,8 @@ begin
         prepare a SELECT. A RETURNING or UPSERT register has no outer
         cursor for fromSubqueryIsCorrelated to detect. }
       if pOuterNC <> nil then nRef := pOuterNC^.nRef else nRef := 0;
-      { Subquery FROM-item arm — when SrcItem is flagged as a subquery,
-        recursively prepare the inner SELECT then materialise a Table*
-        from its result columns via sqlite3ExpandSubquery.  Mirrors the
-        selectExpander subquery branch (select.c around 6000); without
-        this, outer column refs into a `(SELECT …)` FROM-source fail to
-        resolve.  Phase 6.13(b) piece 2.  Must run before the
-        zName/pSubq skips below since this is the ONE arm that actually
-        wants to handle subquery items. }
+      { select.c:6006..6017. Expand a FROM subquery and build its
+        transient table before resolving its result expressions. }
       if SrcItemIsSubquery(pItem^.fg) and (pItem^.u4.pSubq <> nil) then
       begin
         { Mirror C selectExpander cursor-assignment order (build.c:4926..4940
@@ -32630,6 +31836,7 @@ begin
         pSubSel := pItem^.u4.pSubq^.pSelect;
         if pSubSel <> nil then
         begin
+          if db^.mallocFailed <> 0 then Exit;
           { resolve.c:1921..1925 — authorize the FROM-subquery body under
             the subquery/view name so SQLITE_READ callbacks fired during the
             body's resolution carry pItem->zName as their 6th-arg context
@@ -32639,33 +31846,24 @@ begin
           zSavedAuthCtx := pParse^.zAuthContext;
           if pItem^.zName <> nil then
             pParse^.zAuthContext := pItem^.zName;
-          { resolve.c:1898..1908 / 2021..2028 — converted compound ORDER BY
-            move.  When the parent SELECT was rewritten by
-            convertCompoundSelectToSubquery into `SELECT * FROM (compound)
-            ORDER BY .. COLLATE ..` (SF_Converted), the ORDER BY must be
-            resolved as part of the compound sub-query (so its terms can
-            match the compound arms' result columns through
-            resolveCompoundOrderBy).  C moves pOrderBy DOWN onto the
-            sub-query in resolveSelectStep, resolves, then moves it back
-            (now as integer column numbers) onto the parent.
-
-            This port resolves the FROM sub-query here inside the expander,
-            so the move is staged around the sub-query's resolution: the
-            ORDER BY stays OFF the compound during its EXPAND (so the
-            recursive convertCompoundSelectToSubquery pass, which keys on
-            pOrderBy<>0, does not wrap the compound a second time), is moved
-            DOWN before its name-resolution, then moved BACK afterwards.
-            The parent's own ORDER BY resolution (later, in
-            sqlite3ResolveSelectNames) then converts the integer terms into
-            copies of the parent result-set columns. }
-          if ((pSelect^.selFlags and SF_Converted) <> 0)
-             and (pSelect^.pOrderBy <> nil)
-             and (pSubSel^.pPrior <> nil)
-             and (pSubSel^.pOrderBy = nil)
-             and ((pSubSel^.selFlags and SF_HasTypeInfo) = 0) then
+          if (pSubSel^.selFlags and SF_HasTypeInfo) = 0 then
+            expandSelect(pParse, pSubSel, pOuterNC, expandOnly);
+          if (pParse^.nErr <> 0) or (db^.mallocFailed <> 0)
+             or ((pItem^.pSTab = nil) and
+                 (sqlite3ExpandSubquery(pParse, pItem) <> SQLITE_OK)) then
           begin
-            sqlite3SelectExpand(pParse, pSubSel, pOuterNC);
-            if pParse^.nErr = 0 then
+            pParse^.zAuthContext := zSavedAuthCtx;
+            Exit;
+          end;
+          if not expandOnly and ((pSubSel^.selFlags and SF_HasTypeInfo) = 0) then
+          begin
+            { resolve.c:1898..1908,2021..2028. Move ORDER BY onto the
+              converted compound only during resolution, after expansion
+              has finished converting compound SELECTs. }
+            if ((pSelect^.selFlags and SF_Converted) <> 0)
+               and (pSelect^.pOrderBy <> nil)
+               and (pSubSel^.pPrior <> nil)
+               and (pSubSel^.pOrderBy = nil) then
             begin
               pSubSel^.pOrderBy := pSelect^.pOrderBy;
               pSelect^.pOrderBy := nil;
@@ -32674,10 +31872,9 @@ begin
               pSubSel^.pOrderBy := nil;
               if pParse^.nErr = 0 then
                 sqlite3SelectAddTypeInfo(pParse, pSubSel);
-            end;
-          end
-          else
-            sqlite3SelectPrep(pParse, pSubSel, pOuterNC);
+            end else
+              finishSelectPrep(pParse, pSubSel, pOuterNC);
+          end;
           pParse^.zAuthContext := zSavedAuthCtx;
           if pParse^.nErr <> 0 then Exit;
           { References pre-bound to outer cursors may already be resolved. }
@@ -32686,10 +31883,7 @@ begin
              or fromSubqueryIsCorrelated(pSubSel) then
             pItem^.fg.fgBits := pItem^.fg.fgBits or SRCITEM_FG_IS_CORRELATED;
         end;
-        if pItem^.pSTab = nil then
-        begin
-          if sqlite3ExpandSubquery(pParse, pItem) <> SQLITE_OK then Exit;
-        end;
+        if pItem^.pSTab = nil then Exit;
         pItem^.colUsed := 0;
         Continue;
       end;
@@ -32724,7 +31918,7 @@ begin
           lookup.  rcCte=1 means the SrcItem was rewritten into a
           subquery FROM-item carrying the CTE body; recurse into the
           subquery branch above by jumping back to start of iteration. }
-        rcCte := resolveFromTermToCte(pParse, pItem, pOuterNC);
+        rcCte := resolveFromTermToCte(pParse, pItem, pOuterNC, expandOnly);
         if rcCte > 1 then Exit;
         if rcCte = 1 then
         begin
@@ -32769,7 +31963,13 @@ begin
           Exit;
         { fg.notCte = bit 2 of fgBits2. }
         pItem^.fg.fgBits2 := pItem^.fg.fgBits2 or $04;
-      end;
+      end
+      else
+        { select.c:6005 — skip already bound sources. In particular,
+          codeReturningTrigger (trigger.c:1050..1064) borrows the target
+          for column names in a stack SrcList. Attaching a view subquery
+          here would leave its base tables referenced after DROP. }
+        Continue;
       if pItem^.iCursor < 0 then
       begin
         pItem^.iCursor := pParse^.nTab;
@@ -32934,6 +32134,10 @@ begin
      and ((pCur^.selFlags and SF_Expanded) = 0) then
   begin
     pCur^.selFlags := pCur^.selFlags or SF_Expanded;
+    { select.c:6107,6123,6333..6335. Inspect the original result list
+      before expanding wildcards or substituting subquery columns. }
+    if (sqlite3ExprListFlags(pCur^.pEList) and (EP_HasFunc or EP_Subquery)) <> 0 then
+      pCur^.selFlags := pCur^.selFlags or SF_ComplexResult;
     pSrc := pCur^.pSrc;
     base := SrcListItems(pSrc);
     for i := 0 to pSrc^.nSrc - 1 do
@@ -33185,6 +32389,21 @@ begin
     end;
   end;
 
+  if expandOnly and (pParse^.nErr = 0) and (db^.mallocFailed = 0) then
+  begin
+    FillChar(w, SizeOf(w), 0);
+    w.pParse := pParse;
+    w.u.pNC := pOuterNC;
+    w.xExprCallback := @sqlite3ExprWalkNoop;
+    w.xSelectCallback := @expandExprSubquery;
+    w.xSelectCallback2 := @sqlite3WalkWinDefnDummyCallback;
+    pCur := pSelect;
+    while pCur <> nil do
+    begin
+      if sqlite3WalkSelectExpr(@w, pCur) = WRC_Abort then Exit;
+      pCur := pCur^.pPrior;
+    end;
+  end;
   {$IFDEF SQLITE_DEBUG}
   { 10.1.42.a.2 — TREETRACE(0x8) "After result-set wildcard expansion"
     (select.c:6337..6341).  Lands at the tail of the star-expansion
@@ -33201,8 +32420,8 @@ end;
   FROM subqueries. Pair its push with the leftmost term's pop directly,
   even on an early return from expandSelectTerms. A separate walk with
   xSelectCallback=nil never invokes xSelectCallback2 (walker.c:205). }
-procedure sqlite3SelectExpand(pParse: PParse; pSelect: PSelect;
-  pOuterNC: PNameContext);
+procedure expandSelect(pParse: PParse; pSelect: PSelect;
+  pOuterNC: PNameContext; expandOnly: Boolean);
 var
   w: TWalker;
   pLeft: PSelect;
@@ -33216,16 +32435,26 @@ begin
     w.xSelectCallback := @convertCompoundSelectToSubquery;
     sqlite3WalkSelect(@w, pSelect);
   end;
+  { resolve.c:1912..1941 — FROM subqueries resolve during expansion
+    in this port. They share the outer context but add a SELECT level. }
+  if pOuterNC <> nil then Inc(pOuterNC^.nNestedSelect);
   if (pSelect^.pWith <> nil) and (pParse^.nErr = 0) then
   begin
     sqlite3WithPush(pParse, pSelect^.pWith, 0);
-    expandSelectTerms(pParse, pSelect, pOuterNC);
+    expandSelectTerms(pParse, pSelect, pOuterNC, expandOnly);
     pLeft := pSelect;
     while pLeft^.pPrior <> nil do pLeft := pLeft^.pPrior;
     sqlite3SelectPopWith(@w, pLeft);
   end
   else
-    expandSelectTerms(pParse, pSelect, pOuterNC);
+    expandSelectTerms(pParse, pSelect, pOuterNC, expandOnly);
+  if pOuterNC <> nil then Dec(pOuterNC^.nNestedSelect);
+end;
+
+procedure sqlite3SelectExpand(pParse: PParse; pSelect: PSelect;
+  pOuterNC: PNameContext);
+begin
+  expandSelect(pParse, pSelect, pOuterNC, False);
 end;
 
 { selectAddSubqueryTypeInfo — fill datatype/affinity/coll on FROM-clause
@@ -34042,7 +33271,7 @@ begin
 
   Assert(ppMinMax^ = nil);
   Assert(pFunc^.op = TK_AGG_FUNCTION);
-  Assert(not ExprHasProperty(pFunc, EP_WinFunc));
+  Assert(not exprIsWindowFunc(pFunc));
   Assert(ExprUseXList(pFunc));
   pEList := pFunc^.x.pList;
   if (pEList = nil)
@@ -34075,6 +33304,34 @@ begin
   if pOrderBy <> nil then
     ExprListItems(pOrderBy)[0].fg.sortFlags := sortFlags;
   Result := eRet;
+end;
+
+{ select.c:5432..5463. Only a single, unfiltered count(*) can use
+  OP_Count. Other aggregates can also come from ORDER BY. }
+function isSimpleCount(p: PSelect; pAggInfo: PAggInfo): PTable2;
+var
+  pTab: PTable2;
+  pE: PExpr;
+begin
+  Assert(p^.pGroupBy = nil);
+  Result := nil;
+  if (p^.pWhere <> nil) or (p^.pEList^.nExpr <> 1)
+     or (p^.pSrc^.nSrc <> 1)
+     or ((SrcListItems(p^.pSrc)[0].fg.fgBits and SRCITEM_FG_IS_SUBQUERY) <> 0)
+     or (pAggInfo^.nFunc <> 1) or (p^.pHaving <> nil) then Exit;
+  pTab := SrcListItems(p^.pSrc)[0].pSTab;
+  Assert(pTab <> nil);
+  Assert(pTab^.eTabType <> TABTYP_VIEW);
+  if pTab^.eTabType <> TABTYP_NORM then Exit;
+  pE := ExprListItems(p^.pEList)[0].pExpr;
+  Assert(pE <> nil);
+  if (pE^.op <> TK_AGG_FUNCTION) or (pE^.pAggInfo <> pAggInfo) then Exit;
+  if (pAggInfo^.aFunc[0].pFunc = nil)
+     or ((PTFuncDef(pAggInfo^.aFunc[0].pFunc)^.funcFlags and SQLITE_FUNC_COUNT) = 0)
+     then Exit;
+  Assert(pAggInfo^.aFunc[0].pFExpr = pE);
+  if ExprHasProperty(pE, EP_Distinct or EP_WinFunc) then Exit;
+  Result := pTab;
 end;
 
 function markAggregateExprNode(pWalker: PWalker; pExpr: PExpr): i32; cdecl;
@@ -34389,6 +33646,19 @@ var
   pKI:      PKeyInfo2;
   pOBList:  PExprList;
   nExtra:   i32;
+
+  { select.c:6682,6715. As for the grouping sorter, the debug oracle
+    also includes the temporary B-tree in ordinary EXPLAIN. }
+  procedure ExplainAggregate(zClause: PAnsiChar);
+  begin
+    if pF^.pFunc = nil then Exit;
+    sqlite3VdbeAddOp4(v, OP_Explain, sqlite3VdbeCurrentAddr(v),
+                      pParse^.addrExplain, 0,
+                      sqlite3MPrintf(pParse^.db, 'USE TEMP B-TREE FOR %s(%s)',
+                                     [PTFuncDef(pF^.pFunc)^.zName, zClause]),
+                      P4_DYNAMIC);
+  end;
+
 begin
   v    := pParse^.pVdbe;
   nReg := pAggInfo^.nFunc + pAggInfo^.nColumn;
@@ -34415,6 +33685,7 @@ begin
         pKI := sqlite3KeyInfoFromExprList(pParse, pE^.x.pList, 0, 0);
         pF^.iDistAddr := sqlite3VdbeAddOp4(v, OP_OpenEphemeral,
           pF^.iDistinct, 0, 0, PAnsiChar(pKI), P4_KEYINFO);
+        ExplainAggregate('DISTINCT');
       end;
     end;
     if pF^.iOBTab >= 0 then
@@ -34440,6 +33711,7 @@ begin
       sqlite3VdbeAddOp4(v, OP_OpenEphemeral,
         pF^.iOBTab, pOBList^.nExpr + nExtra, 0,
         PAnsiChar(pKI), P4_KEYINFO);
+      ExplainAggregate('ORDER BY');
     end;
   end;
 end;
@@ -34943,11 +34215,8 @@ begin
   Result := 0;
 end;
 
-{ isSelfJoinView — faithful port of select.c:7061..7096.  Search the FROM
-  range [iFirst,iEnd) for a prior subquery SrcItem that is a reference to the
-  same view/subquery as pThis (same pSTab schema + same name), so its
-  materialisation can be reused via OP_OpenDup.  Returns the prior SrcItem or
-  nil.  pThis must be a subquery item. }
+{ select.c:7061..7096.  Look ahead for a self-join when deciding whether
+  to use a coroutine, or back for a materialisation reusable by OpenDup. }
 function isSelfJoinView(pTabList: PSrcList; pThis: PSrcItem;
                         iFirst, iEnd: i32): PSrcItem;
 var
@@ -34978,8 +34247,11 @@ begin
       identical names in the same FROM clause. }
     if (pIt^.pSTab^.pSchema = nil) and (pSel^.selId <> pS1^.selId) then
       Continue;
-    { select.c:7088 — view modified by pushDownWhereTerms(). }
-    if (pS1^.selFlags and SF_PushDown) <> 0 then Continue;
+    { C optimises each source just before coding it.  Here push-down and
+      unused-column removal have already run on later sources too.  Their
+      changes prevent reuse when we reach them, but are not yet visible
+      to the coroutine decision for this source (select.c:8000..8043). }
+    if (pIt < pThis) and ((pS1^.selFlags and SF_PushDown) <> 0) then Continue;
     Result := pIt;
     Exit;
   end;
@@ -35166,7 +34438,6 @@ var
   pTabList:    PSrcList;
   pEList:      PExprList;
   pItem:       PSrcItem;
-  fCoroFallThru: Boolean;  { fresh single-source coroutine → generic WhereBegin consumer }
   p0:          PSrcItem;   { UPDATE...FROM target (SF_UFSrcCheck) }
   zUFMsg:      PAnsiChar;  { SF_UFSrcCheck error message }
   pTab:        PTable2;
@@ -35186,18 +34457,11 @@ var
   regAgg:      i32;
   regCount:    i32;
   regAcc:      i32;        { "have-we-populated-bare-cols" flag (select.c:8836). }
-  { Aggregate-no-GROUP-BY locals — populated only when the SF_Aggregate
-    path at codegen.pas:18696 lifts off (count(*) / sum / min / max with
-    no GROUP BY / HAVING / DISTINCT / FILTER / ORDER-in-arg / NEEDCOLL). }
+  { Shared aggregate analysis and scan state. }
   pAggI2:      PAggInfo;
   sNCAgg:      TNameContext;
   canUseAgg:   Boolean;
   isVtabAgg:   Boolean;
-  isSubqueryAgg: Boolean;
-  pInnerSel:   PSelect;
-  pCoroItem:   PSrcItem;
-  pCoroProbe:  PSrcItem;
-  pSelWalk:    PSelect;
   jAgg:        i32;
   pAggFunc:    PAggInfoFunc;
   pMinMaxOrderBy: PExprList;
@@ -35232,7 +34496,6 @@ var
   pCollTnct:   PCollSeq;
   { GROUP BY aggregate locals — select.c:8454..8669 (groupBySort=1 only). }
   pGroupByLoc: PExprList;
-  pHavingLoc:  PExpr;
   pKeyInfoGB:  PKeyInfo2;
   orderByGrp:  i32;
   iUF2:        i32;
@@ -35240,7 +34503,6 @@ var
   addrTopOfLoop: i32;
   addrSkip:    i32;
   addrLimitEnd: i32;
-  savedAddrExplainSub: i32;
   addrSetAbort: i32;
   addr1:       i32;
   addrOutputRow: i32;
@@ -35262,27 +34524,13 @@ var
   copyOK:      Boolean;
   iiGB:        i32;
   sfA, sfB:    u8;
-  innerDest:   TSelectDest;
-  { 10.1.bug.90 — GROUP BY over a subquery source.  When pSrc[0] carries
-    SRCITEM_FG_IS_SUBQUERY, materialise the subquery (or drain its
-    coroutine) into pItem^.iCursor instead of routing through WhereBegin
-    (which lacks the viaCoroutine / TF_Ephemeral plumbing). }
-  isGBSubquery:    Boolean;
   bGBSort:         Boolean;       { select.c groupBySort — 0 ⇒ inline scan,
                                     1 ⇒ push rows through GROUP BY sorter }
-  pGBInnerSel:     PSelect;
-  pGBCoroItem:     PSrcItem;
-  addrGBBodyStart: i32;
-  addrGBLoopDone:  i32;
   { Multi-source GROUP BY support (6.13.B.10) — iterate over pSrc to
     validate non-driver items and emit schema-verify per item. }
   iSrcCheck:       i32;
   pItemCheck:      PSrcItem;
-  { ORDER BY sorter locals (select.c pushOntoSorter / generateSortTail —
-    minimal slice: SRT_Output only, no nOBSat optimisation, no LIMIT
-    pushdown, no SORTFLAG_UseSorter shortcut).  bSort=1 means the inner
-    loop pushes rows into the sorter and a sort-tail is emitted after
-    sqlite3WhereEnd. }
+  { ORDER BY sorter (select.c pushOntoSorter / generateSortTail). }
   bSort:        i32;
   bUseSorter:   i32;            { 1 = SorterOpen/SorterInsert (no LIMIT);
                                   0 = OpenEphemeral/IdxInsert (Top-N) }
@@ -35299,24 +34547,18 @@ var
   addrSortLoop: i32;
   addrSortBrk:  i32;
   addrSortContinue: i32;
-  iLimitTopN:   i32;
-  iSkipTopN:    i32;
+  labelBkOut:   i32;            { subroutine that outputs one sorted block }
+  regReturn:    i32;            { return address for labelBkOut }
   labelOBLopt:  i32;            { select.c SortCtx.labelOBLopt — jump target
                                   for the Top-N IdxLE when the sorter is full
                                   and the planner delivers rows in ORDER BY
                                   order (sqlite3WhereOrderByLimitOptLabel). }
-  regSeq:       i32;
-  { OMITREF / nPrefixReg locals (select.c:1216..1265) — when every
-    pEList result column appears verbatim in pOrderBy (with the resolver
-    setting pOrderBy[i].iOrderByCol = j+1), the result column emit is
-    elided and the value is read back from the sorter's KEY area on
-    output.  bSortOmitRef=1 means the simple "all-columns-omitted" arm
-    applies; nPrefixReg = sortNKey reserved before iSdst so regBase =
-    iSdst - nPrefixReg overlaps with the pre-iSdst window. }
-  nPrefixReg:   i32;
-  bSortOmitRef: i32;
-  jOBC:         i32;
-  pELItm, pOBItm: PExprListItem;
+  nPrefixReg:   i32;           { key and sequence slots before iSdst }
+  nSortData:    i32;           { payload columns after OMITREF }
+  nSortField:   i32;           { keys + optional sequence + payload }
+  regOrig:      i32;           { complete result row, or 0 if unavailable }
+  ecelFlags:    u8;
+  deferSortRow: Boolean;
   { TVF (table-valued function) arg count for eponymous-vtab arms —
     e.g. pragma_table_info('t').  Drives the regArgc / argv slots
     handed to OP_VFilter so xFilter sees the user-supplied args. }
@@ -35330,6 +34572,7 @@ var
   { LIMIT-propagation locals for the UNION ALL arm — select.c:3007..3043. }
   pLimitDupCS:  PExpr;
   addrLimJmp:   i32;
+  nLimitCS:     i32;
   vdbeUA:       PVdbe;
   { No-FROM fast-path LIMIT/OFFSET tail label (6.10 step 9(e)). }
   addrEndNoFrom: i32;
@@ -35350,44 +34593,13 @@ var
   iContW:       i32;
   iBreakW:      i32;
   regGosubW:    i32;
-  pSubSel:      PSelect;
-  { Window outer-ORDER-BY subset gate (6.26) — sorter open + push +
-    sort tail.  Mirrors the pushOntoSorter / generateSortTail slice in
-    the regular SELECT path. }
-  bSortW:        i32;
-  iSorterCsrW:   i32;
-  sortNKeyW:     i32;
-  sortKeyInfoW:  PKeyInfo2;
-  regSortBaseW:  i32;
-  regSortRecW:   i32;
-  regSortOutW:   i32;
-  iSortTabW:     i32;
-  addrSortBrkW:  i32;
-  addrSortLoopW: i32;
-  addrSortContW: i32;
-  { GROUP BY + ORDER BY (non-matching) drain locals.  When ORDER BY
-    differs from GROUP BY, the per-group output row is pushed into a
-    secondary sorter and drained at addrEnd — bug 10.1.bug.12 close. }
+  { A GROUP BY scan may also satisfy ORDER BY (select.c:8624). }
   needSortOB:    Boolean;
-  obCandidate:   Boolean;        { ORDER BY present + SRT_Output: may need
-                                    a secondary sort; finalized post-WhereBegin }
-  iSorterOB:     i32;
-  pKeyInfoOB:    PKeyInfo2;
-  nOrderByOB:    i32;
-  regSortBaseOB: i32;
-  regSortRecOB:  i32;
-  iOB:           i32;
-  iSortPTabOB:   i32;
-  regSortOutOB:  i32;
-  addrSortBrkOB: i32;
-  addrSortContOB:i32;
-  addrSortLoopOB:i32;
   groupBySortLoc:i32;            { select.c:8533 — 0 when WhereIsOrdered
                                     delivers full GROUP BY order via index }
+  zGroupSort:    PAnsiChar;
   addrSortingIdxGB:i32;          { addr of the GROUP BY OP_SorterOpen, NOOP'd
                                     when groupBySort=0 (select.c:8491/8704) }
-  addrSortIndexOB:i32;           { addr of the ORDER BY OP_SorterOpen, NOOP'd
-                                    when the sort is unneeded (select.c:8628) }
   whereSortedOB: i32;            { sqlite3WhereIsSorted(pWInfo) cache }
   wctrlGB:       u16;            { WhereBegin wctrlFlags for the GROUP BY scan }
   { Eponymous-vtab BestIndex driving (10.1.bug.75 — json_each / json_tree
@@ -35413,7 +34625,6 @@ var
   pModFunc:      passqlite3vtab.PSqlite3Module;
   kHC, jHC:      i32;
   pSubFC:        PSelect;  { 10.1.42.a.8 — FROM-clause subquery select }
-  bWillFlatten:  Boolean;  { skip push-down for a to-be-flattened single-source view }
   { 9.2.divbug.H — simple-count(*) WITHOUT ROWID arm.  For a
     WITHOUT ROWID table the row payload lives in the PRIMARY KEY index
     btree (an mxRecord-keyed b-tree), not the table root.  C
@@ -35429,18 +34640,565 @@ var
   pKeyInfoCnt:  PKeyInfo2;
   bCoverCnt:    Boolean;
   zAuthDb:      PAnsiChar;   { tag-select-0410 — zDb for unreferenced-table READ auth }
-  { with3-5.1 — repeated uses of an independent CTE share a materialisation
-    via OP_Gosub and OP_OpenDup (select.c:8063..8074). }
-  pCteUseLoc:   PCteUse;
-  bDidSingleFlatten: Boolean;  { with1-19.1b — single-source flatten fired }
-  ctTopAddr:    i32;
-  ctOnceAddr:   i32;
-  ctAddrExplain: i32;
-  pSelfPrior:   PSrcItem;   { with1-24.1 — isSelfJoinView prior reference }
   msvRow:       i32;        { multiSelectValues — number of CONSTANT ROWS }
   msvShowAll:   i32;        { multiSelectValues — bShowAll (pLimit=0) }
   msvWalk:      PSelect;    { multiSelectValues — pPrior walker }
-  vMsv:         PVdbe;      { multiSelectValues — vdbe handle }
+
+  { pushOntoSorter (select.c:778). If the complete result row is in
+    registers, use its resolved ORDER BY references instead of running
+    those expressions again. A compacted or deferred row has no regOrig. }
+  procedure CodeSortKeys(regBase, regOrig: i32);
+  var
+    flags: u8;
+  begin
+    flags := SQLITE_ECEL_DUP;
+    if regOrig <> 0 then flags := flags or SQLITE_ECEL_REF;
+    sqlite3ExprCodeExprList(pParse, p^.pOrderBy, regBase, regOrig, flags);
+  end;
+
+  { DISTINCT with OFFSET uses separate registers even if DISTINCT later
+    becomes GROUP BY (expr.c:3911..3926). Only a row that passed OFFSET
+    can replace the initial NULLs in the scalar result (select.c:1429..1434). }
+  procedure EmitScalarRow(nResultCol: i32);
+  begin
+    if pDest^.iSdst <> pDest^.iSDParm then
+      sqlite3VdbeAddOp3(v, OP_Copy, pDest^.iSdst, pDest^.iSDParm, nResultCol - 1);
+  end;
+
+  { A scalar destination has preallocated result registers. Move all
+    columns into the sort record after reading any ORDER BY aliases
+    (select.c:778..787), leaving those registers NULL for the drain. }
+  procedure CodeSortPayload(regPayload, nResultCol, copyOp: i32);
+  var
+    i: i32;
+  begin
+    if pDest^.eDest = SRT_Mem then
+      sqlite3ExprCodeMove(pParse, pDest^.iSdst, regPayload, nResultCol)
+    else
+      for i := 0 to nResultCol - 1 do
+        sqlite3VdbeAddOp2(v, copyOp, pDest^.iSdst + i, regPayload + i);
+  end;
+
+  { Sorted scalar results come directly from the sorter into iSdst
+    (select.c:1423..1427,1734..1739). A duplicate can bypass the move,
+    so clear the scalar before OFFSET can skip all the sorted rows. }
+  procedure PrepareScalarSortTail;
+  begin
+    if pDest^.eDest <> SRT_Mem then Exit;
+    pDest^.iSDParm := pDest^.iSdst;
+    if p^.iOffset <> 0 then
+      sqlite3VdbeAddOp2(v, OP_Null, 0, pDest^.iSdst);
+  end;
+
+  { selectInnerLoop (select.c:1307..1351). A recursive FIFO uses the
+    same rowid table as SRT_EphemTab. For UNION, skip rows already in
+    the adjacent distinct index before allocating a rowid. }
+  procedure EmitTableRow(nResultCol: i32);
+  var
+    r1, r2: i32;
+  begin
+    r1 := sqlite3GetTempReg(pParse);
+    r2 := sqlite3GetTempReg(pParse);
+    sqlite3VdbeAddOp3(v, OP_MakeRecord, pDest^.iSdst, nResultCol, r1);
+    if pDest^.eDest = SRT_DistFifo then
+    begin
+      sqlite3VdbeAddOp4Int(v, OP_Found, pDest^.iSDParm + 1,
+                           sqlite3VdbeCurrentAddr(v) + 4, r1, 0);
+      sqlite3VdbeAddOp4Int(v, OP_IdxInsert, pDest^.iSDParm + 1, r1,
+                           pDest^.iSdst, nResultCol);
+    end;
+    sqlite3VdbeAddOp2(v, OP_NewRowid, pDest^.iSDParm, r2);
+    sqlite3VdbeAddOp3(v, OP_Insert, pDest^.iSDParm, r1, r2);
+    sqlite3VdbeChangeP5(v, OPFLAG_APPEND);
+    sqlite3ReleaseTempReg(pParse, r2);
+    sqlite3ReleaseTempReg(pParse, r1);
+  end;
+
+  { select.c:8200..8249. Open the ORDER BY index before computing LIMIT. }
+  function OpenOrderBySorter(needed: Boolean): i32;
+  begin
+    nOBSat := 0;
+    labelBkOut := 0;
+    regReturn := 0;
+    labelOBLopt := 0;
+    if not needed then Exit(-1);
+    sortNKey := p^.pOrderBy^.nExpr;
+    iSorterCsr := pParse^.nTab; Inc(pParse^.nTab);
+    sortKeyInfo := sqlite3KeyInfoFromExprList(pParse, p^.pOrderBy, 0,
+                                              nResultCol);
+    Result := sqlite3VdbeAddOp4(v, OP_OpenEphemeral, iSorterCsr,
+                                sortNKey + 1 + nResultCol, 0,
+                                PAnsiChar(sortKeyInfo), P4_KEYINFO);
+  end;
+
+  { A limited sort keeps the top rows in the ephemeral B-tree. }
+  procedure ConfigureOrderBySorter;
+  begin
+    bUseSorter := Ord(p^.iLimit = 0);
+    bSeqExtra := 1 - bUseSorter;
+    if (bUseSorter <> 0) and (addrSorter >= 0) then
+      sqlite3VdbeChangeOpcode(v, addrSorter, OP_SorterOpen);
+  end;
+
+  { select.c:1180..1196. The sorter can use a prefix of the result
+    register block unless the caller supplied the registers. }
+  procedure AllocateResultRegisters(hasSort: i32);
+  begin
+    nPrefixReg := 0;
+    nSortField := 0;
+    if pDest^.iSdst = 0 then
+    begin
+      if hasSort <> 0 then
+        nPrefixReg := sortNKey + bSeqExtra;
+      Inc(pParse^.nMem, nPrefixReg);
+      pDest^.iSdst := pParse^.nMem + 1;
+      pParse^.nMem := pParse^.nMem + nResultCol;
+    end
+    else if pDest^.iSdst + nResultCol > pParse^.nMem then
+      pParse^.nMem := pParse^.nMem + nResultCol;
+  end;
+
+  { selectInnerLoop (select.c:1210..1285,8736). A remaining DISTINCT
+    comparison or table destination needs the complete row. Otherwise
+    the ORDER BY key supplies referenced results. This also applies
+    after DISTINCT becomes GROUP BY and the group key is cached. }
+  procedure LoadSortRow;
+  var
+    i, jOBC: i32;
+    pOBItm: PExprListItem;
+  begin
+    regOrig := pDest^.iSdst;
+    nSortData := nResultCol;
+    ecelFlags := 0;
+    if pDest^.eDest in [SRT_Output, SRT_Mem, SRT_Coroutine] then
+      ecelFlags := SQLITE_ECEL_DUP;
+    for i := 0 to nResultCol - 1 do
+      items[i].u.x.iOrderByCol := 0;
+    if ((p^.selFlags and SF_Distinct) = 0)
+       and not (pDest^.eDest in [SRT_EphemTab, SRT_Table]) then
+    begin
+      ecelFlags := ecelFlags or SQLITE_ECEL_REF or SQLITE_ECEL_OMITREF;
+      pOBItm := ExprListItems(p^.pOrderBy);
+      { A satisfied prefix is absent from the sort record. Only the
+        remaining keys may substitute for result columns. }
+      for i := nOBSat to sortNKey - 1 do
+      begin
+        jOBC := pOBItm[i].u.x.iOrderByCol;
+        if (jOBC > 0) and (jOBC <= nResultCol) then
+        begin
+          if items[jOBC-1].u.x.iOrderByCol = 0 then Dec(nSortData);
+          items[jOBC-1].u.x.iOrderByCol := u16(i + 1 - nOBSat);
+        end;
+      end;
+      if nSortData < nResultCol then regOrig := 0;
+    end;
+    deferSortRow := (p^.iLimit <> 0) and (nPrefixReg > 0)
+                    and ((ecelFlags and SQLITE_ECEL_OMITREF) <> 0);
+    if deferSortRow then
+      regOrig := 0
+    else
+      sqlite3ExprCodeExprList(pParse, pEList, pDest^.iSdst, 0, ecelFlags);
+  end;
+
+  { select.c:703..724. Load any deferred results and pack only the
+    unsatisfied ORDER BY keys, optional sequence and result payload. }
+  function makeSorterRecord(regBase, nBase: i32): i32;
+  begin
+    Inc(pParse^.nMem);
+    Result := pParse^.nMem;
+    if deferSortRow then
+      sqlite3ExprCodeExprList(pParse, pEList, pDest^.iSdst, 0, ecelFlags);
+    sqlite3VdbeAddOp3(v, OP_MakeRecord, regBase + nOBSat, nBase - nOBSat,
+                      Result);
+  end;
+
+  { pushOntoSorter (select.c:730..870). }
+  procedure pushOntoSorter;
+  var
+    iLimitTopN, iSkipTopN, regPrevKey, addrFirst, addrJmp: i32;
+    pOp: PVdbeOp;
+    pKI: PKeyInfo2;
+  begin
+    nSortField := sortNKey + bSeqExtra + nSortData;
+    regSortRec := 0;
+    if p^.iOffset <> 0 then iLimitTopN := p^.iOffset + 1
+                        else iLimitTopN := p^.iLimit;
+    if nPrefixReg <> 0 then
+      regSortBase := pDest^.iSdst - nPrefixReg
+    else
+    begin
+      regSortBase := pParse^.nMem + 1;
+      Inc(pParse^.nMem, nSortField);
+    end;
+    CodeSortKeys(regSortBase, regOrig);
+    if bSeqExtra <> 0 then
+      sqlite3VdbeAddOp2(v, OP_Sequence, iSorterCsr, regSortBase + sortNKey);
+    if (nPrefixReg = 0) and (nSortData > 0) then
+      sqlite3ExprCodeMove(pParse, pDest^.iSdst,
+                          regSortBase + sortNKey + bSeqExtra, nSortData);
+
+    if nOBSat > 0 then
+    begin
+      { The first row of the next block must survive the output of the
+        previous block, which reuses the result registers. }
+      regSortRec := makeSorterRecord(regSortBase, nSortField);
+      regPrevKey := pParse^.nMem + 1;
+      Inc(pParse^.nMem, nOBSat);
+      if bSeqExtra <> 0 then
+        addrFirst := sqlite3VdbeAddOp1(v, OP_IfNot, regSortBase + sortNKey)
+      else
+        addrFirst := sqlite3VdbeAddOp1(v, OP_SequenceTest, iSorterCsr);
+      sqlite3VdbeAddOp3(v, OP_Compare, regPrevKey, regSortBase, nOBSat);
+
+      { Move the original KeyInfo to Compare, which only tests equality.
+        The sorter needs a fresh KeyInfo for the suffix and its flags. }
+      pOp := sqlite3VdbeGetOp(v, addrSorter);
+      if pParse^.db^.mallocFailed <> 0 then Exit;
+      pOp^.p2 := nSortField - nOBSat;
+      pKI := PKeyInfo2(pOp^.p4.pKeyInfo);
+      FillChar(pKI^.aSortFlags^, pKI^.nKeyField, 0);
+      sqlite3VdbeChangeP4(v, -1, PAnsiChar(pKI), P4_KEYINFO);
+      pOp^.p4.pKeyInfo := sqlite3KeyInfoFromExprList(pParse, p^.pOrderBy,
+                           nOBSat, pKI^.nAllField - pKI^.nKeyField - 1);
+      addrJmp := sqlite3VdbeCurrentAddr(v);
+      sqlite3VdbeAddOp3(v, OP_Jump, addrJmp + 1, 0, addrJmp + 1);
+      labelBkOut := sqlite3VdbeMakeLabel(pParse);
+      Inc(pParse^.nMem); regReturn := pParse^.nMem;
+      sqlite3VdbeAddOp2(v, OP_Gosub, regReturn, labelBkOut);
+      sqlite3VdbeAddOp1(v, OP_ResetSorter, iSorterCsr);
+      if iLimitTopN <> 0 then
+        sqlite3VdbeAddOp2(v, OP_IfNot, iLimitTopN, addrSortBrk);
+      sqlite3VdbeJumpHere(v, addrFirst);
+      sqlite3ExprCodeMove(pParse, regSortBase, regPrevKey, nOBSat);
+      sqlite3VdbeJumpHere(v, addrJmp);
+    end;
+
+    iSkipTopN := 0;
+    if iLimitTopN <> 0 then
+    begin
+      sqlite3VdbeAddOp2(v, OP_IfNotZero, iLimitTopN,
+                        sqlite3VdbeCurrentAddr(v) + 4);
+      sqlite3VdbeAddOp2(v, OP_Last, iSorterCsr, 0);
+      iSkipTopN := sqlite3VdbeAddOp4Int(v, OP_IdxLE, iSorterCsr, 0,
+                                        regSortBase + nOBSat, sortNKey - nOBSat);
+      sqlite3VdbeAddOp1(v, OP_Delete, iSorterCsr);
+    end;
+    if regSortRec = 0 then
+      regSortRec := makeSorterRecord(regSortBase, nSortField);
+    if bUseSorter <> 0 then
+      sqlite3VdbeAddOp4Int(v, OP_SorterInsert, iSorterCsr, regSortRec,
+                           regSortBase + nOBSat, nSortField - nOBSat)
+    else
+      sqlite3VdbeAddOp4Int(v, OP_IdxInsert, iSorterCsr, regSortRec,
+                           regSortBase + nOBSat, nSortField - nOBSat);
+    if iSkipTopN > 0 then
+    begin
+      if labelOBLopt <> 0 then
+        sqlite3VdbeChangeP2(v, iSkipTopN, labelOBLopt)
+      else
+        sqlite3VdbeJumpHere(v, iSkipTopN);
+    end;
+    if pDest^.eDest = SRT_Set then
+      pDest^.iSDParm2 := 0;  { no Bloom filter for sorted sets }
+  end;
+
+  { generateSortTail (select.c:1673..1892). Scans, groups and window
+    results share the same compact sorter layout. }
+  procedure generateSortTail;
+  var
+    i, jj, jOBC, r1, iUF2, addrOnce: i32;
+  begin
+    i := sqlite3VdbeCurrentAddr(v);
+    { select.c:1702..1711 — when the planner already satisfies a leading
+      prefix of ORDER BY (nOBSat>0), distinguish single-trailing-key
+      "LAST TERM OF ORDER BY" from multi-trailing-key "LAST N TERMS OF
+      ORDER BY".  Otherwise plain "ORDER BY". }
+    if (nOBSat = 0) or (sortNKey - nOBSat = 1) then
+    begin
+      if nOBSat <> 0 then
+        sqlite3VdbeAddOp4(v, OP_Explain, i, pParse^.addrExplain, 0,
+                          sqlite3MPrintf(pParse^.db,
+                                         'USE TEMP B-TREE FOR %s',
+                                         ['LAST TERM OF ORDER BY']),
+                          P4_DYNAMIC)
+      else
+        sqlite3VdbeAddOp4(v, OP_Explain, i, pParse^.addrExplain, 0,
+                          sqlite3MPrintf(pParse^.db,
+                                         'USE TEMP B-TREE FOR %s',
+                                         ['ORDER BY']),
+                          P4_DYNAMIC);
+    end
+    else
+    begin
+      sqlite3VdbeAddOp4(v, OP_Explain, i, pParse^.addrExplain, 0,
+                        sqlite3MPrintf(pParse^.db,
+                                       'USE TEMP B-TREE FOR LAST %d TERMS OF ORDER BY',
+                                       [sortNKey - nOBSat]),
+                        P4_DYNAMIC);
+    end;
+    if labelBkOut <> 0 then
+    begin
+      { Also output the final block at end of input (select.c:1718). }
+      sqlite3VdbeAddOp2(v, OP_Gosub, regReturn, labelBkOut);
+      sqlite3VdbeGoto(v, addrSortBrk);
+      sqlite3VdbeResolveLabel(v, labelBkOut);
+    end;
+    PrepareScalarSortTail;
+    if bUseSorter <> 0 then
+    begin
+      Inc(pParse^.nMem); regSortOut := pParse^.nMem;
+      iSortTab := pParse^.nTab; Inc(pParse^.nTab);
+      addrOnce := 0;
+      if labelBkOut <> 0 then
+        addrOnce := sqlite3VdbeAddOp0(v, OP_Once);
+      sqlite3VdbeAddOp3(v, OP_OpenPseudo, iSortTab, regSortOut,
+                        sortNKey - nOBSat + 1 + nResultCol);
+      if addrOnce <> 0 then sqlite3VdbeJumpHere(v, addrOnce);
+      sqlite3VdbeAddOp2(v, OP_SorterSort, iSorterCsr, addrSortBrk);
+      addrSortLoop := sqlite3VdbeCurrentAddr(v);
+      sqlite3VdbeAddOp3(v, OP_SorterData, iSorterCsr, regSortOut, iSortTab);
+    end
+    else
+    begin
+      { Top-N B-tree tail (select.c generateSortTail:1763..1771).  iSortTab
+        is the B-tree itself; OP_Sort acts like Rewind on the sorted
+        index. }
+      iSortTab := iSorterCsr;
+      sqlite3VdbeAddOp2(v, OP_Sort, iSorterCsr, addrSortBrk);
+      addrSortLoop := sqlite3VdbeCurrentAddr(v);
+    end;
+    { OFFSET skip post-sort — codeOffset (select.c:881..887) inside
+      generateSortTail.  IfPos decrements iOffset and jumps over the
+      ResultRow when the offset has not yet been consumed. }
+    if p^.iOffset > 0 then
+    begin
+      addrSortContinue := sqlite3VdbeMakeLabel(pParse);
+      sqlite3VdbeAddOp3(v, OP_IfPos, p^.iOffset, addrSortContinue, 1);
+      { generateSortTail (select.c:1768..1770) — in Top-N B-tree mode the
+        sorter was capped at LIMIT+OFFSET entries during insert, so the
+        OFFSET skip above leaves exactly the LIMIT rows; decrement the LIMIT
+        counter once per surviving OFFSET boundary so it stays consistent
+        with the cap.  Emitted only in the non-sorter (OP_Sort) path, after
+        codeOffset, exactly as C does. }
+      if bUseSorter = 0 then
+        sqlite3VdbeAddOp2(v, OP_AddImm, p^.iLimit, -1);
+    end
+    else
+      addrSortContinue := 0;
+    { select.c:1809..1825. Read each key by its 1-based reference and
+      consume the compacted payload from right to left. }
+    jj := nSortField - nOBSat - 1;
+    for i := nResultCol - 1 downto 0 do
+    begin
+      jOBC := items[i].u.x.iOrderByCol;
+      if jOBC > 0 then
+        sqlite3VdbeAddOp3(v, OP_Column, iSortTab, jOBC - 1, pDest^.iSdst + i)
+      else
+      begin
+        sqlite3VdbeAddOp3(v, OP_Column, iSortTab, jj, pDest^.iSdst + i);
+        Dec(jj);
+      end;
+    end;
+    if pDest^.eDest in [SRT_EphemTab, SRT_Table] then
+      EmitTableRow(nResultCol)
+    else if pDest^.eDest = SRT_Coroutine then
+      sqlite3VdbeAddOp1(v, OP_Yield, pDest^.iSDParm)
+    else if pDest^.eDest = SRT_Set then
+      EmitSetRow(pParse, pDest, pDest^.iSdst, nResultCol)
+    else if pDest^.eDest = SRT_Upfrom then
+    begin
+      { Sorter-drain disposal for SRT_Upfrom — UPDATE..FROM with
+        ORDER BY/LIMIT where the ORDER BY is not satisfied by the
+        synthesised GROUP BY on the target rowid/PK (orderByGrp=0).
+        Mirrors generateSortTail SRT_Upfrom arm (select.c:1849..1858):
+        MakeRecord of the SET columns and Insert (i2<0, rowid table) or
+        IdxInsert (i2>=0, WITHOUT ROWID PK key prefix of length i2).
+        upfrom2-2.x.4/7/8. }
+      iUF2 := pDest^.iSDParm2;
+      r1   := sqlite3GetTempReg(pParse);
+      if iUF2 < 0 then
+        sqlite3VdbeAddOp3(v, OP_MakeRecord, pDest^.iSdst + 1,
+                          nResultCol - 1, r1)
+      else
+        sqlite3VdbeAddOp3(v, OP_MakeRecord, pDest^.iSdst, nResultCol, r1);
+      if iUF2 < 0 then
+        sqlite3VdbeAddOp3(v, OP_Insert, pDest^.iSDParm, r1, pDest^.iSdst)
+      else
+        sqlite3VdbeAddOp4Int(v, OP_IdxInsert, pDest^.iSDParm, r1,
+                             pDest^.iSdst, iUF2);
+      sqlite3ReleaseTempReg(pParse, r1);
+    end
+    else if pDest^.eDest <> SRT_Mem then
+      sqlite3VdbeAddOp2(v, OP_ResultRow, pDest^.iSdst, nResultCol);
+    { LIMIT decrement after each emitted row (post-sort).  Sorter mode
+      only — in Top-N B-tree mode (bUseSorter=0) the cap was enforced
+      during insert via the IfNotZero/IdxLE/Delete gate, and the C
+      generateSortTail B-tree arm omits DecrJumpZero entirely
+      (select.c:1860..1890). }
+    if (p^.iLimit <> 0) and (not isExists) and (bUseSorter <> 0) then
+      sqlite3VdbeAddOp2(v, OP_DecrJumpZero, p^.iLimit, addrSortBrk);
+    if addrSortContinue <> 0 then
+      sqlite3VdbeResolveLabel(v, addrSortContinue);
+    if bUseSorter <> 0 then
+      sqlite3VdbeAddOp2(v, OP_SorterNext, iSorterCsr, addrSortLoop)
+    else
+      sqlite3VdbeAddOp2(v, OP_Next, iSorterCsr, addrSortLoop);
+    if regReturn <> 0 then sqlite3VdbeAddOp1(v, OP_Return, regReturn);
+    sqlite3VdbeResolveLabel(v, addrSortBrk);
+  end;
+
+  { selectInnerLoop (select.c:1463..1504). The setup and recursive
+    terms both enqueue the ORDER BY keys, a sequence number for ties
+    and the complete row. Only the row participates in UNION dedup. }
+  procedure EmitOrderedQueueRow(nResultCol: i32);
+  var
+    nKey, r1, r2, r3, addrTest, ii: i32;
+    pSOItems: PExprListItem;
+  begin
+    Assert(pDest^.pOrderBy <> nil);
+    nKey := pDest^.pOrderBy^.nExpr;
+    r1 := sqlite3GetTempReg(pParse);
+    r2 := sqlite3GetTempRange(pParse, nKey + 2);
+    r3 := r2 + nKey + 1;
+    addrTest := 0;
+    if pDest^.eDest = SRT_DistQueue then
+      addrTest := sqlite3VdbeAddOp4Int(v, OP_Found, pDest^.iSDParm + 1, 0,
+                                       pDest^.iSdst, nResultCol);
+    sqlite3VdbeAddOp3(v, OP_MakeRecord, pDest^.iSdst, nResultCol, r3);
+    if pDest^.eDest = SRT_DistQueue then
+    begin
+      sqlite3VdbeAddOp2(v, OP_IdxInsert, pDest^.iSDParm + 1, r3);
+      sqlite3VdbeChangeP5(v, OPFLAG_USESEEKRESULT);
+    end;
+    pSOItems := ExprListItems(pDest^.pOrderBy);
+    for ii := 0 to nKey - 1 do
+      sqlite3VdbeAddOp2(v, OP_SCopy,
+        pDest^.iSdst + i32(pSOItems[ii].u.x.iOrderByCol) - 1, r2 + ii);
+    sqlite3VdbeAddOp2(v, OP_Sequence, pDest^.iSDParm, r2 + nKey);
+    sqlite3VdbeAddOp3(v, OP_MakeRecord, r2, nKey + 2, r1);
+    sqlite3VdbeAddOp4Int(v, OP_IdxInsert, pDest^.iSDParm, r1, r2, nKey + 2);
+    if addrTest <> 0 then sqlite3VdbeJumpHere(v, addrTest);
+    sqlite3ReleaseTempReg(pParse, r1);
+    sqlite3ReleaseTempRange(pParse, r2, nKey + 2);
+  end;
+
+  { select.c:1140..1524 — common inner loop for a VALUES row and
+    a SELECT without a FROM clause. Both use the caller's destination. }
+  procedure EmitNoFromRow(pRow: PSelect; isDistinct, addrEnd: i32);
+  var
+    pEList: PExprList;
+    nResultCol: i32;
+  begin
+    pEList := pRow^.pEList;
+    nResultCol := pEList^.nExpr;
+    { selectInnerLoop (select.c:1169..1176,1293..1301).  Skip a qualifying
+      row before evaluating its expressions or writing a scalar result.
+      Even though a single row needs no deduplication, DISTINCT still
+      evaluates its expressions before OFFSET. }
+    if isDistinct = 0 then
+      codeOffset(v, pRow^.iOffset, addrEnd);
+    pDest^.nSdst := nResultCol;
+    if pDest^.iSdst = 0 then
+    begin
+      pDest^.iSdst := pParse^.nMem + 1;
+      pParse^.nMem := pParse^.nMem + nResultCol;
+    end;
+    { Keep the existing register layout for the coroutine started
+      by sqlite3MultiValues on its first pair of constant rows. }
+    if ((pRow^.selFlags and SF_MultiValue) <> 0) and (pRow^.pPrior = nil)
+       and (pDest^.eDest = SRT_Coroutine) then
+      Inc(pParse^.nMem, 3);
+    if pDest^.eDest <> SRT_Exists then
+      sqlite3ExprCodeExprList(pParse, pEList, pDest^.iSdst, 0, SQLITE_ECEL_DUP);
+    if isDistinct <> 0 then
+      codeOffset(v, pRow^.iOffset, addrEnd);
+    if pDest^.eDest = SRT_Output then
+      sqlite3VdbeAddOp2(v, OP_ResultRow, pDest^.iSdst, nResultCol)
+    else if pDest^.eDest = SRT_Coroutine then
+      sqlite3VdbeAddOp1(v, OP_Yield, pDest^.iSDParm)
+    else if pDest^.eDest = SRT_Exists then
+      { selectInnerLoop SRT_Exists arm (select.c:1412..1416): the inner
+        SELECT produced a row, so flip iSDParm to 1.  No need to evaluate
+        the result list (suppressed above). }
+      sqlite3VdbeAddOp2(v, OP_Integer, 1, pDest^.iSDParm)
+    else if pDest^.eDest = SRT_Set then
+      EmitSetRow(pParse, pDest, pDest^.iSdst, nResultCol)
+    else if pDest^.eDest = SRT_Mem then
+      EmitScalarRow(nResultCol)
+    else if pDest^.eDest = SRT_Discard then
+    begin
+      { SRT_Discard — `SELECT <expr-list>;` in a trigger body (codeTriggerProgram
+        @ TK_SELECT step).  Result columns were just evaluated above (the
+        evaluation matters for side-effects: RAISE() emits OP_Halt inside
+        ExprCode), but no per-row output is needed.  Mirrors selectInnerLoop's
+        SRT_Discard arm (select.c:1377..1380). }
+    end
+    else if pDest^.eDest in [SRT_Queue, SRT_DistQueue] then
+      EmitOrderedQueueRow(nResultCol)
+    else
+      EmitTableRow(nResultCol);
+  end;
+
+  { select.c:7257..7288.  Only the first subquery can be the outer
+    loop.  An earlier CROSS or outer join can rule out that order. }
+  function FromClauseTermCanBeCoroutine(pSources: PSrcList; iSrc: i32): Boolean;
+  var
+    a: PSrcItem;
+    pUse: PCteUse;
+    j: i32;
+  begin
+    Result := False;
+    a := SrcListItems(pSources);
+    if (a[iSrc].fg.fgBits2 and u8($02)) <> 0 then  { isCte }
+    begin
+      pUse := a[iSrc].u2.pCteUse;
+      if (pUse <> nil)
+         and ((pUse^.eM10d = u8(0))  { M10d_Yes }
+              or ((pUse^.nUse >= 2) and (pUse^.eM10d <> u8(2)))) then Exit;  { M10d_No }
+    end;
+    if (a[0].fg.jointype and JT_LTORJ) <> 0 then Exit;
+    if not OptimizationEnabled(pParse^.db, SQLITE_Coroutines) then Exit;
+    if isSelfJoinView(pSources, @a[iSrc], iSrc + 1, pSources^.nSrc) <> nil then Exit;
+
+    if iSrc = 0 then
+      Exit((pSources^.nSrc = 1) or ((a[1].fg.jointype and JT_CROSS) <> 0)
+           or ((p^.selFlags and SF_UpdateFrom) = 0));
+    if (p^.selFlags and SF_UpdateFrom) <> 0 then Exit;
+    for j := iSrc downto 0 do
+    begin
+      if (a[j].fg.jointype and (JT_OUTER or JT_CROSS)) <> 0 then Exit;
+      if (j < iSrc) and ((a[j].fg.fgBits and SRCITEM_FG_IS_SUBQUERY) <> 0) then Exit;
+    end;
+    Result := True;
+  end;
+
+  { select.c:8043..8062.  An eligible source yields rows directly.
+    In particular, re-entering an aggregate from an outer row restarts
+    its coroutine instead of reusing a cached temporary table. }
+  function CodeFromCoroutine(pSource: PSrcItem): i32;
+  var
+    pSubq: PSubquery;
+    dest: TSelectDest;
+    savedExplain: i32;
+  begin
+    pSubq := pSource^.u4.pSubq;
+    Inc(pParse^.nMem);
+    pSubq^.regReturn := pParse^.nMem;
+    pSubq^.addrFillSub := sqlite3VdbeCurrentAddr(v) + 1;
+    sqlite3VdbeAddOp3(v, OP_InitCoroutine, pSubq^.regReturn, 0, pSubq^.addrFillSub);
+    sqlite3SelectDestInit(@dest, SRT_Coroutine, pSubq^.regReturn);
+    savedExplain := pParse^.addrExplain;
+    sqlite3VdbeExplain(pParse, 1, 'CO-ROUTINE %!S', [Pointer(pSource)]);
+    Result := sqlite3Select(pParse, pSubq^.pSelect, @dest);
+    pParse^.addrExplain := savedExplain;
+    if Result <> SQLITE_OK then Exit;
+    pSource^.pSTab^.nRowLogEst := pSubq^.pSelect^.nSelectRow;
+    pSource^.fg.fgBits := pSource^.fg.fgBits or SRCITEM_FG_VIA_COROUTINE;
+    pSubq^.regResult := dest.iSdst;
+    sqlite3VdbeEndCoroutine(v, pSubq^.regReturn);
+    sqlite3VdbeJumpHere(v, pSubq^.addrFillSub - 1);
+    sqlite3ClearTempRegCache(pParse);
+  end;
 
   { select.c:8122..8128 — a correlated CTE needs its own materialisation
     at each use, including a use inside another scalar subquery (with3-4.1). }
@@ -35453,15 +35211,177 @@ var
     pUse^.nRowEst := pSource^.u4.pSubq^.pSelect^.nSelectRow;
   end;
 
+  { select.c:8043..8128.  Generate the source now so the planner has
+    the row estimate.  sqlite3WhereBegin starts the coroutine or calls
+    the fill routine after LIMIT and independent WHERE terms. }
+  function CodeFromSubqueries(pSources: PSrcList): i32;
+  var
+    iSrc, addrSkip, addrOnce, savedExplain: i32;
+    pSource, pPrior: PSrcItem;
+    pUse: PCteUse;
+    pSubq: PSubquery;
+    dest: TSelectDest;
+  begin
+    Result := SQLITE_OK;
+    for iSrc := 0 to pSources^.nSrc - 1 do
+    begin
+      pSource := @SrcListItems(pSources)[iSrc];
+      { sqlite3MultiValues has already emitted a VALUES source.  Reuse
+        only that source.  Any enclosing SELECT still has to evaluate
+        its own projection, filters and ordering before aggregation. }
+      if ((pSource^.fg.fgBits and SRCITEM_FG_IS_SUBQUERY) = 0)
+         or ((pSource^.fg.fgBits and SRCITEM_FG_VIA_COROUTINE) <> 0)
+         or (pSource^.pSTab = nil) then Continue;
+      pSubq := pSource^.u4.pSubq;
+      if (pSubq = nil) or (pSubq^.pSelect = nil) then Continue;
+      if pSource^.iCursor < 0 then
+      begin
+        pSource^.iCursor := pParse^.nTab;
+        Inc(pParse^.nTab);
+      end;
+
+      if FromClauseTermCanBeCoroutine(pSources, iSrc) then
+      begin
+        Result := CodeFromCoroutine(pSource);
+        if Result <> SQLITE_OK then Exit;
+        Continue;
+      end;
+
+      { A second reference needs a live original cursor before OpenDup.
+        As in tag-select-0484/0486, call the original routine here. }
+      pUse := nil;
+      if (pSource^.fg.fgBits2 and u8($02)) <> 0 then  { isCte }
+        pUse := pSource^.u2.pCteUse;
+      if (pUse <> nil) and (pUse^.addrM9e > 0) then
+      begin
+        sqlite3VdbeAddOp2(v, OP_Gosub, pUse^.regRtn, pUse^.addrM9e);
+        if pSource^.iCursor <> pUse^.iCur then
+          sqlite3VdbeAddOp2(v, OP_OpenDup, pSource^.iCursor, pUse^.iCur);
+        pSubq^.pSelect^.nSelectRow := pUse^.nRowEst;
+        Continue;
+      end;
+      pPrior := isSelfJoinView(pSources, pSource, 0, iSrc);
+      if pPrior <> nil then
+      begin
+        if pPrior^.u4.pSubq^.addrFillSub <> 0 then
+          sqlite3VdbeAddOp2(v, OP_Gosub, pPrior^.u4.pSubq^.regReturn,
+                            pPrior^.u4.pSubq^.addrFillSub);
+        sqlite3VdbeAddOp2(v, OP_OpenDup, pSource^.iCursor, pPrior^.iCursor);
+        pSubq^.pSelect^.nSelectRow := pPrior^.u4.pSubq^.pSelect^.nSelectRow;
+        Continue;
+      end;
+
+      { tag-select-0488.  Only independent sources can reuse their rows. }
+      Inc(pParse^.nMem);
+      pSubq^.regReturn := pParse^.nMem;
+      addrSkip := sqlite3VdbeAddOp0(v, OP_Goto);
+      pSubq^.addrFillSub := addrSkip + 1;
+      pSource^.fg.fgBits := pSource^.fg.fgBits or SRCITEM_FG_IS_MATERIALIZED;
+      addrOnce := 0;
+      if (pSource^.fg.fgBits and SRCITEM_FG_IS_CORRELATED) = 0 then
+        addrOnce := sqlite3VdbeAddOp0(v, OP_Once);
+
+      savedExplain := pParse^.addrExplain;
+      sqlite3VdbeExplain(pParse, 1, 'MATERIALIZE %!S', [Pointer(pSource)]);
+      sqlite3VdbeAddOp2(v, OP_OpenEphemeral, pSource^.iCursor, pSource^.pSTab^.nCol);
+      sqlite3SelectDestInit(@dest, SRT_EphemTab, pSource^.iCursor);
+      Result := sqlite3Select(pParse, pSubq^.pSelect, @dest);
+      pParse^.addrExplain := savedExplain;
+      if Result <> SQLITE_OK then Exit;
+      pSource^.pSTab^.nRowLogEst := pSubq^.pSelect^.nSelectRow;
+      if addrOnce <> 0 then sqlite3VdbeJumpHere(v, addrOnce);
+      sqlite3VdbeAddOp2(v, OP_Return, pSubq^.regReturn, pSubq^.addrFillSub);
+      sqlite3VdbeJumpHere(v, addrSkip);
+      sqlite3ClearTempRegCache(pParse);
+      if pUse <> nil then SaveCteMaterialization(pUse, pSource);
+    end;
+  end;
+
+  { select.c:8206..8249,8374..8438. Even a single aggregate row can
+    have extra accumulators in ORDER BY. Their position relative to
+    HAVING determines the order in which the aggregate steps run. }
+  function PrepareAggregate(var iEnd: i32): i32;
+  var
+    pFunc: PExpr;
+    j: i32;
+  begin
+    Result := CodeFromSubqueries(p^.pSrc);
+    if Result <> SQLITE_OK then Exit;
+    addrSorter := OpenOrderBySorter(p^.pOrderBy <> nil);
+    iEnd := sqlite3VdbeMakeLabel(pParse);
+    if (p^.selFlags and SF_FixedLimit) = 0 then p^.nSelectRow := 320;
+    if p^.pLimit <> nil then computeLimitRegisters(pParse, p, iEnd);
+    ConfigureOrderBySorter;
+    if p^.pGroupBy = nil then p^.nSelectRow := 0
+    else if p^.nSelectRow > 66 then p^.nSelectRow := 66;
+
+    pAggI2 := PAggInfo(sqlite3DbMallocZero(pParse^.db, SizeOf(TAggInfo)));
+    if pAggI2 = nil then Exit(SQLITE_NOMEM);
+    if sqlite3ParserAddCleanup(pParse, @agginfoFreeCleanup, pAggI2) = nil then
+      Exit(SQLITE_NOMEM);
+    pAggI2^.selId := p^.selId;
+    pAggI2^.pGroupBy := p^.pGroupBy;
+    if p^.pGroupBy <> nil then pAggI2^.nSortingColumn := p^.pGroupBy^.nExpr;
+    FillChar(sNCAgg, SizeOf(sNCAgg), 0);
+    sNCAgg.pParse := pParse;
+    sNCAgg.pSrcList := p^.pSrc;
+    sNCAgg.uNC.pAggInfo := pAggI2;
+    sNCAgg.ncFlags := NC_UAggInfo;
+
+    { Mark any ordinary aggregates still represented by TK_FUNCTION
+      before comparing expressions for reuse in analyzeAggregate. }
+    markAggregateInExprList(pParse, pEList);
+    markAggregateInExprList(pParse, p^.pOrderBy);
+    markAggregateInExpr(pParse, p^.pHaving);
+    sqlite3ExprAnalyzeAggList(@sNCAgg, pEList);
+    sqlite3ExprAnalyzeAggList(@sNCAgg, p^.pOrderBy);
+    if p^.pHaving <> nil then
+    begin
+      if p^.pGroupBy <> nil then havingToWhere(pParse, p);
+      sqlite3ExprAnalyzeAggregates(@sNCAgg, p^.pHaving);
+    end;
+    pAggI2^.nAccumulator := pAggI2^.nColumn;
+
+    { Probe before analyzeAggFuncArgs converts TK_COLUMN and obscures
+      the NOT NULL property used by minMaxQuery. }
+    if (p^.pGroupBy = nil) and (p^.pHaving = nil) and (pAggI2^.nFunc = 1) then
+    begin
+      minMaxFlag := minMaxQuery(pParse^.db, pAggI2^.aFunc[0].pFExpr,
+                                @pMinMaxOrderBy);
+      if (pMinMaxOrderBy <> nil) and (sqlite3ParserAddCleanup(pParse,
+          @sqlite3ExprListDeleteGeneric, pMinMaxOrderBy) = nil) then Exit(SQLITE_NOMEM);
+    end;
+    analyzeAggFuncArgs(pAggI2, @sNCAgg);
+    if pParse^.db^.mallocFailed <> 0 then Exit(SQLITE_NOMEM);
+    if pParse^.nErr <> 0 then Exit(SQLITE_ERROR);
+    {$IFDEF SQLITE_DEBUG}
+    if (sqlite3TreeTrace and $20) <> 0 then
+      sqlite3DebugPrintf('After aggregate analysis %p:'#10, [Pointer(pAggI2)]);
+    {$ENDIF}
+
+    { Window functions use the window rewrite. A bare FILTER belongs
+      to its ordinary aggregate. }
+    for j := 0 to pAggI2^.nFunc - 1 do
+    begin
+      pFunc := pAggI2^.aFunc[j].pFExpr;
+      if ExprHasProperty(pFunc, EP_WinFunc) and
+         ((pFunc^.y.pWin = nil) or (pFunc^.y.pWin^.eFrmType <> TK_FILTER)) then
+      begin
+        canUseAgg := False;
+        break;
+      end;
+    end;
+  end;
+
 begin
   if (pParse = nil) or (p = nil) then begin Result := SQLITE_MISUSE; Exit; end;
-  fCoroFallThru := False;
   { select.c:7603 — create (or fetch) the VDBE before name resolution so
     that the DQS-literal recorder (sqlite3VdbeAddDblquoteStr, reached via
     sqlite3SelectPrep -> lookupName) has a non-nil pParse^.pVdbe to append
     to.  Mirrors C, where `v = sqlite3GetVdbe(pParse)` runs at the top of
     sqlite3Select, before sqlite3SelectPrep. }
-  sqlite3GetVdbe(pParse);
+  v := sqlite3GetVdbe(pParse);
+  if v = nil then Exit(SQLITE_NOMEM);
   { select.c:7608 — top-of-sqlite3Select authorizer check.  Fires
     SQLITE_SELECT with an empty 6th-arg context for the outer query (and,
     via the recursive sqlite3Select calls, with the FROM-item name for
@@ -35479,6 +35399,9 @@ begin
     NULL init via SelectInit; Pas locals start as garbage, so we initialise
     explicitly. }
   pAggI2 := nil;
+  pMinMaxOrderBy := nil;
+  minMaxFlag := WHERE_ORDERBY_NORMAL;
+  addrSorter := -1;
   {$IFDEF SQLITE_DEBUG}
   { 10.1.42.a — TREETRACE(0x1) "begin processing" (select.c:7610).
     Verbatim: `TREETRACE(0x1,pParse,p,("begin processing:\n",
@@ -35517,25 +35440,8 @@ begin
     end;
     p^.selFlags := p^.selFlags and (not u32(SF_Distinct));
   end;
-  { 9.4.divbug.44 — Pas-only workaround for the missing SRT_Set sort path.
-    C's selectInnerLoop/generateSortTail both implement an SRT_Set arm
-    (select.c:1384..1407 and 1837..1843) so an `IN (SELECT ... ORDER BY x)`
-    subquery sorts into the eph table and the set is populated correctly.
-    Our 31351..31354 sort gate only accepts SRT_Output / SRT_EphemTab /
-    SRT_Coroutine, and 31465..31470 bails on any other destination with a
-    leftover ORDER BY — so SRT_Set + ORDER BY produced an empty eph cursor
-    and the parent `b IN (…)` test always failed (misc3-4.3 returned 0).
-    Until the full SRT_Set sort path lands, drop the superfluous ORDER BY
-    for SRT_Set with no LIMIT (the set contents are order-independent —
-    see C's own comment at select.c:1386..1389).  With LIMIT the order
-    matters; leave that case alone so the existing bail still fires. }
-  if (pDest <> nil) and (pDest^.eDest = SRT_Set)
-     and (p^.pOrderBy <> nil) and (p^.pLimit = nil) then
-  begin
-    sqlite3ParserAddCleanup(pParse,
-      @sqlite3ExprListDeleteGeneric, p^.pOrderBy);
-    p^.pOrderBy := nil;
-  end;
+  { SRT_Set keeps ORDER BY even without LIMIT. It can turn DISTINCT
+    into GROUP BY and supply the result from a sort key (select.c:8151). }
   sqlite3SelectPrep(pParse, p, nil);
   if pParse^.nErr <> 0 then begin Result := SQLITE_ERROR; Exit; end;
   {$IFDEF SQLITE_DEBUG}
@@ -35580,19 +35486,8 @@ begin
   end;
 
   selectMarkAggregate(pParse, p);
-  { resolve.c:1330 — for an aggregate query, flip every aggregate-function
-    call in the result list from TK_FUNCTION to TK_AGG_FUNCTION now, during
-    the analysis phase, exactly as C's resolveExprStep does during name
-    resolution.  C performs this flip eagerly so that downstream analysis
-    (notably countOfViewOptimization at select.c:7924, which tests
-    pExpr->op==TK_AGG_FUNCTION) sees the rewritten node.  This Pas port
-    otherwise defers the flip into the aggregate-codegen path
-    (markAggregateInExprList at codegen.pas:37411 etc.), which runs AFTER
-    count-of-view — so `SELECT count(*) FROM <compound-view>` never matched
-    the count-of-view shape (pushdown-3.8).  Gate on SF_Aggregate so that
-    non-aggregate queries are untouched (their deferred-flip path raises the
-    correct "misuse of aggregate" diagnostic via a NULL pAggInfo).  The
-    later markAggregateInExprList calls re-run idempotently. }
+  { Ensure any remaining calls are marked before countOfViewOptimization
+    checks for TK_AGG_FUNCTION (select.c:7924, pushdown-3.8). }
   if (p^.selFlags and SF_Aggregate) <> 0 then
     markAggregateInExprList(pParse, p^.pEList);
   { Mirror select.c:7682..7684 — emit OP_ResultRow column names early (BEFORE
@@ -35602,7 +35497,9 @@ begin
     result Expr is rewritten to the underlying table column (colname-9.211:
     `SELECT t1.a AS n, v3.a FROM t1 JOIN v3` — v3.a must report 'a', not 'c').
     Also keeps names published before compound + multiSelectByMerge dispatch
-    so sqlite3_column_count is non-zero for compound SELECTs. }
+    so sqlite3_column_count is non-zero for compound SELECTs. Internal
+    queries, including an aggregate moved into a subquery by the window
+    rewrite, must leave the statement's RETURNING columns alone. }
   if pDest^.eDest = SRT_Output then begin
     if sqlite3GetVdbe(pParse) <> nil then
       sqlite3GenerateColumnNames(pParse, p);
@@ -35614,11 +35511,8 @@ begin
        LEFT JOIN  -> JOIN
       RIGHT JOIN  -> JOIN
        FULL JOIN  -> RIGHT JOIN (then later -> LEFT JOIN if applicable)
-    via sqlite3ExprImpliesNonNullRow + unsetJoinExpr.  This is the inline
-    "outer FROM-clause optimization loop" arm — the surrounding
-    flattenSubquery / ORDER-BY-drop arms remain deferred under
-    10.1.42.a.5 / 10.1.42.a.8.  Only fires when p^.pPrior = nil (not a
-    compound) per C precondition. }
+    via sqlite3ExprImpliesNonNullRow + unsetJoinExpr. This loop also
+    handles ORDER BY elimination and flattening for every FROM source. }
   pTabList := p^.pSrc;
   if (p^.pPrior = nil) and (pTabList <> nil) then
   begin
@@ -35635,22 +35529,6 @@ begin
       pItem := @SrcListItems(pTabList)[i];
       pTab  := pItem^.pSTab;
       Assert(pTab <> nil);
-      { minmax4 / filter1-1.8 — C resolves every FROM-clause subquery during
-        sqlite3SelectPrep (resolveSelectStep, resolve.c:1961..1964), which sets
-        SF_Aggregate on any aggregate sub-SELECT BEFORE this outer optimization
-        loop runs.  This Pas port's sqlite3SelectPrep does NOT mark nested
-        FROM-subqueries aggregate, so the SF_Aggregate guards consulted just
-        below — the superfluous-ORDER-BY drop (select.c:7795), the unused-
-        result-column null-out inside disableUnusedSubqueryResultColumns
-        (select.c:5305), and the later flattenSubquery skip (select.c:7795) —
-        would all fire on an aggregate subquery whose aggregate result column
-        the outer doesn't reference (e.g. `SELECT p FROM (SELECT p,min(q) ..)`),
-        nulling min(q) to TK_NULL and flattening the subquery into a plain scan
-        that returns every row instead of the single aggregated row.  Mark the
-        subquery aggregate here, mirroring C's pre-resolved state. }
-      if SrcItemIsSubquery(pItem^.fg) and (pItem^.u4.pSubq <> nil)
-         and (pItem^.u4.pSubq^.pSelect <> nil) then
-        selectMarkAggregateCompound(pParse, pItem^.u4.pSubq^.pSelect);
       if ((pItem^.fg.jointype and (JT_LEFT or JT_LTORJ)) <> 0)
          and (sqlite3ExprImpliesNonNullRow(p^.pWhere, pItem^.iCursor,
                 i32(pItem^.fg.jointype and JT_LTORJ)) <> 0)
@@ -35734,25 +35612,34 @@ begin
         end;
       end;
 
-      { 10.1.42.a.8 — Omit a FROM-clause subquery's superfluous ORDER BY
-        (select.c:7822..7838, tag-select-0230).  Only meaningful when the
-        i-th FROM item is itself a subquery; mirror C's "no further action
-        if not a subquery" gate (select.c:7772) plus the MATERIALIZED-CTE
-        fence (7784) and SF_Aggregate skip (7795).  Conditions (1)..(6)
-        from the C comment block are encoded directly in the predicate. }
-      if SrcItemIsSubquery(pItem^.fg) and (pItem^.u4.pSubq <> nil) then
-        pSubFC := pItem^.u4.pSubq^.pSelect
-      else
-        pSubFC := nil;
-      if (pSubFC <> nil)
-         { MATERIALIZED CTE optimisation fence (select.c:7784). }
-         and not (((pItem^.fg.fgBits2 and u8($02)) <> 0)
-                  and (pItem^.u2.pCteUse <> nil)
-                  and (pItem^.u2.pCteUse^.eM10d = u8(0))) { passqlite3parser.M10d_Yes }
-         { Aggregate sub-SELECT skip (select.c:7795). }
-         and ((pSubFC^.selFlags and SF_Aggregate) = 0)
-         { ORDER BY drop preconditions (select.c:7826..7832). }
-         and (pSubFC^.pOrderBy <> nil)
+      { select.c:7771..7797. A MATERIALIZED CTE or an aggregate
+        subquery keeps its ORDER BY and cannot be flattened. Mark all
+        arms before testing aggregate restrictions (select4-17.2).
+        The Pascal resolver can leave GROUP BY or HAVING unmarked. }
+      if not SrcItemIsSubquery(pItem^.fg) or (pItem^.u4.pSubq = nil)
+         or (pItem^.u4.pSubq^.pSelect = nil) then
+      begin
+        Inc(i);
+        Continue;
+      end;
+      pSubFC := pItem^.u4.pSubq^.pSelect;
+      selectMarkAggregateCompound(pParse, pSubFC);
+      if (((pItem^.fg.fgBits2 and u8($02)) <> 0)  { isCte }
+          and (pItem^.u2.pCteUse <> nil)
+          and (pItem^.u2.pCteUse^.eM10d = u8(0)))  { M10d_Yes }
+         or ((pSubFC^.selFlags and (SF_Aggregate or SF_HasAgg)) <> 0)
+         or (pSubFC^.pGroupBy <> nil) or (pSubFC^.pHaving <> nil) then
+      begin
+        Inc(i);
+        Continue;
+      end;
+
+      { tag-select-0230 — omit a superfluous ORDER BY (select.c:7826..7838). }
+      if (pSubFC^.pOrderBy <> nil)
+         { C rewrites windows before this pass (select.c:7687). Here
+           defer omission until the rewritten SELECT has SF_OrderByReqd
+           (window.c:1084) and owns the original FROM terms. }
+         and (p^.pWin = nil)
          and ((p^.pOrderBy <> nil) or (pTabList^.nSrc > 1))   { (5) }
          and (pSubFC^.pLimit = nil)                            { (1) }
          and ((pSubFC^.selFlags and (SF_OrderByReqd or SF_Recursive)) = 0) { (2)(6) }
@@ -35772,200 +35659,41 @@ begin
         pSubFC^.pOrderBy := nil;
       end;
 
-      { tag-select-0240 — attempt to flatten a multi-source FROM subquery
-        (select.c:7866..7871).  The single-source (nSrc=1) flatten is handled
-        later in the per-FROM-item codegen path (the Phase 6.13(b)-fl wiring),
-        which TestExplainParity already pins byte-for-byte; only the
-        multi-source outer query (nSrc>1) was never offered to the flattener,
-        so its FROM subqueries were always materialised into ephemeral tables
-        (select6-8.3 / 8.6).  Mirror C: skip MATERIALIZED-CTE fences
-        (select.c:7785) and aggregate subqueries (select.c:7796), apply the
-        complex-result ORDER BY guard (select.c:7857..7864), then call
-        flattenSubquery and, on success, restart the FROM scan (i := -1, C
-        select.c:7870) because cursor numbering and the FROM list changed. }
-      if (pTabList^.nSrc > 1)
-         and SrcItemIsSubquery(pItem^.fg) and (pItem^.u4.pSubq <> nil)
-         and (pItem^.u4.pSubq^.pSelect <> nil)
-         { whereL-110 — compound (UNION ALL) FROM subqueries DO flatten in this
-           multi-source loop, exactly as in C (select.c:4400..4427 restriction
-           (17) permits them).  flattenSubquery rewrites the OUTER p into a
-           compound (select.c:4490..4527); in C the compound dispatch
-           (multiSelect, select.c:7884) runs right AFTER the FROM-clause
-           optimisation loop, so the rewritten p is coded arm-by-arm.  This Pas
-           port dispatches compounds BEFORE this loop, so when a flatten turns
-           p compound we re-dispatch via a recursive sqlite3Select call below
-           (same device as the single-source compound flatten at the
-           bDidSingleFlatten site).  NOTE upfrom1-5.1: an earlier attempt
-           (fe6d56d) that flattened compounds here WITHOUT the recursive
-           re-dispatch coded only the rightmost arm / SIGSEGVd; the re-dispatch
-           is what makes this sound.  The re-dispatch lands in this port's
-           UNION ALL compound dispatch arm, which only supports the dest set
-           listed at its gate (SRT_Output/EphemTab/Set/Mem/Coroutine/Exists/
-           Fifo/DistFifo/Queue/DistQueue) — for any other dest (notably
-           SRT_Upfrom: `UPDATE t3 SET (c,b)=(SELECT 3,4) FROM t1, t2` with t2
-           a UNION ALL view, upfrom1-5.1) keep the pre-fe6d56d behaviour of
-           materialising the compound subquery into an ephemeral table, which
-           keeps every arm and matches the oracle. }
-         and ((pItem^.u4.pSubq^.pSelect^.pPrior = nil)
-              or (pDest^.eDest = SRT_Output) or (pDest^.eDest = SRT_EphemTab)
-              or (pDest^.eDest = SRT_Set) or (pDest^.eDest = SRT_Mem)
-              or (pDest^.eDest = SRT_Coroutine) or (pDest^.eDest = SRT_Exists)
-              or (pDest^.eDest = SRT_Fifo) or (pDest^.eDest = SRT_DistFifo)
-              or (pDest^.eDest = SRT_Queue) or (pDest^.eDest = SRT_DistQueue))
-         then
-         { C also flattens FROM items that are the right operand of an outer
-           join (flattenSubquery's isOuterJoin path wraps the substituted
-           result columns in TK_IF_NULL_ROW).  This was previously skipped
-           because the TK_IF_NULL_ROW codegen arm was missing — a substituted
-           constant column yielded NULL instead of the constant.  Now that the
-           expr.c:5602..5639 TK_IF_NULL_ROW arm is ported (with the
-           okConstFactor defense), outer-join multi-source subqueries flatten
-           faithfully (fts3join-4.2). }
+      { select.c:7857..7864. A coroutine yields rows in ORDER BY order,
+        so functions and subqueries only run for rows the caller uses.
+        Test this after removing any superfluous ORDER BY. }
+      if (pSubFC^.pOrderBy <> nil) and (i = 0)
+         and ((p^.selFlags and SF_ComplexResult) <> 0)
+         and ((pTabList^.nSrc = 1)
+              or ((SrcListItems(pTabList)[1].fg.jointype
+                   and (JT_OUTER or JT_CROSS)) <> 0)) then
       begin
-        pSubFC := pItem^.u4.pSubq^.pSelect;
-        { Compound subquery: mark nested aggregate state on every arm first
-          (this port resolves it late) so the SF_Aggregate gate below and
-          flattenSubquery's per-arm restriction (17b) see it — same device as
-          the restart loop.  Non-compound subqueries keep the pre-existing
-          (pinned) behavior of this loop. }
-        if pSubFC^.pPrior <> nil then
-          selectMarkAggregateCompound(pParse, pSubFC);
-        { C flattens CTE-backed FROM subqueries in this pass too; the only CTE
-          skip is the MATERIALIZED (M10d_Yes) optimisation fence
-          (select.c:7785).  NOT MATERIALIZED nested CTEs must flatten so that
-          deeply-nested CTE joins accumulate FROM terms and trip the
-          "too many FROM clause terms" limit during prepare (with1-22.1). }
-        if not (((pItem^.fg.fgBits2 and u8($02)) <> 0)          { isCte fence }
-                and (pItem^.u2.pCteUse <> nil)
-                and (pItem^.u2.pCteUse^.eM10d = u8(0)))         { M10d_Yes }
-           and ((pSubFC^.selFlags and SF_Aggregate) = 0)        { 7796 }
-           { Complex-result ORDER BY guard (select.c:7857..7864). }
-           and not ((pSubFC^.pOrderBy <> nil)
-                    and (i = 0)
-                    and ((p^.selFlags and SF_ComplexResult) <> 0)
-                    and ((pTabList^.nSrc = 1)
-                         or ((SrcListItems(pTabList)[1].fg.jointype
-                              and (JT_OUTER or JT_CROSS)) <> 0)))
-        then
+        Inc(i);
+        Continue;
+      end;
+
+      { tag-select-0240 — select.c:7866..7876. Restart with the new
+        FROM list after each flatten, including single-source wrappers.
+        Keep compound sources intact for destinations unsupported by
+        this port's UNION ALL dispatch (SRT_Upfrom, upfrom1-5.1). }
+      if ((pSubFC^.pPrior = nil)
+          or (pDest^.eDest in [SRT_Output, SRT_EphemTab, SRT_Set, SRT_Mem,
+                               SRT_Coroutine, SRT_Exists, SRT_Fifo, SRT_DistFifo,
+                               SRT_Queue, SRT_DistQueue]))
+         and (flattenSubquery(pParse, p, i,
+                i32(Ord((p^.selFlags and SF_Aggregate) <> 0))) <> 0) then
+      begin
+        if pParse^.nErr <> 0 then begin Result := SQLITE_ERROR; Exit; end;
+        if p^.pPrior <> nil then
         begin
-          if flattenSubquery(pParse, p, i, i32(Ord((p^.selFlags and SF_Aggregate) <> 0))) <> 0 then
-          begin
-            if pParse^.nErr <> 0 then begin Result := SQLITE_ERROR; Exit; end;
-            if p^.pPrior <> nil then
-            begin
-              { Flattening a compound (UNION ALL) FROM subquery rewrote the
-                outer p itself into a compound (select.c:4490..4527).  C falls
-                through to multiSelect at select.c:7884; this port's compound
-                dispatch already ran, so re-dispatch p through sqlite3Select
-                (same device as the single-source bDidSingleFlatten site). }
-              Result := sqlite3Select(pParse, p, pDest);
-              Exit;
-            end;
-            pTabList := p^.pSrc;
-            i := 0;    { C: i = -1 then for-loop i++ -> restart scan at 0 }
-            Continue;
-          end;
-          pTabList := p^.pSrc;
+          { Flattening UNION ALL made the parent compound (whereL-110). }
+          Result := sqlite3Select(pParse, p, pDest);
+          Exit;
         end;
+        pTabList := p^.pSrc;
+        i := 0;
+        Continue;
       end;
-
-      { 10.1.42.a.9 — Predicate push-down + unused result-column null-out.
-        Mirrors select.c:8000..8036 (tag-select-0420 / tag-select-0440).
-        Only meaningful when the i-th FROM item is a subquery.  C runs
-        these after flattenSubquery's per-item codegen pass — Pas runs
-        flattenSubquery later (in the per-item codegen path), so this
-        loop applies the optimisations to the raw subquery WHERE/EList
-        before the flatten attempt sees them. }
-      if SrcItemIsSubquery(pItem^.fg) and (pItem^.u4.pSubq <> nil) then
-        pSubFC := pItem^.u4.pSubq^.pSelect
-      else
-        pSubFC := nil;
-      { In C the FROM-subquery flatten runs in the analysis phase, BEFORE this
-        predicate push-down loop (select.c flatten ~7866 then push-down ~8000),
-        so a flatten-eligible single-source view is already flattened and is
-        never offered to pushDownWhereTerms.  This Pas port defers the
-        single-source flatten to the per-FROM-item codegen path
-        (codegen.pas:~38324), which runs AFTER this loop.  If push-down copied
-        the outer WHERE terms into pSub->pWhere here and the subquery were then
-        flattened, flattenSubquery's pSub->pWhere merge (codegen.pas:16191)
-        would re-AND those pushed copies onto the parent WHERE that still holds
-        the originals — duplicating (and reordering) every body term
-        (fts3aux1-2.1.2.2 / 2.1.3.2: the full-scan visit count doubled and the
-        residual EQ jumped ahead of a non-deterministic body function).  Mirror
-        C's phase ordering by skipping push-down for a FROM item that the late
-        single-source flatten will absorb (gate mirrors codegen.pas:38324..38359). }
-      bWillFlatten := (pSubFC <> nil)
-         and (p^.pPrior = nil) and (pTabList^.nSrc = 1)
-         { select.c:4317, restriction (25). Pure windows block flattening
-           even though they have no ordinary aggregate. }
-         and (p^.pWin = nil) and (pSubFC^.pWin = nil)
-         and ((p^.selFlags and SF_Aggregate) = 0)
-         and (pItem^.pSTab <> nil)
-         and ((pSubFC^.selFlags and SF_Aggregate) = 0)
-         and (pSubFC^.pGroupBy = nil)
-         and (pSubFC^.pHaving = nil)
-         and ((pSubFC^.selFlags and SF_HasAgg) = 0)
-         { When the inner is a compound, the late flatten enforces
-           restriction (17h): the corresponding result-set expressions in
-           all arms must share the same affinity (select.c:4209 /
-           codegen.pas:16761).  If they differ, flatten is blocked and the
-           subquery is coded as a CO-ROUTINE — in which case push-down of
-           the outer WHERE into each arm IS performed (pushdown-3.6).  Do
-           not over-predict flatten here, or push-down is wrongly skipped.
-           Likewise a UNION/INTERSECT/EXCEPT (non-UNION-ALL) compound, or any
-           arm that is DISTINCT/aggregate/windowed, fails flatten restriction
-           (17a/17b/17e); such a subquery is also coded as a CO-ROUTINE and
-           the outer WHERE must be pushed into each arm (bestindexE-2.2.2). }
-         and ((pSubFC^.pPrior = nil)
-              or ((compoundHasDifferentAffinities(pSubFC) = 0)
-                  and (compoundFlatten17abe(pSubFC) <> 0)));
-      if (pSubFC <> nil)
-         and (not bWillFlatten)
-         { CTE eligibility gate (select.c:8005..8006). }
-         and (((pItem^.fg.fgBits2 and u8($02)) = 0)
-              or ((pItem^.u2.pCteUse <> nil)
-                  and (pItem^.u2.pCteUse^.eM10d <> u8(0))  { M10d_Yes }
-                  and (pItem^.u2.pCteUse^.nUse < 2)))
-         and OptimizationEnabled(pParse^.db, SQLITE_PushDown) then
-      begin
-        if pushDownWhereTerms(pParse, pSubFC, p^.pWhere, pTabList, i) <> 0 then
-        begin
-          {$IFDEF SQLITE_DEBUG}
-          { TREETRACE(0x4000) "After WHERE-clause push-down into subquery %d"
-            (select.c:8011..8013). }
-          if (sqlite3TreeTrace and $4000) <> 0 then
-            sqlite3DebugPrintf(
-              'After WHERE-clause push-down into subquery %d:'#10,
-              [pSubFC^.selId]);
-          {$ENDIF}
-          Assert((pItem^.u4.pSubq^.pSelect <> nil)
-                 and ((pSubFC^.selFlags and SF_PushDown) <> 0));
-        end
-        else
-        begin
-          {$IFDEF SQLITE_DEBUG}
-          if (sqlite3TreeTrace and $4000) <> 0 then
-            sqlite3DebugPrintf('WHERE-clause push-down not possible'#10, []);
-          {$ENDIF}
-        end;
-      end;
-
-      { Null-out unused subquery result columns — select.c:8021..8036
-        (tag-select-0440).  Gated on SQLITE_NullUnusedCols. }
-      if (pSubFC <> nil)
-         and OptimizationEnabled(pParse^.db, SQLITE_NullUnusedCols)
-         and (disableUnusedSubqueryResultColumns(pItem) <> 0) then
-      begin
-        {$IFDEF SQLITE_DEBUG}
-        { TREETRACE(0x4000) "Change unused result columns to NULL for
-          subquery %d" (select.c:8030..8033). }
-        if (sqlite3TreeTrace and $4000) <> 0 then
-          sqlite3DebugPrintf(
-            'Change unused result columns to NULL for subquery %d:'#10,
-            [pSubFC^.selId]);
-        {$ENDIF}
-      end;
-
       Inc(i);
     end;
   end;
@@ -36050,6 +35778,59 @@ begin
         sqlite3AuthCheck(pParse, SQLITE_READ_AUTH, pItem^.zName,
                          PAnsiChar(''), zAuthDb);
       end;
+
+      { select.c:7981..8036. Only push predicates and prune unused
+        columns on sources left after flattening. Compound SELECTs
+        run this pass on each arm during compound dispatch below. }
+      if (p^.pPrior <> nil) or not SrcItemIsSubquery(pItem^.fg)
+         or (pItem^.u4.pSubq = nil) or (pItem^.u4.pSubq^.addrFillSub <> 0) then
+        Continue;
+      pSubFC := pItem^.u4.pSubq^.pSelect;
+      if (pSubFC <> nil)
+         { CTE eligibility gate (select.c:8005..8006). }
+         and (((pItem^.fg.fgBits2 and u8($02)) = 0)
+              or ((pItem^.u2.pCteUse <> nil)
+                  and (pItem^.u2.pCteUse^.eM10d <> u8(0))  { M10d_Yes }
+                  and (pItem^.u2.pCteUse^.nUse < 2)))
+         and OptimizationEnabled(pParse^.db, SQLITE_PushDown) then
+      begin
+        if pushDownWhereTerms(pParse, pSubFC, p^.pWhere, pTabList, i) <> 0 then
+        begin
+          {$IFDEF SQLITE_DEBUG}
+          { TREETRACE(0x4000) "After WHERE-clause push-down into subquery %d"
+            (select.c:8011..8013). }
+          if (sqlite3TreeTrace and $4000) <> 0 then
+            sqlite3DebugPrintf(
+              'After WHERE-clause push-down into subquery %d:'#10,
+              [pSubFC^.selId]);
+          {$ENDIF}
+          Assert((pItem^.u4.pSubq^.pSelect <> nil)
+                 and ((pSubFC^.selFlags and SF_PushDown) <> 0));
+        end
+        else
+        begin
+          {$IFDEF SQLITE_DEBUG}
+          if (sqlite3TreeTrace and $4000) <> 0 then
+            sqlite3DebugPrintf('WHERE-clause push-down not possible'#10, []);
+          {$ENDIF}
+        end;
+      end;
+
+      { Null-out unused subquery result columns — select.c:8021..8036
+        (tag-select-0440).  Gated on SQLITE_NullUnusedCols. }
+      if (pSubFC <> nil)
+         and OptimizationEnabled(pParse^.db, SQLITE_NullUnusedCols)
+         and (disableUnusedSubqueryResultColumns(pItem) <> 0) then
+      begin
+        {$IFDEF SQLITE_DEBUG}
+        { TREETRACE(0x4000) "Change unused result columns to NULL for
+          subquery %d" (select.c:8030..8033). }
+        if (sqlite3TreeTrace and $4000) <> 0 then
+          sqlite3DebugPrintf(
+            'Change unused result columns to NULL for subquery %d:'#10,
+            [pSubFC^.selId]);
+        {$ENDIF}
+      end;
     end;
   end;
 
@@ -36069,128 +35850,6 @@ begin
     sqlite3TreeViewSelect(nil, p, 0);
   end;
   {$ENDIF}
-
-  { tag-select-0240 (single-source) — flatten a single-source FROM subquery
-    here, in the FROM-clause analysis phase, BEFORE the DISTINCT->GROUP BY
-    transform below.  C runs flattenSubquery for every FROM term at
-    select.c:7867, which precedes both "After all FROM-clause analysis"
-    (8144) and the DISTINCT->GROUP BY transform (8151).  The Pas port also
-    has a deferred single-source flatten in the per-FROM-item codegen path,
-    but that runs AFTER the transform has set SF_Aggregate, whose
-    (SF_Aggregate)=0 guard then blocks the flatten — so
-        SELECT DISTINCT y FROM (SELECT y FROM t1) WHERE y<5 ORDER BY y
-    materialised the inner subquery and silently dropped the outer WHERE
-    (select6-4.3).  Flattening here, before the transform, restores C's
-    ordering: the subquery is absorbed into the outer and the outer WHERE
-    is applied.  When the inner is already flattened the deferred path's
-    SrcItemIsSubquery guard fails and it is skipped, so existing bytecode
-    (TestExplainParity) is unchanged.  Preconditions mirror the deferred
-    block (codegen.pas:~40476). }
-  bDidSingleFlatten := False;
-  if (p^.pPrior = nil) and (p^.pSrc <> nil) and (p^.pSrc^.nSrc = 1)
-     and ((p^.selFlags and SF_Aggregate) = 0)
-  then
-  begin
-    pItem := SrcListItems(p^.pSrc);
-    if (pItem^.pSTab <> nil)
-       and SrcItemIsSubquery(pItem^.fg)
-       and (pItem^.u4.pSubq <> nil)
-       and (pItem^.u4.pSubq^.pSelect <> nil) then
-      selectMarkAggregateCompound(pParse, pItem^.u4.pSubq^.pSelect);
-    if (pItem^.pSTab <> nil)
-       and SrcItemIsSubquery(pItem^.fg)
-       and (pItem^.u4.pSubq <> nil)
-       and (pItem^.u4.pSubq^.pSelect <> nil)
-       and ((pItem^.u4.pSubq^.pSelect^.selFlags and SF_Aggregate) = 0)
-       and (pItem^.u4.pSubq^.pSelect^.pGroupBy = nil)
-       and (pItem^.u4.pSubq^.pSelect^.pHaving = nil)
-       and ((pItem^.u4.pSubq^.pSelect^.selFlags and SF_HasAgg) = 0)
-       { MATERIALIZED-CTE optimisation fence (select.c:7782..7788,
-         restriction 28) — flattening an AS MATERIALIZED CTE re-evaluates
-         its result expressions at every column reference, so a
-         non-deterministic body (random()) yields different values per
-         use (fpconv1-2.0). }
-       and not (((pItem^.fg.fgBits2 and u8($02)) <> 0)          { isCte }
-                and (pItem^.u2.pCteUse <> nil)
-                and (pItem^.u2.pCteUse^.eM10d = u8(0)))         { M10d_Yes }
-    then
-    begin
-      if flattenSubquery(pParse, p, 0, 0) <> 0 then
-      begin
-        if pParse^.nErr <> 0 then begin Result := SQLITE_ERROR; Exit; end;
-        bDidSingleFlatten := True;
-        pTabList := p^.pSrc;
-        if p^.pPrior <> nil then
-        begin
-          Result := sqlite3Select(pParse, p, pDest);
-          Exit;
-        end;
-      end;
-    end;
-  end;
-
-  { tag-select-0240 (restart) — C's FROM-clause optimisation loop
-    (select.c:7708..7884) does a single pass over ALL FROM terms with an
-    `i = -1` restart after each successful flatten, so a single-source flatten
-    that EXPOSES a new multi-source FROM (e.g. flattening a view whose body is
-    itself a multi-source join, or the wrapper subquery in with1-19.1b) re-offers
-    every newly-exposed FROM term to the flattener in the same pass.  This Pas
-    port split that single C loop into TWO sites: the multi-source loop above
-    (which ran BEFORE the single-source flatten) and the single-source flatten
-    just above.  So when the single-source flatten newly exposes a multi-source
-    FROM, those terms were never re-offered to the flattener (with1-19.1b kept
-    its trivial pass-through CTE `x2` as a separate CO-ROUTINE instead of reusing
-    `x1`'s materialisation).  Re-run the multi-source flatten scan here, with the
-    exact same gates as the loop above, until no further flatten succeeds. }
-  pTabList := p^.pSrc;
-  if bDidSingleFlatten
-     and (p^.pPrior = nil) and (pTabList <> nil) and (pTabList^.nSrc > 1) then
-  begin
-    i := 0;
-    while (p^.pPrior = nil) and (i < pTabList^.nSrc) do
-    begin
-      pItem := @SrcListItems(pTabList)[i];
-      if SrcItemIsSubquery(pItem^.fg) and (pItem^.u4.pSubq <> nil)
-         and (pItem^.u4.pSubq^.pSelect <> nil)
-         and (pItem^.u4.pSubq^.pSelect^.pPrior = nil) then
-      begin
-        pSubFC := pItem^.u4.pSubq^.pSelect;
-        { Mark nested aggregate/window state (this port resolves it late) so
-          the SF_Aggregate/SF_HasAgg guards below see it (with2-9.2: a CTE
-          body with min()/WINDOW must NOT be flattened by this restart pass —
-          flattening it strips the aggregate context and min() resolves as a
-          plain scalar -> "unknown function: min()"). }
-        selectMarkAggregateCompound(pParse, pSubFC);
-        if not (((pItem^.fg.fgBits2 and u8($02)) <> 0)          { isCte fence }
-                and (pItem^.u2.pCteUse <> nil)
-                and (pItem^.u2.pCteUse^.eM10d = u8(0)))         { M10d_Yes }
-           and ((pSubFC^.selFlags and SF_Aggregate) = 0)
-           and (pSubFC^.pGroupBy = nil)
-           and (pSubFC^.pHaving = nil)
-           and ((pSubFC^.selFlags and SF_HasAgg) = 0)
-           and (pSubFC^.pWin = nil)
-           and not ((pSubFC^.pOrderBy <> nil)
-                    and (i = 0)
-                    and ((p^.selFlags and SF_ComplexResult) <> 0)
-                    and ((pTabList^.nSrc = 1)
-                         or ((SrcListItems(pTabList)[1].fg.jointype
-                              and (JT_OUTER or JT_CROSS)) <> 0)))
-        then
-        begin
-          if flattenSubquery(pParse, p, i,
-               i32(Ord((p^.selFlags and SF_Aggregate) <> 0))) <> 0 then
-          begin
-            if pParse^.nErr <> 0 then begin Result := SQLITE_ERROR; Exit; end;
-            pTabList := p^.pSrc;
-            i := 0;    { C: i = -1 then for-loop i++ -> restart scan at 0 }
-            Continue;
-          end;
-          pTabList := p^.pSrc;
-        end;
-      end;
-      Inc(i);
-    end;
-  end;
 
   { 10.1.42.a.12 — Transform DISTINCT into GROUP BY when the result-set
     matches the ORDER BY (select.c:8151..8196, tag-select-0500).
@@ -36344,44 +36003,37 @@ begin
       Result := SQLITE_OK;
       Exit;
     end;
-    { multiSelectValues (select.c:2853..2885, dispatched at select.c:2963) —
-      a compound that originates from a VALUES clause (SF_MultiValue on the
-      right-most term) is narrated as ONE "SCAN N CONSTANT ROWS" node, NOT
-      as the generic COMPOUND QUERY / LEFT-MOST SUBQUERY / UNION ALL tree
-      with a per-arm "SCAN CONSTANT ROW".  The row-producing bytecode is
-      byte-identical between the generic compound dispatch and C's
-      multiSelectValues for a VALUES clause (no LIMIT → no inter-arm IfNot
-      gate), so rather than re-implement selectInnerLoop here we (a) emit the
-      single SCAN node, then (b) raise pParse^.nMultiValueSuppress so the
-      generic dispatch below skips its structural EQP nodes and each arm's
-      "SCAN CONSTANT ROW", and (c) run the generic dispatch for the codegen.
-      Counting: bShowAll = (pLimit=0); for the scalar `(VALUES(1),(2))` case
-      C adds LIMIT 1 and shows just 1 row.  pParse^.eParseMode<>NORMAL view
-      bodies still carry SF_MultiValue (sqlite3MultiValues:48040). }
-    if ((p^.selFlags and SF_MultiValue) <> 0)
-       and (pParse^.nMultiValueSuppress = 0) then
+    { select.c:2853..2885 — VALUES rows have no aggregate accumulators.
+      Emit their result lists directly unless any row needs a window.
+      A scalar subquery only evaluates the first row. }
+    if (p^.selFlags and SF_MultiValue) <> 0 then
     begin
       msvRow := 1;
       msvShowAll := Ord(p^.pLimit = nil);
       msvWalk := p;
-      while msvWalk^.pPrior <> nil do
+      while (msvWalk^.pWin = nil) and (msvWalk^.pPrior <> nil) do
       begin
         msvWalk := msvWalk^.pPrior;
         Inc(msvRow, msvShowAll);
       end;
-      vMsv := sqlite3GetVdbe(pParse);
-      if vMsv <> nil then
+      if msvWalk^.pWin = nil then
       begin
+        v := sqlite3GetVdbe(pParse);
+        if v = nil then Exit(SQLITE_NOMEM);
         if msvRow = 1 then
           sqlite3VdbeExplain(pParse, 0, 'SCAN %d CONSTANT ROW', [PtrInt(msvRow)])
         else
           sqlite3VdbeExplain(pParse, 0, 'SCAN %d CONSTANT ROWS', [PtrInt(msvRow)]);
+        while msvWalk <> nil do
+        begin
+          EmitNoFromRow(msvWalk, 0, 1);
+          if msvShowAll = 0 then Break;
+          msvWalk^.nSelectRow := i16(msvRow);
+          msvWalk := msvWalk^.pNext;
+        end;
+        if pParse^.nErr <> 0 then Exit(SQLITE_ERROR);
+        Exit(SQLITE_OK);
       end;
-      Inc(pParse^.nMultiValueSuppress);
-      rcSel := sqlite3Select(pParse, p, pDest);
-      Dec(pParse^.nMultiValueSuppress);
-      Result := rcSel;
-      Exit;
     end;
     { Compound-SELECT — UNION ALL arm of multiSelect (select.c:2998..3050).
       TK_ALL / no-ORDER-BY / non-recursive.  Optional LIMIT/OFFSET
@@ -36445,8 +36097,7 @@ begin
         node so every arm's SCAN nests under the compound tree.  The push order
         and the per-arm "UNION ALL" node + final pop mirror C exactly; the
         emission self-gates on EXPLAIN QUERY PLAN mode inside sqlite3VdbeExplain. }
-      if (pPriorSel^.pPrior = nil)
-         and (pParse^.nMultiValueSuppress = 0) then
+      if pPriorSel^.pPrior = nil then
       begin
         sqlite3VdbeExplain(pParse, 1, 'COMPOUND QUERY', []);
         sqlite3VdbeExplain(pParse, 1, 'LEFT-MOST SUBQUERY', []);
@@ -36469,8 +36120,7 @@ begin
         sqlite3Select has no such trailing pop, so it must be issued here.
         Gate on the same condition that pushed LEFT-MOST (pPriorSel^.pPrior =
         nil) so nested multi-arm compounds don't over-pop. }
-      if (pPriorSel^.pPrior = nil)
-         and (pParse^.nMultiValueSuppress = 0) then
+      if pPriorSel^.pPrior = nil then
         sqlite3VdbeExplainPop(pParse);
 
       { Drop the duplicated LIMIT Expr (select.c:3013..3014). }
@@ -36498,8 +36148,7 @@ begin
         { ExplainQueryPlan((pParse, 1, "UNION ALL")) — select.c:3029.  Pushed
           before recursing into the right arm so its SCAN nests under the
           UNION ALL node. }
-        if pParse^.nMultiValueSuppress = 0 then
-          sqlite3VdbeExplain(pParse, 1, 'UNION ALL', []);
+        sqlite3VdbeExplain(pParse, 1, 'UNION ALL', []);
         {$IFDEF SQLITE_DEBUG}
         { 10.1.42.a.1 — TREETRACE(0x200) "multiSelect UNION ALL right..."
           (select.c:3030).  Pairs with the "left" breadcrumb; printed
@@ -36509,11 +36158,18 @@ begin
         {$ENDIF}
         rcSel := sqlite3Select(pParse, p, pDest);
         p^.pPrior := pPriorSel;
+        { select.c:3035..3041.  A join may restart a UNION ALL coroutine
+          for each outer row.  Cost both arms and cap their sum by LIMIT. }
+        p^.nSelectRow := sqlite3LogEstAdd(p^.nSelectRow, pPriorSel^.nSelectRow);
+        nLimitCS := 0;
+        if (p^.pLimit <> nil)
+           and (sqlite3ExprIsInteger(p^.pLimit^.pLeft, @nLimitCS, pParse) <> 0)
+           and (nLimitCS > 0) and (p^.nSelectRow > sqlite3LogEst(u64(nLimitCS))) then
+          p^.nSelectRow := sqlite3LogEst(u64(nLimitCS));
         { Pop the "UNION ALL" node coded above.  In C this is done by the
           right-arm's own sqlite3Select tail (select.c:8962); replicated here
           because this port's sqlite3Select does not auto-pop. }
-        if pParse^.nMultiValueSuppress = 0 then
-          sqlite3VdbeExplainPop(pParse);
+        sqlite3VdbeExplainPop(pParse);
         if addrLimJmp <> 0 then
         begin
           vdbeUA := sqlite3GetVdbe(pParse);
@@ -36522,8 +36178,7 @@ begin
       end;
       { ExplainQueryPlanPop (select.c:3045..3048) — pop the "COMPOUND QUERY"
         node once the right-most arm has been coded (p^.pNext = nil). }
-      if (p^.pNext = nil)
-         and (pParse^.nMultiValueSuppress = 0) then
+      if p^.pNext = nil then
         sqlite3VdbeExplainPop(pParse);
       p^.selFlags         := savedFlagsP;
       pPriorSel^.selFlags := savedFlagsPP;
@@ -36623,8 +36278,6 @@ begin
     v := sqlite3GetVdbe(pParse);
     if v = nil then begin Result := SQLITE_NOMEM; Exit; end;
     if pDest^.eDest = SRT_Output then sqlite3GenerateColumnNames(pParse, p);
-    pEList := p^.pEList;
-    nResultCol := pEList^.nExpr;
     { LIMIT/OFFSET on no-FROM SELECT (6.10 step 9(e)).  Allocate a tail
       label, run computeLimitRegisters (early-init for constant LIMIT,
       MustBeInt+IfNot for non-constant; OP_OffsetLimit when OFFSET is
@@ -36641,134 +36294,7 @@ begin
     explainConstantRow(pParse, p);
     if p^.pWhere <> nil then
       codeNoFromWhere(pParse, p^.pWhere, addrEndNoFrom);
-    { selectInnerLoop (select.c:1169..1176,1293..1301).  Skip a qualifying
-      row before evaluating its expressions or writing a scalar result.
-      Even though a single row needs no deduplication, DISTINCT still
-      evaluates its expressions before OFFSET. }
-    if sDistinctIsTnct = 0 then
-      codeOffset(v, p^.iOffset, addrEndNoFrom);
-    pDest^.nSdst := nResultCol;
-    if pDest^.iSdst = 0 then
-    begin
-      pDest^.iSdst := pParse^.nMem + 1;
-      pParse^.nMem := pParse^.nMem + nResultCol;
-    end;
-    { Multi-row VALUES coroutine register-numbering parity (Phase 6.8.6
-      step 5).  C's selectInnerLoop / multiSelectValues route allocates a
-      few transient temp regs while emitting the per-row Integer/Yield
-      body; sqlite3GetTempReg bumps pParse^.nMem and ReleaseTempReg
-      returns to the free pool but does NOT decrement nMem.  Our no-FROM
-      fast path bypasses selectInnerLoop entirely and so misses those
-      bumps — the downstream sqlite3Insert aRegIdx allocation then ends
-      up 3 registers below C, surfacing as MakeRecord p3 = 11 vs 14 on
-      `INSERT INTO t VALUES(...),(...)`.  Pre-bump nMem by the same
-      delta when the recursive Select is the body of a multi-row VALUES
-      coroutine (SF_MultiValue + SRT_Coroutine) so the consumer's
-      register layout aligns with C. }
-    if ((p^.selFlags and SF_MultiValue) <> 0)
-       and (pDest^.eDest = SRT_Coroutine) then
-      pParse^.nMem := pParse^.nMem + 3;
-    if pDest^.eDest <> SRT_Exists then
-      sqlite3ExprCodeExprList(pParse, pEList, pDest^.iSdst, 0, SQLITE_ECEL_DUP);
-    if sDistinctIsTnct <> 0 then
-      codeOffset(v, p^.iOffset, addrEndNoFrom);
-    if pDest^.eDest = SRT_Output then
-      sqlite3VdbeAddOp2(v, OP_ResultRow, pDest^.iSdst, nResultCol)
-    else if pDest^.eDest = SRT_Coroutine then
-      sqlite3VdbeAddOp1(v, OP_Yield, pDest^.iSDParm)
-    else if pDest^.eDest = SRT_Exists then
-      { selectInnerLoop SRT_Exists arm (select.c:1412..1416): the inner
-        SELECT produced a row, so flip iSDParm to 1.  No need to evaluate
-        the result list (suppressed above). }
-      sqlite3VdbeAddOp2(v, OP_Integer, 1, pDest^.iSDParm)
-    else if pDest^.eDest = SRT_Set then
-    begin
-      { selectInnerLoop SRT_Set arm (select.c:1384..1407): MakeRecord the
-        result columns with the affinity stored in dest.zAffSdst, then
-        IdxInsert into iParm.  Bloom-filter side-write skipped — no-FROM
-        path doesn't allocate iSDParm2.  This closes the codegen gap that
-        prevented `(a,b) IN (VALUES(1,2),(3,4))` from materialising rows
-        into the eph table when the compound UNION ALL recurses into each
-        leaf no-FROM SELECT with SRT_Set. }
-      r1 := sqlite3GetTempReg(pParse);
-      sqlite3VdbeAddOp4(v, OP_MakeRecord, pDest^.iSdst, nResultCol, r1,
-                        pDest^.zAffSdst, nResultCol);
-      sqlite3VdbeAddOp4Int(v, OP_IdxInsert, pDest^.iSDParm, r1,
-                           pDest^.iSdst, nResultCol);
-      sqlite3ReleaseTempReg(pParse, r1);
-    end
-    else if pDest^.eDest = SRT_Mem then
-    begin
-      { DISTINCT with OFFSET uses separate registers (expr.c:3911..3926).
-        Copy only a surviving row to the scalar result (select.c:1429..1434). }
-      if pDest^.iSdst <> pDest^.iSDParm then
-        sqlite3VdbeAddOp3(v, OP_Copy, pDest^.iSdst, pDest^.iSDParm, nResultCol - 1);
-    end
-    else if pDest^.eDest = SRT_Discard then
-    begin
-      { SRT_Discard — `SELECT <expr-list>;` in a trigger body (codeTriggerProgram
-        @ TK_SELECT step).  Result columns were just evaluated above (the
-        evaluation matters for side-effects: RAISE() emits OP_Halt inside
-        ExprCode), but no per-row output is needed.  Mirrors selectInnerLoop's
-        SRT_Discard arm (select.c:1377..1380). }
-    end
-    else if (pDest^.eDest = SRT_Queue) or (pDest^.eDest = SRT_DistQueue) then
-    begin
-      { SRT_Queue / SRT_DistQueue — used by generateWithRecursiveQuery's
-        setup arm when ORDER BY is present (the recursive-CTE Queue is a
-        sorted ephemeral keyed on ORDER BY columns + sequence + payload).
-        Mirrors selectInnerLoop SRT_DistQueue/SRT_Queue arm
-        (select.c:1469..1510, codegen.pas:20146..20179). }
-      Assert(pDest^.pOrderBy <> nil);
-      nKeyNF := pDest^.pOrderBy^.nExpr;
-      r1 := sqlite3GetTempReg(pParse);
-      r2 := sqlite3GetTempRange(pParse, nKeyNF + 2);
-      r3 := r2 + nKeyNF + 1;
-      addrTestNF := 0;
-      if pDest^.eDest = SRT_DistQueue then
-        addrTestNF := sqlite3VdbeAddOp4Int(v, OP_Found, pDest^.iSDParm + 1, 0,
-                                           pDest^.iSdst, nResultCol);
-      sqlite3VdbeAddOp3(v, OP_MakeRecord, pDest^.iSdst, nResultCol, r3);
-      if pDest^.eDest = SRT_DistQueue then
-      begin
-        sqlite3VdbeAddOp2(v, OP_IdxInsert, pDest^.iSDParm + 1, r3);
-        sqlite3VdbeChangeP5(v, OPFLAG_USESEEKRESULT);
-      end;
-      pSOItemsNF := ExprListItems(pDest^.pOrderBy);
-      for iiNF := 0 to nKeyNF - 1 do
-        sqlite3VdbeAddOp2(v, OP_SCopy,
-          pDest^.iSdst + i32(pSOItemsNF[iiNF].u.x.iOrderByCol) - 1, r2 + iiNF);
-      sqlite3VdbeAddOp2(v, OP_Sequence, pDest^.iSDParm, r2 + nKeyNF);
-      sqlite3VdbeAddOp3(v, OP_MakeRecord, r2, nKeyNF + 2, r1);
-      sqlite3VdbeAddOp4Int(v, OP_IdxInsert, pDest^.iSDParm, r1, r2, nKeyNF + 2);
-      if addrTestNF <> 0 then sqlite3VdbeJumpHere(v, addrTestNF);
-      sqlite3ReleaseTempReg(pParse, r1);
-      sqlite3ReleaseTempRange(pParse, r2, nKeyNF + 2);
-    end
-    else
-    begin
-      { SRT_EphemTab / SRT_Table / SRT_Fifo / SRT_DistFifo — append the row
-        to a rowid-keyed eph cursor (selectInnerLoop SRT_Table arm,
-        select.c:1349..1370).  SRT_DistFifo also pre-emits IdxInsert into
-        the dedup cursor at iSDParm+1 (selectInnerLoop:1338..1346). }
-      r1 := sqlite3GetTempReg(pParse);
-      r2 := sqlite3GetTempReg(pParse);
-      sqlite3VdbeAddOp3(v, OP_MakeRecord, pDest^.iSdst, nResultCol, r1);
-      if pDest^.eDest = SRT_DistFifo then
-      begin
-        { select.c:1334..1338 — Found short-circuits IdxInsert + NewRowid +
-          Insert when the row is already present in the dedup index. }
-        sqlite3VdbeAddOp4Int(v, OP_Found, pDest^.iSDParm + 1,
-                             sqlite3VdbeCurrentAddr(v) + 4, r1, 0);
-        sqlite3VdbeAddOp4Int(v, OP_IdxInsert, pDest^.iSDParm + 1, r1,
-          pDest^.iSdst, nResultCol);
-      end;
-      sqlite3VdbeAddOp2(v, OP_NewRowid, pDest^.iSDParm, r2);
-      sqlite3VdbeAddOp3(v, OP_Insert, pDest^.iSDParm, r1, r2);
-      sqlite3VdbeChangeP5(v, OPFLAG_APPEND);
-      sqlite3ReleaseTempReg(pParse, r2);
-      sqlite3ReleaseTempReg(pParse, r1);
-    end;
+    EmitNoFromRow(p, sDistinctIsTnct, addrEndNoFrom);
     { LIMIT — decrement and break when zero.  No-op when iLimit is unset. }
     if p^.iLimit <> 0 then
       sqlite3VdbeAddOp2(v, OP_DecrJumpZero, p^.iLimit, addrEndNoFrom);
@@ -36777,6 +36303,11 @@ begin
     if pParse^.nErr <> 0 then Result := SQLITE_ERROR else Result := SQLITE_OK;
     Exit;
   end;
+
+  pEList := p^.pEList;
+  if (pEList = nil) or (pEList^.nExpr < 1) then Exit(SQLITE_OK);
+  nResultCol := pEList^.nExpr;
+  canUseAgg := True;
 
   { GROUP BY aggregate path — select.c:8454..8669 (groupBySort=1 only).
     Single source table; no DISTINCT/Compound/Window; HAVING supported via
@@ -36801,18 +36332,19 @@ begin
     8456 runs the GROUP BY arm which feeds rows through selectInnerLoop's
     codeDistinct dedup at select.c:1297..1301).  Admit the case here and
     open a per-output dedup ephemeral below; result-row emission applies
-    OP_Found / OP_MakeRecord / OP_IdxInsert before OP_ResultRow. }
+    OP_Found / OP_MakeRecord / OP_IdxInsert before OP_ResultRow.
+    SRT_Discard evaluates each qualifying group for trigger side
+    effects and skips the row output (select.c:1202,1505..1515,8736). }
   bDistinctOverGroupOK := True;
   if (p^.pGroupBy <> nil)
      and bDistinctOverGroupOK
      and (p^.pWin = nil)
      and (p^.pSrc <> nil) and (p^.pSrc^.nSrc >= 0)
-     and (p^.pEList <> nil) and (p^.pEList^.nExpr >= 1)
      and ((pDest^.eDest = SRT_Output) or (pDest^.eDest = SRT_Mem)
           or (pDest^.eDest = SRT_Coroutine)
           or (pDest^.eDest = SRT_EphemTab) or (pDest^.eDest = SRT_Table)
           or (pDest^.eDest = SRT_Set) or (pDest^.eDest = SRT_Upfrom)
-          or (pDest^.eDest = SRT_Exists))
+          or (pDest^.eDest = SRT_Exists) or (pDest^.eDest = SRT_Discard))
   then
   begin
     { 9.4.divbug.82 — SRT_Set admitted so IN-RHS subselect (sqlite3CodeRhsOfIN
@@ -36845,41 +36377,21 @@ begin
         with lateral-arg pushdown (bug 6.13.B closed). }
       if pTab = nil
       then begin Result := SQLITE_OK; Exit; end;
-      { 10.1.bug.90 — subquery source: route through the coroutine /
-        eph-materialise loop below instead of WhereBegin.  TF_Ephemeral
-        only matters when the source is also flagged a subquery (a CTE
-        or VIEW reference reaches here with TF_Ephemeral set on a real
-        pSchema-bound table — those still flow through the regular path).
-        VIEW entries that are NOT marked subquery still bail until
-        view-codegen lands. }
-      isGBSubquery := (pItem^.fg.fgBits and SRCITEM_FG_IS_SUBQUERY) <> 0;
-      if (not isGBSubquery)
+      if ((pItem^.fg.fgBits and SRCITEM_FG_IS_SUBQUERY) = 0)
          and ((pTab^.eTabType = TABTYP_VIEW)
               or ((pTab^.tabFlags and TF_Ephemeral) <> 0))
       then begin Result := SQLITE_OK; Exit; end;
     end
     else
     begin
-      { 6.13.B.10 — multi-source GROUP BY.  Vtab sources are OK:
-        WhereBegin / whereLoopAddVirtual already drive them as outer or
-        inner loops with lateral-arg pushdown.  Subquery / VIEW sources
-        (SRCITEM_FG_IS_SUBQUERY after sqlite3SrcItemAttachSubquery —
-        view-expand attaches a subquery) are admitted and pre-materialised
-        into an ephemeral cursor below (mirrors the no-aggregate path at
-        codegen.pas:33391..33413).  TF_Ephemeral sources that are NOT
-        attached subqueries (raw recursive-CTE pseudo-cursors etc.) are
-        still bailed — those need the deferred plumbing.
-        Required for distinct2-5050/5060/5070: outer GROUP BY 1 over
-        `FROM t3 LEFT JOIN v4` where v4 was view-expanded into a
-        subquery source. }
-      isGBSubquery := False;
+      { GROUP BY accepts both base tables and materialised sources. }
       for iSrcCheck := 0 to p^.pSrc^.nSrc - 1 do
       begin
         pItemCheck := @SrcListItems(p^.pSrc)[iSrcCheck];
         if pItemCheck^.pSTab = nil then
           begin Result := SQLITE_OK; Exit; end;
         if (pItemCheck^.fg.fgBits and SRCITEM_FG_IS_SUBQUERY) <> 0 then
-          Continue;  { admitted — pre-materialised below }
+          Continue;
         if pItemCheck^.pSTab^.eTabType = TABTYP_VIEW then
           begin Result := SQLITE_OK; Exit; end;
         if (pItemCheck^.pSTab^.tabFlags and TF_Ephemeral) <> 0 then
@@ -36888,7 +36400,6 @@ begin
     end;
 
     pGroupByLoc := p^.pGroupBy;
-    pHavingLoc  := p^.pHaving;
     nGroupBy    := pGroupByLoc^.nExpr;
 
     { ORDER BY handling — orderByGrp arm.  Mirror sqlite3CopySortOrder
@@ -36896,7 +36407,6 @@ begin
       onto pGroupBy then ExprListCompare to confirm structural equality. }
     orderByGrp  := 0;
     needSortOB  := False;
-    obCandidate := False;
     if p^.pOrderBy <> nil then
     begin
       copyOK := False;
@@ -36914,141 +36424,26 @@ begin
       begin
         orderByGrp := 1;
       end;
-      { Bug 10.1.bug.12 — when the ORDER BY ends up not satisfied by the
-        GROUP BY ordering, push per-group output rows into a secondary
-        sorter keyed by pOrderBy and drain it after the group scan.  Only
-        SRT_Output is supported; other destinations stay on the old bail
-        path.  Whether the secondary sort is actually NEEDED depends on
-        select.c:8624 — orderByGrp && (groupBySort || WhereIsSorted) — and
-        groupBySort is not known until after sqlite3WhereBegin, so finalize
-        needSortOB there.  obCandidate just records that pOrderBy must be
-        aggregate-analyzed up front (harmless when orderByGrp=1 since those
-        exprs equal the already-analyzed GROUP BY terms). }
-      { When the ORDER BY is not satisfied by the GROUP BY ordering the
-        per-group rows must be pushed into a secondary sorter and drained
-        afterwards (needSortOB).  C runs this for every destination via
-        generateSortTail; the Pas drain at the tail dispatches by eDest.
-        SRT_Coroutine is reached when this GROUP BY query is the LEFT/RIGHT
-        arm of a compound EXCEPT/INTERSECT/UNION coded through
-        multiSelectByMerge: multiSelectByMerge invents an ORDER BY over
-        column 1 (not structurally equal to the GROUP BY key, so
-        orderByGrp=0) and codes each arm as an SRT_Coroutine producer.
-        Without obCandidate the arm bailed here producing zero rows, so
-        `INSERT INTO t SELECT ... GROUP BY ... EXCEPT SELECT ...` inserted
-        nothing (insert2-1.2.x / 1.3.x). }
-      if (pDest^.eDest = SRT_Output) or (pDest^.eDest = SRT_Coroutine)
-         or (pDest^.eDest = SRT_EphemTab) or (pDest^.eDest = SRT_Table)
-         or (pDest^.eDest = SRT_Mem) or (pDest^.eDest = SRT_Set)
-         or (pDest^.eDest = SRT_Upfrom) then
-        obCandidate := True
-      else if orderByGrp = 0 then
-      begin
-        Result := SQLITE_OK; Exit;
-      end;
     end;
 
-    v := sqlite3GetVdbe(pParse);
-    if v = nil then begin Result := SQLITE_NOMEM; Exit; end;
-
-    pAggI2 := PAggInfo(sqlite3DbMallocZero(pParse^.db, SizeOf(TAggInfo)));
-    if pAggI2 = nil then begin Result := SQLITE_NOMEM; Exit; end;
-    sqlite3ParserAddCleanup(pParse, @agginfoFreeCleanup, pAggI2);
-    pAggI2^.selId          := p^.selId;
-    pAggI2^.pGroupBy       := pGroupByLoc;
-    pAggI2^.nSortingColumn := u32(nGroupBy);
-
-    FillChar(sNCAgg, SizeOf(sNCAgg), 0);
-    sNCAgg.pParse        := pParse;
-    sNCAgg.pSrcList      := p^.pSrc;
-    sNCAgg.uNC.pAggInfo  := pAggI2;
-    sNCAgg.ncFlags       := NC_UAggInfo;
-
-    markAggregateInExprList(pParse, p^.pEList);
-    if pHavingLoc <> nil then
-      markAggregateInExpr(pParse, pHavingLoc);
-    if obCandidate then
-      markAggregateInExprList(pParse, p^.pOrderBy);
-    sqlite3ExprAnalyzeAggList(@sNCAgg, p^.pEList);
-    if pHavingLoc <> nil then
+    Result := PrepareAggregate(addrSortBrk);
+    if Result <> SQLITE_OK then Exit;
+    if canUseAgg then
     begin
-      { 10.1.42.a.6.1 — havingToWhere (select.c:8422..8431).  Promote
-        eligible HAVING sub-expressions (constants / BINARY GROUP BY
-        refs) into pWhere before HAVING is analyzed for aggregates.
-        Only runs when a GROUP BY clause is present — that's already
-        the gate for this whole pAggI2 setup block. }
-      if pGroupByLoc <> nil then
+      { 6.13.B.10 — iterate over all source items so multi-source
+        FROM (e.g. `FROM sqlite_schema, pragma_foreign_key_list(...)`)
+        verifies every contributing schema, not just the first.
+        sqlite3CodeVerifySchema is a no-op for already-verified iDbs. }
+      for iSrcCheck := 0 to p^.pSrc^.nSrc - 1 do
       begin
-        havingToWhere(pParse, p);
-        pHavingLoc := p^.pHaving;
-      end;
-      sqlite3ExprAnalyzeAggregates(@sNCAgg, pHavingLoc);
-    end;
-    if obCandidate then
-      sqlite3ExprAnalyzeAggList(@sNCAgg, p^.pOrderBy);
-    pAggI2^.nAccumulator := pAggI2^.nColumn;
-    analyzeAggFuncArgs(pAggI2, @sNCAgg);
-    {$IFDEF SQLITE_DEBUG}
-    { 10.1.42.a.3 — TREETRACE(0x20) "After aggregate analysis %p"
-      (select.c:8440..8448).  Lands at the tail of the main GROUP BY
-      aggregate-analysis pass, right after analyzeAggFuncArgs.  The
-      sister 0x20 arms upstream (select.c:6572 "AggInfo adjusted for
-      Indexed Exprs", 8609 "AggInfo function expressions converted to
-      reference index", 8937 "Finished with AggInfo") don't have a
-      Pas counterpart yet (no optimizeAggregateUseOfIndexedExpr /
-      aggregateConvertIndexedExprRefToColumn / late-select-end teardown
-      ported) — they remain on the deferred sub-arm note below. }
-    if (sqlite3TreeTrace and $20) <> 0 then
-      sqlite3DebugPrintf('After aggregate analysis %p:'#10, [Pointer(pAggI2)]);
-    {$ENDIF}
-
-    { Bail on iOBTab / EP_WinFunc (non-FILTER) aggregates — those need
-      additional plumbing not in scope here.  DISTINCT aggregates are
-      handled: resetAccumulatorSimple re-opens the per-Func iDistinct
-      ephemeral on every addrReset (per-group), and updateAccumulatorSimple
-      emits OP_Found / OP_IdxInsert dedup before each AggStep.  NEEDCOLL
-      aggregates (min/max) are also handled — updateAccumulatorSimple
-      emits OP_CollSeq before OP_AggStep when SQLITE_FUNC_NEEDCOLL is
-      set on the FuncDef (codegen.pas:24494..24509).  Lifted 2026-05-11
-      under 10.1.48.a so `INSERT INTO ... SELECT max(...) FROM ... GROUP
-      BY ...` (the .recover `recoverCacheSchema` shape) reaches codegen. }
-    canUseAgg := True;
-    for jAgg := 0 to pAggI2^.nFunc - 1 do
-    begin
-      pAggFunc := @pAggI2^.aFunc[jAgg];
-      if ((pAggFunc^.pFExpr^.flags and EP_WinFunc) <> 0)
-         and ((pAggFunc^.pFExpr^.y.pWin = nil)
-              or (pAggFunc^.pFExpr^.y.pWin^.eFrmType <> TK_FILTER))
-      then begin canUseAgg := False; break; end;
-    end;
-
-    if canUseAgg and (pParse^.nErr = 0) then
-    begin
-      sqlite3GenerateColumnNames(pParse, p);
-      if not isGBSubquery then
-      begin
-        { 6.13.B.10 — iterate over all source items so multi-source
-          FROM (e.g. `FROM sqlite_schema, pragma_foreign_key_list(...)`)
-          verifies every contributing schema, not just the first.
-          sqlite3CodeVerifySchema is a no-op for already-verified iDbs. }
-        for iSrcCheck := 0 to p^.pSrc^.nSrc - 1 do
+        pItemCheck := @SrcListItems(p^.pSrc)[iSrcCheck];
+        if pItemCheck^.pSTab <> nil then
         begin
-          pItemCheck := @SrcListItems(p^.pSrc)[iSrcCheck];
-          if pItemCheck^.pSTab <> nil then
-          begin
-            iDb := sqlite3SchemaToIndex(pParse^.db,
-                                        pItemCheck^.pSTab^.pSchema);
-            sqlite3CodeVerifySchema(pParse, iDb);
-          end;
+          iDb := sqlite3SchemaToIndex(pParse^.db,
+                                      pItemCheck^.pSTab^.pSchema);
+          if iDb >= 0 then sqlite3CodeVerifySchema(pParse, iDb);
         end;
       end;
-
-      { Allocate sorter cursor + KeyInfo from pGroupBy. }
-      pAggI2^.sortingIdx := pParse^.nTab; Inc(pParse^.nTab);
-      pKeyInfoGB := sqlite3KeyInfoFromExprList(pParse, pGroupByLoc, 0,
-                                               pAggI2^.nColumn);
-      addrSortingIdxGB := sqlite3VdbeAddOp4(v, OP_SorterOpen,
-                        pAggI2^.sortingIdx, nGroupBy, 0,
-                        PAnsiChar(pKeyInfoGB), P4_KEYINFO);
 
       { DISTINCT + GROUP BY (non-redundant): open the dedup ephemeral.
         Mirrors select.c:8253..8260.  Per-group result-row emission below
@@ -37070,26 +36465,14 @@ begin
         sqlite3VdbeChangeP5(v, BTREE_UNORDERED);
       end;
 
-      { Bug 10.1.bug.12 — secondary sorter for ORDER BY when the GROUP BY
-        ordering does not satisfy the ORDER BY.  Payload = pOrderBy keys
-        followed by all result columns.  Mirroring C, the OP_SorterOpen is
-        emitted early (when the ORDER BY is a sort candidate) and then
-        NOOP'd after sqlite3WhereBegin if the planner turns out to satisfy
-        the ORDER BY (select.c:8624..8628 sqlite3VdbeChangeToNoop on
-        sSort.addrSortIndex).  needSortOB is finalized at that point. }
-      iSorterOB       := -1;
-      pKeyInfoOB      := nil;
-      nOrderByOB      := 0;
-      addrSortIndexOB := -1;
-      if obCandidate then
-      begin
-        nOrderByOB := p^.pOrderBy^.nExpr;
-        iSorterOB  := pParse^.nTab; Inc(pParse^.nTab);
-        pKeyInfoOB := sqlite3KeyInfoFromExprList(pParse, p^.pOrderBy, 0,
-                                                 p^.pEList^.nExpr);
-        addrSortIndexOB := sqlite3VdbeAddOp4(v, OP_SorterOpen, iSorterOB,
-                          nOrderByOB, 0, PAnsiChar(pKeyInfoOB), P4_KEYINFO);
-      end;
+      { select.c:8487..8493. The grouping sorter also carries any
+        accumulator columns that are not already in the group key. }
+      pAggI2^.sortingIdx := pParse^.nTab; Inc(pParse^.nTab);
+      pKeyInfoGB := sqlite3KeyInfoFromExprList(pParse, pGroupByLoc, 0,
+                                               pAggI2^.nColumn);
+      addrSortingIdxGB := sqlite3VdbeAddOp4(v, OP_SorterOpen,
+                        pAggI2^.sortingIdx, pAggI2^.nSortingColumn, 0,
+                        PAnsiChar(pKeyInfoGB), P4_KEYINFO);
 
       { Register layout — match select.c:8514..8523. }
       Inc(pParse^.nMem); iUseFlag    := pParse^.nMem;
@@ -37103,14 +36486,6 @@ begin
 
       addrEnd := sqlite3VdbeMakeLabel(pParse);
 
-      { Set the limiter — select.c:8239..8245 (tag-select-0650).  Honoured
-        by the GROUP BY output subroutine via OP_DecrJumpZero(iLimit,
-        addrSetAbort) after the per-row dest write (selectInnerLoop
-        select.c:1522).  No-op when p^.pLimit is nil (iLimit stays 0).
-        Required for UPDATE..FROM .. LIMIT (SRT_Upfrom), upfrom4-520. }
-      if p^.pLimit <> nil then
-        computeLimitRegisters(pParse, p, addrEnd);
-
       sqlite3VdbeAddOp2(v, OP_Integer, 0, iAbortFlag);
       sqlite3VdbeAddOp3(v, OP_Null, 0, iAMem, iAMem + nGroupBy - 1);
       sqlite3ExprNullRegisterRange(pParse, iAMem, nGroupBy);
@@ -37118,11 +36493,6 @@ begin
       { Begin scan in GROUP BY order. }
       sqlite3VdbeAddOp2(v, OP_Gosub, regReset, addrReset);
 
-      pGBInnerSel := nil;
-      pGBCoroItem := nil;
-      pWInfo      := nil;
-      addrGBBodyStart := 0;
-      addrGBLoopDone  := 0;
       groupBySortLoc  := 1;
 
       { 9.4.divbug.33 — DISTINCT-aggregate index ride (GROUP BY arm).
@@ -37136,8 +36506,7 @@ begin
       pAggDistinct := nil;
       distFlag     := 0;
       eDistResult  := WHERE_DISTINCT_NOOP;
-      if (not isGBSubquery)
-         and (pAggI2^.nFunc = 1)
+      if (pAggI2^.nFunc = 1)
          and (pAggI2^.aFunc[0].iDistinct >= 0)
          and (pAggI2^.aFunc[0].pFExpr <> nil)
          and ExprUseXList(pAggI2^.aFunc[0].pFExpr)
@@ -37151,143 +36520,53 @@ begin
           distFlag := WHERE_WANT_DISTINCT or WHERE_AGG_DISTINCT;
       end;
 
-      if isGBSubquery then
-      begin
-        addrGBLoopDone := sqlite3VdbeMakeLabel(pParse);
-        { 10.1.bug.90 — subquery source: emit InitCoroutine/Yield drain
-          when the inner query was already coroutine-materialised by
-          the parser (VALUES wrapper), otherwise OP_OpenEphemeral +
-          recursive sqlite3Select(SRT_EphemTab) + Rewind/Next loop.
-          Mirrors the isSubqueryAgg arm at codegen.pas:24908. }
-        if pItem^.iCursor < 0 then
-        begin
-          pItem^.iCursor := pParse^.nTab;
-          Inc(pParse^.nTab);
-        end;
-        iCsr := pItem^.iCursor;
-        if (pItem^.u4.pSubq <> nil) and (pItem^.u4.pSubq^.pSelect <> nil) then
-          pGBInnerSel := pItem^.u4.pSubq^.pSelect;
-        if (pGBInnerSel <> nil) and (pGBInnerSel^.pSrc <> nil)
-           and (pGBInnerSel^.pSrc^.nSrc = 1) then
-        begin
-          pGBCoroItem := SrcListItems(pGBInnerSel^.pSrc);
-          if (pGBCoroItem^.fg.fgBits and SRCITEM_FG_VIA_COROUTINE) = 0 then
-            pGBCoroItem := nil;
-        end;
-        if pGBCoroItem <> nil then
-        begin
-          sqlite3VdbeAddOp3(v, OP_InitCoroutine,
-            pGBCoroItem^.u4.pSubq^.regReturn, 0,
-            pGBCoroItem^.u4.pSubq^.addrFillSub);
-          addrTopOfLoop := sqlite3VdbeAddOp2(v, OP_Yield,
-                              pGBCoroItem^.u4.pSubq^.regReturn, addrGBLoopDone);
-        end
-        else if pItem^.u4.pSubq <> nil then
-        begin
-          sqlite3VdbeAddOp2(v, OP_OpenEphemeral, iCsr, pTab^.nCol);
-          sqlite3SelectDestInit(@innerDest, SRT_EphemTab, iCsr);
-          if sqlite3Select(pParse, pItem^.u4.pSubq^.pSelect, @innerDest) <> SQLITE_OK then
-          begin
-            Result := SQLITE_ERROR; Exit;
-          end;
-          addrTopOfLoop := sqlite3VdbeAddOp2(v, OP_Rewind, iCsr, addrGBLoopDone);
-        end
-        else
-        begin
-          Result := SQLITE_OK; Exit;
-        end;
-        addrGBBodyStart := sqlite3VdbeCurrentAddr(v);
-      end
+      {$IFDEF SQLITE_DEBUG}
+      TreeTraceLine($2, 'WhereBegin');  { select.c:8518 }
+      {$ENDIF}
+      { select.c:8519..8521 — pass WHERE_SORTBYGROUP when orderByGrp so the
+        planner records whether the chosen GROUP BY index also satisfies
+        the ORDER BY (pWInfo->sorted, read back via sqlite3WhereIsSorted).
+        OptimizationEnabled(GroupByOrder) gates the optimization, matching
+        the sSort.pOrderBy-elimination condition at select.c:8624. }
+      { select.c:8520 — (isTnct==2 ? WHERE_DISTINCTBY : WHERE_GROUPBY).
+        A DISTINCT transformed into GROUP BY (sDistinctIsTnct=2) wants
+        WHERE_DISTINCTBY so the planner / sqlite3_vtab_distinct reports
+        eDistinct=2+bSortByGroup; a plain GROUP BY uses WHERE_GROUPBY. }
+      if sDistinctIsTnct = 2 then
+        wctrlGB := WHERE_DISTINCTBY or distFlag
       else
+        wctrlGB := WHERE_GROUPBY or distFlag;
+      if (orderByGrp <> 0)
+         and OptimizationEnabled(pParse^.db, SQLITE_GroupByOrder) then
+        wctrlGB := wctrlGB or WHERE_SORTBYGROUP;
+      pWInfo := sqlite3WhereBegin(pParse, p^.pSrc, p^.pWhere, pGroupByLoc,
+                                  pAggDistinct, p, wctrlGB, 0);
+      if pWInfo = nil then
       begin
-        { Pre-materialise FROM-subquery sources (view-expanded items
-          carry SRCITEM_FG_IS_SUBQUERY) into an ephemeral cursor before
-          calling sqlite3WhereBegin.  Mirrors the no-aggregate path at
-          codegen.pas:33391..33413.  Required for multi-source GROUP BY
-          over a VIEW / subquery FROM (distinct2-5050/5060/5070). }
-        for iSrcCheck := 0 to p^.pSrc^.nSrc - 1 do
-        begin
-          pItemCheck := @SrcListItems(p^.pSrc)[iSrcCheck];
-          if ((pItemCheck^.fg.fgBits and SRCITEM_FG_IS_SUBQUERY) <> 0)
-             and ((pItemCheck^.fg.fgBits and SRCITEM_FG_VIA_COROUTINE) = 0)
-             and (pItemCheck^.u4.pSubq <> nil)
-             and (pItemCheck^.u4.pSubq^.pSelect <> nil)
-             and (pItemCheck^.pSTab <> nil) then
-          begin
-            if pItemCheck^.iCursor < 0 then
-            begin
-              pItemCheck^.iCursor := pParse^.nTab;
-              Inc(pParse^.nTab);
-            end;
-            sqlite3VdbeAddOp2(v, OP_OpenEphemeral, pItemCheck^.iCursor,
-                              pItemCheck^.pSTab^.nCol);
-            sqlite3SelectDestInit(@innerDest, SRT_EphemTab, pItemCheck^.iCursor);
-            if sqlite3Select(pParse, pItemCheck^.u4.pSubq^.pSelect, @innerDest) <> SQLITE_OK then
-            begin
-              sqlite3ExprListDelete(pParse^.db, pAggDistinct);
-              Result := SQLITE_ERROR; Exit;
-            end;
-          end;
-        end;
-        {$IFDEF SQLITE_DEBUG}
-        TreeTraceLine($2, 'WhereBegin');  { select.c:8518 }
-        {$ENDIF}
-        { select.c:8519..8521 — pass WHERE_SORTBYGROUP when orderByGrp so the
-          planner records whether the chosen GROUP BY index also satisfies
-          the ORDER BY (pWInfo->sorted, read back via sqlite3WhereIsSorted).
-          OptimizationEnabled(GroupByOrder) gates the optimization, matching
-          the sSort.pOrderBy-elimination condition at select.c:8624. }
-        { select.c:8520 — (isTnct==2 ? WHERE_DISTINCTBY : WHERE_GROUPBY).
-          A DISTINCT transformed into GROUP BY (sDistinctIsTnct=2) wants
-          WHERE_DISTINCTBY so the planner / sqlite3_vtab_distinct reports
-          eDistinct=2+bSortByGroup; a plain GROUP BY uses WHERE_GROUPBY. }
-        if sDistinctIsTnct = 2 then
-          wctrlGB := WHERE_DISTINCTBY or distFlag
-        else
-          wctrlGB := WHERE_GROUPBY or distFlag;
-        if (orderByGrp <> 0)
-           and OptimizationEnabled(pParse^.db, SQLITE_GroupByOrder) then
-          wctrlGB := wctrlGB or WHERE_SORTBYGROUP;
-        pWInfo := sqlite3WhereBegin(pParse, p^.pSrc, p^.pWhere, pGroupByLoc,
-                                    pAggDistinct, p, wctrlGB, 0);
-        if pWInfo = nil then
-        begin
-          sqlite3ExprListDelete(pParse^.db, pAggDistinct);
-          Result := SQLITE_ERROR; Exit;
-        end;
-        { 10.1.42.a.6.3 — adjust AggInfo for any indexed expressions that
-          the planner wired up.  Mirrors select.c:8527..8529. }
-        if pParse^.pIdxEpr <> nil then
-          optimizeAggregateUseOfIndexedExpr(pParse, p, pAggI2, @sNCAgg);
-        { 9.4.divbug.33 — read back the planner's DISTINCT verdict so we
-          can (a) skip per-row dedup work in updateAccumulatorSimple and
-          (b) noop the OP_OpenEphemeral.  Mirrors select.c:8531. }
-        eDistResult := sqlite3WhereIsDistinct(pWInfo);
-        {$IFDEF SQLITE_DEBUG}
-        TreeTraceLine($2, 'WhereBegin returns');  { select.c:8532 }
-        {$ENDIF}
-        { select.c:8533 — when the planner delivers rows in full GROUP BY
-          order (an index covers every GROUP BY term), the temp B-tree
-          sort is unnecessary: groupBySort=0.  This port still emits the
-          sorter bytecode (the OP_OpenEphemeral-cancel codegen path is not
-          ported yet), but the EXPLAIN QUERY PLAN "USE TEMP B-TREE FOR
-          GROUP BY" node must be suppressed to match C's plan, exactly as
-          select.c gates the ExplainQueryPlan2 call (8553) inside the
-          groupBySort=1 else-branch. }
-        if sqlite3WhereIsOrdered(pWInfo) = nGroupBy then
-          groupBySortLoc := 0;
+        sqlite3ExprListDelete(pParse^.db, pAggDistinct);
+        Result := SQLITE_ERROR; Exit;
       end;
+      { 10.1.42.a.6.3 — adjust AggInfo for any indexed expressions that
+        the planner wired up.  Mirrors select.c:8527..8529. }
+      if pParse^.pIdxEpr <> nil then
+        optimizeAggregateUseOfIndexedExpr(pParse, p, pAggI2, @sNCAgg);
+      { 9.4.divbug.33 — read back the planner's DISTINCT verdict so we
+        can (a) skip per-row dedup work in updateAccumulatorSimple and
+        (b) noop the OP_OpenEphemeral.  Mirrors select.c:8531. }
+      eDistResult := sqlite3WhereIsDistinct(pWInfo);
+      {$IFDEF SQLITE_DEBUG}
+      TreeTraceLine($2, 'WhereBegin returns');  { select.c:8532 }
+      {$ENDIF}
+      { select.c:8533. The scan can deliver groups together without
+        satisfying the final ORDER BY, including the no-FROM case. }
+      if sqlite3WhereIsOrdered(pWInfo) = nGroupBy then
+        groupBySortLoc := 0;
       assignAggregateRegisters(pParse, pAggI2);
 
-      { Finalize the ORDER BY secondary-sort decision now that groupBySort
-        is known (select.c:8624).  The ORDER BY sort is eliminated when
-        orderByGrp && OptimizationEnabled(GroupByOrder)
-                   && (groupBySort || sqlite3WhereIsSorted(pWInfo)).
-        Otherwise a secondary sort is needed; keep the OP_SorterOpen.  When
-        eliminated, NOOP the OP_SorterOpen we coded earlier (mirrors
-        sqlite3VdbeChangeToNoop on sSort.addrSortIndex, select.c:8628). }
+      { select.c:8624..8628. Cancel the ORDER BY index only when the
+        grouping sorter or the scan itself delivers the required order. }
       needSortOB := False;
-      if obCandidate then
+      if p^.pOrderBy <> nil then
       begin
         whereSortedOB := 0;
         if pWInfo <> nil then
@@ -37297,28 +36576,24 @@ begin
            and ((groupBySortLoc <> 0) or (whereSortedOB <> 0)) then
         begin
           { ORDER BY satisfied by the GROUP BY ordering — drop the sorter. }
-          if addrSortIndexOB >= 0 then
-            sqlite3VdbeChangeToNoop(v, addrSortIndexOB);
+          if addrSorter >= 0 then
+            sqlite3VdbeChangeToNoop(v, addrSorter);
         end
         else
           needSortOB := True;
       end;
 
-      { ExplainQueryPlan2(addrExp, "USE TEMP B-TREE FOR GROUP BY") —
-        select.c:8553..8556.  C emits this only inside the groupBySort=1
-        else-branch (when the planner does NOT already deliver GROUP BY
-        order via an index).  Gate on groupBySortLoc so an index-covered
-        GROUP BY reports no sort, matching the C plan.  The raw OP_Explain
-        is emitted unconditionally (not via the explain==2-gated helper)
-        to match the SQLITE_DEBUG C reference oracle, which always includes
-        OP_Explain opcodes — TestExplainParity diffs against that build. }
+      { select.c:8553..8556. Identify the original DISTINCT in the plan
+        when the rewrite uses the grouping sorter. }
       if groupBySortLoc <> 0 then
       begin
+        if sDistinctIsTnct = 2 then zGroupSort := 'DISTINCT'
+        else zGroupSort := 'GROUP BY';
         i := sqlite3VdbeCurrentAddr(v);
-        sqlite3VdbeAddOp4(v, OP_Explain, i, 0, 0,
+        sqlite3VdbeAddOp4(v, OP_Explain, i, pParse^.addrExplain, 0,
                           sqlite3MPrintf(pParse^.db,
                                          'USE TEMP B-TREE FOR %s',
-                                         ['GROUP BY']),
+                                         [zGroupSort]),
                           P4_DYNAMIC);
       end;
 
@@ -37327,10 +36602,8 @@ begin
         term, groupBySortLoc=0) the temp B-tree sort is unnecessary: the
         scan loop feeds the accumulator inline and no sorter is opened.
         Otherwise (groupBySort=1) each row is pushed into the sorting index,
-        the WHERE loop terminated, then the sorter is drained in order.
-        The subquery/coroutine GROUP BY source path has no plain WhereInfo
-        loop to leave open, so it always uses the sorter shape. }
-      bGBSort := (groupBySortLoc <> 0) or isGBSubquery;
+        the WHERE loop terminated, then the sorter is drained in order. }
+      bGBSort := groupBySortLoc <> 0;
       if bGBSort then
       begin
         { Push rows into sorter (groupBySort=1).  Encode pGroupBy terms
@@ -37371,29 +36644,10 @@ begin
         sqlite3VdbeAddOp2(v, OP_SorterInsert, pAggI2^.sortingIdx, regRecord);
         sqlite3ReleaseTempReg(pParse, regRecord);
         sqlite3ReleaseTempRange(pParse, regBase, nColGB);
-        if isGBSubquery then
-        begin
-          if pGBCoroItem <> nil then
-          begin
-            translateColumnToCopy(pParse, addrGBBodyStart, iCsr,
-                                  pGBCoroItem^.u4.pSubq^.regResult, 0);
-            sqlite3VdbeAddOp2(v, OP_Goto, 0, addrTopOfLoop);
-            sqlite3VdbeResolveLabel(v, addrGBLoopDone);
-          end
-          else
-          begin
-            sqlite3VdbeAddOp2(v, OP_Next, iCsr, addrTopOfLoop + 1);
-            sqlite3VdbeResolveLabel(v, addrGBLoopDone);
-            sqlite3VdbeAddOp1(v, OP_Close, iCsr);
-          end;
-        end
-        else
-        begin
-          {$IFDEF SQLITE_DEBUG}
-          TreeTraceLine($2, 'WhereEnd');  { select.c:8702 }
-          {$ENDIF}
-          sqlite3WhereEnd(pWInfo);
-        end;
+        {$IFDEF SQLITE_DEBUG}
+        TreeTraceLine($2, 'WhereEnd');  { select.c:8702 }
+        {$ENDIF}
+        sqlite3WhereEnd(pWInfo);
       end;
 
       { 10.1.42.a.6.4 — convert pAggInfo->aFunc[].pExpr nodes that were
@@ -37518,23 +36772,24 @@ begin
       sqlite3VdbeAddOp2(v, OP_IfPos, iUseFlag, addrOutputRow + 2);
       sqlite3VdbeAddOp1(v, OP_Return, regOutputRow);
       finalizeAggFunctionsSimple(pParse, pAggI2);
-      if pHavingLoc <> nil then
-        sqlite3ExprIfFalse(pParse, pHavingLoc, addrOutputRow + 1,
+      if p^.pHaving <> nil then
+        sqlite3ExprIfFalse(pParse, p^.pHaving, addrOutputRow + 1,
                            SQLITE_JUMPIFNULL);
+      { selectInnerLoop (select.c:1169..1176,1293..1301,8736). Skip
+        ordinary groups after HAVING and before evaluating the result.
+        A remaining DISTINCT must see the row first. A secondary sorter
+        applies OFFSET when it drains. }
+      if not needSortOB and ((p^.selFlags and SF_Distinct) = 0) then
+        codeOffset(v, p^.iOffset, addrOutputRow + 1);
       { Render result row (post-finalize so directMode=0; TK_AGG_COLUMN
         reads from accumulator-col regs, TK_AGG_FUNCTION from func regs). }
-      nResultCol     := p^.pEList^.nExpr;
-      pDest^.nSdst   := nResultCol;
-      if pDest^.iSdst = 0 then
+      items := ExprListItems(pEList);
+      pDest^.nSdst := nResultCol;
+      AllocateResultRegisters(Ord(needSortOB));
+      if needSortOB then
+        LoadSortRow
+      else if not isExists then
       begin
-        pDest^.iSdst := pParse^.nMem + 1;
-        pParse^.nMem := pParse^.nMem + nResultCol;
-      end;
-      { select.c:1202,8736 — EXISTS tests whether a group survives
-        HAVING. Its result expressions need no evaluation. }
-      if not isExists then
-      begin
-        items := ExprListItems(p^.pEList);
         for i := 0 to nResultCol - 1 do
         begin
           r1 := sqlite3ExprCodeTarget(pParse, items[i].pExpr, pDest^.iSdst + i);
@@ -37560,48 +36815,14 @@ begin
         sqlite3VdbeChangeP5(v, OPFLAG_USESEEKRESULT);
         sqlite3ReleaseTempReg(pParse, rDistTmp);
       end;
-      { OFFSET — codeOffset (select.c:1170..1173, 1299..1301) inside
-        selectInnerLoop, reached from select.c:8736 via the GROUP BY
-        output subroutine.  When no secondary ORDER BY sorter is in play
-        (needSortOB=False — GROUP BY ordering satisfies ORDER BY, or no
-        ORDER BY), decrement p^.iOffset and Return from the output
-        subroutine without emitting when OFFSET still positive.  Target
-        is addrOutputRow+1 (the OP_Return after the IfPos iUseFlag gate),
-        mirroring iContinue passed as `addrOutputRow+1` at select.c:8738.
-        The needSortOB branch applies OFFSET post-sort in the drain
-        below.  Closes select4-10.5/10.6: DISTINCT->GROUP BY transformed
-        SELECT with LIMIT/OFFSET ignored OFFSET entirely. }
-      if (p^.iOffset > 0) and (not needSortOB) then
-        sqlite3VdbeAddOp3(v, OP_IfPos, p^.iOffset, addrOutputRow + 1, 1);
+      if not needSortOB and ((p^.selFlags and SF_Distinct) <> 0) then
+        codeOffset(v, p^.iOffset, addrOutputRow + 1);
       if needSortOB then
-      begin
-        { Push (orderKeys + resultCols) into the ORDER BY sorter.
-          Per-row evaluation runs in directMode=0, so TK_AGG_FUNCTION
-          and TK_AGG_COLUMN reads land on the post-finalize accumulator
-          register block. }
-        regSortBaseOB := sqlite3GetTempRange(pParse,
-                                             nOrderByOB + nResultCol);
-        for iOB := 0 to nOrderByOB - 1 do
-        begin
-          r1 := sqlite3ExprCodeTarget(pParse,
-                  ExprListItems(p^.pOrderBy)[iOB].pExpr,
-                  regSortBaseOB + iOB);
-          if r1 <> regSortBaseOB + iOB then
-            sqlite3VdbeAddOp2(v, OP_Copy, r1, regSortBaseOB + iOB);
-        end;
-        for iOB := 0 to nResultCol - 1 do
-          sqlite3VdbeAddOp2(v, OP_Copy, pDest^.iSdst + iOB,
-                            regSortBaseOB + nOrderByOB + iOB);
-        regSortRecOB := sqlite3GetTempReg(pParse);
-        sqlite3VdbeAddOp3(v, OP_MakeRecord, regSortBaseOB,
-                          nOrderByOB + nResultCol, regSortRecOB);
-        sqlite3VdbeAddOp2(v, OP_SorterInsert, iSorterOB, regSortRecOB);
-        sqlite3ReleaseTempReg(pParse, regSortRecOB);
-        sqlite3ReleaseTempRange(pParse, regSortBaseOB,
-                                nOrderByOB + nResultCol);
-      end
+        pushOntoSorter
       else if pDest^.eDest = SRT_Output then
         sqlite3VdbeAddOp2(v, OP_ResultRow, pDest^.iSdst, nResultCol)
+      else if pDest^.eDest = SRT_Mem then
+        EmitScalarRow(nResultCol)
       else if pDest^.eDest = SRT_Coroutine then
       begin
         { 10.1.48.a — yield each grouped row to the consumer coroutine.
@@ -37627,25 +36848,7 @@ begin
         sqlite3ReleaseTempReg(pParse, r1);
       end
       else if pDest^.eDest = SRT_Set then
-      begin
-        { 9.4.divbug.82 — IN-RHS subselect (sqlite3CodeRhsOfIN Case-1) with
-          an outer GROUP BY hands an SRT_Set destination down here.  Without
-          this arm the grouped row is computed but never hashed into the
-          eph cursor at iSDParm, so the parent `x IN (SELECT … GROUP BY …)`
-          test always returns 0 (tkt-31338dca7e-3.1 cascade).  Mirrors the
-          C selectInnerLoop SRT_Set arm (select.c:1384..1407) — MakeRecord
-          with per-row affinity zAffSdst, then OP_IdxInsert into iSDParm.
-          Bloom-filter side-channel at iSDParm2 deferred. }
-        r1 := sqlite3GetTempReg(pParse);
-        sqlite3VdbeAddOp4(v, OP_MakeRecord, pDest^.iSdst, nResultCol,
-                          r1, pDest^.zAffSdst, nResultCol);
-        sqlite3VdbeAddOp4Int(v, OP_IdxInsert, pDest^.iSDParm, r1,
-                             pDest^.iSdst, nResultCol);
-        if pDest^.iSDParm2 > 0 then
-          sqlite3VdbeAddOp4Int(v, OP_FilterAdd, pDest^.iSDParm2, 0,
-                               pDest^.iSdst, nResultCol);
-        sqlite3ReleaseTempReg(pParse, r1);
-      end
+        EmitSetRow(pParse, pDest, pDest^.iSdst, nResultCol)
       else if pDest^.eDest = SRT_Exists then
       begin
         { selectInnerLoop SRT_Exists arm (select.c:1410..1416): record that a
@@ -37682,14 +36885,8 @@ begin
                                pDest^.iSdst, iUF2);
         sqlite3ReleaseTempReg(pParse, r1);
       end;
-      { LIMIT counter — selectInnerLoop select.c:1522..1523.  When a LIMIT
-        is in force (iLimit allocated by computeLimitRegisters above), the
-        group-output subroutine decrements it after each emitted row and
-        aborts the scan once it reaches zero.  When a secondary ORDER BY
-        sorter is in use (needSortOB) the LIMIT must run on the sorter
-        drain, not here — otherwise pre-sort rows are clipped, defeating
-        the LIMIT-after-sort semantics (view-9.2: DISTINCT + GROUP BY +
-        ORDER BY 1 LIMIT 3 over groups emitted in non-sorted order). }
+      { select.c:1522. A secondary sorter enforces LIMIT when it
+        accepts rows. Otherwise stop after emitting enough groups. }
       if (p^.iLimit <> 0) and (not needSortOB) then
         sqlite3VdbeAddOp2(v, OP_DecrJumpZero, p^.iLimit, addrSetAbort);
       sqlite3VdbeAddOp1(v, OP_Return, regOutputRow);
@@ -37712,132 +36909,10 @@ begin
 
       sqlite3VdbeResolveLabel(v, addrEnd);
 
-      { Bug 10.1.bug.12 — drain the ORDER BY sorter and emit ResultRow
-        per row, reading result columns from the sorter payload. }
       if needSortOB then
-      begin
-        { explainTempTable("ORDER BY") — generateSortTail (select.c:1704).
-          The C aggregate-with-GROUP-BY path leaves sSort.pOrderBy set when
-          orderByGrp=0 and emits this second "USE TEMP B-TREE FOR ORDER BY"
-          node via generateSortTail.  Our secondary sorter must do the same
-          so EXPLAIN QUERY PLAN reports two sorts.  nOBSat is always 0 here
-          (no WHERE-supplied ordering), so the plain prefix-less text.  Raw
-          OP_Explain (unconditional) matches the SQLITE_DEBUG C oracle, same
-          idiom as the GROUP BY node above. }
-        i := sqlite3VdbeCurrentAddr(v);
-        sqlite3VdbeAddOp4(v, OP_Explain, i, 0, 0,
-                          sqlite3MPrintf(pParse^.db,
-                                         'USE TEMP B-TREE FOR %s',
-                                         ['ORDER BY']),
-                          P4_DYNAMIC);
-        iSortPTabOB    := pParse^.nTab; Inc(pParse^.nTab);
-        regSortOutOB   := sqlite3GetTempReg(pParse);
-        sqlite3VdbeAddOp3(v, OP_OpenPseudo, iSortPTabOB, regSortOutOB,
-                          nOrderByOB + nResultCol);
-        addrSortBrkOB  := sqlite3VdbeMakeLabel(pParse);
-        addrSortContOB := sqlite3VdbeMakeLabel(pParse);
-        sqlite3VdbeAddOp2(v, OP_SorterSort, iSorterOB, addrSortBrkOB);
-        addrSortLoopOB := sqlite3VdbeCurrentAddr(v);
-        sqlite3VdbeAddOp3(v, OP_SorterData, iSorterOB, regSortOutOB,
-                          iSortPTabOB);
-        { OFFSET post-sort — generateSortTail codeOffset (select.c:1765):
-          decrement p^.iOffset and skip the row dispatch when still positive,
-          jumping to addrSortContOB which feeds SorterNext.  Without this,
-          DISTINCT->GROUP BY transformed queries with secondary ORDER BY
-          sorter and OFFSET emit every grouped row, ignoring OFFSET. }
-        if p^.iOffset > 0 then
-          sqlite3VdbeAddOp3(v, OP_IfPos, p^.iOffset, addrSortContOB, 1);
-        for iOB := 0 to nResultCol - 1 do
-          sqlite3VdbeAddOp3(v, OP_Column, iSortPTabOB,
-                            nOrderByOB + iOB, pDest^.iSdst + iOB);
-        { Per-row dispatch by destination — mirrors generateSortTail routing
-          each drained row through selectInnerLoop's destination arm
-          (select.c:1704 / 1349..).  SRT_Coroutine is hit when this query is
-          a compound EXCEPT/INTERSECT/UNION arm coded by multiSelectByMerge:
-          yield the row to the consumer coroutine instead of OP_ResultRow. }
-        if pDest^.eDest = SRT_Coroutine then
-          sqlite3VdbeAddOp1(v, OP_Yield, pDest^.iSDParm)
-        else if (pDest^.eDest = SRT_EphemTab) or (pDest^.eDest = SRT_Table) then
-        begin
-          { Sorter-drain disposal for SRT_EphemTab/SRT_Table — append the
-            now-sorted row to the consumer's rowid-keyed eph cursor
-            (mirrors selectInnerLoop SRT_Table arm, select.c:1349..1370). }
-          r1 := sqlite3GetTempReg(pParse);
-          r2 := sqlite3GetTempReg(pParse);
-          sqlite3VdbeAddOp3(v, OP_MakeRecord, pDest^.iSdst, nResultCol, r1);
-          sqlite3VdbeAddOp2(v, OP_NewRowid,   pDest^.iSDParm, r2);
-          sqlite3VdbeAddOp3(v, OP_Insert,     pDest^.iSDParm, r1, r2);
-          sqlite3VdbeChangeP5(v, OPFLAG_APPEND);
-          sqlite3ReleaseTempReg(pParse, r2);
-          sqlite3ReleaseTempReg(pParse, r1);
-        end
-        else if pDest^.eDest = SRT_Mem then
-        begin
-          { misc5-3.1 — scalar subquery (SRT_Mem) with GROUP BY + an
-            ORDER BY that references an aggregate not in the select list
-            (e.g. `(SELECT a FROM t GROUP BY a ORDER BY sum(b) DESC)`).
-            C selectInnerLoop SRT_Mem arm (select.c:1422..1436): the result
-            columns are already evaluated into regResult == iParm
-            (sqlite3CodeSubselect sets dest.iSdst = dest.iSDParm), so the
-            sorted first row sitting in pDest^.iSdst already is the answer.
-            When the drained register block differs from iSDParm, copy it
-            over.  The LIMIT 1 that sqlite3CodeSubselect attaches breaks the
-            drain after this first row (OP_DecrJumpZero below). }
-          if pDest^.iSdst <> pDest^.iSDParm then
-            sqlite3VdbeAddOp3(v, OP_Copy, pDest^.iSdst, pDest^.iSDParm,
-                              nResultCol - 1);
-        end
-        else if pDest^.eDest = SRT_Set then
-        begin
-          { Sorter-drain disposal for SRT_Set (IN-RHS subselect with outer
-            GROUP BY + agg ORDER BY).  Mirrors selectInnerLoop SRT_Set arm
-            (select.c:1384..1407): MakeRecord with per-row affinity, then
-            OP_IdxInsert into the iSDParm eph cursor. }
-          r1 := sqlite3GetTempReg(pParse);
-          sqlite3VdbeAddOp4(v, OP_MakeRecord, pDest^.iSdst, nResultCol,
-                            r1, pDest^.zAffSdst, nResultCol);
-          sqlite3VdbeAddOp4Int(v, OP_IdxInsert, pDest^.iSDParm, r1,
-                               pDest^.iSdst, nResultCol);
-          if pDest^.iSDParm2 > 0 then
-            sqlite3VdbeAddOp4Int(v, OP_FilterAdd, pDest^.iSDParm2, 0,
-                                 pDest^.iSdst, nResultCol);
-          sqlite3ReleaseTempReg(pParse, r1);
-        end
-        else if pDest^.eDest = SRT_Upfrom then
-        begin
-          { Sorter-drain disposal for SRT_Upfrom — UPDATE..FROM with
-            ORDER BY/LIMIT where the ORDER BY is not satisfied by the
-            synthesised GROUP BY on the target rowid/PK (orderByGrp=0).
-            Mirrors generateSortTail SRT_Upfrom arm (select.c:1849..1858):
-            MakeRecord of the SET columns and Insert (i2<0, rowid table) or
-            IdxInsert (i2>=0, WITHOUT ROWID PK key prefix of length i2).
-            upfrom2-2.x.4/7/8. }
-          iUF2 := pDest^.iSDParm2;
-          r1   := sqlite3GetTempReg(pParse);
-          if iUF2 < 0 then
-            sqlite3VdbeAddOp3(v, OP_MakeRecord, pDest^.iSdst + 1,
-                              nResultCol - 1, r1)
-          else
-            sqlite3VdbeAddOp3(v, OP_MakeRecord, pDest^.iSdst, nResultCol, r1);
-          if iUF2 < 0 then
-            sqlite3VdbeAddOp3(v, OP_Insert, pDest^.iSDParm, r1, pDest^.iSdst)
-          else
-            sqlite3VdbeAddOp4Int(v, OP_IdxInsert, pDest^.iSDParm, r1,
-                                 pDest^.iSdst, iUF2);
-          sqlite3ReleaseTempReg(pParse, r1);
-        end
-        else
-          sqlite3VdbeAddOp2(v, OP_ResultRow, pDest^.iSdst, nResultCol);
-        { LIMIT on sorter drain — generateSortTail (select.c:1740..1748).
-          When LIMIT applies to the post-sort row stream, decrement after
-          each emit; jump to the break label once it hits zero. }
-        if p^.iLimit <> 0 then
-          sqlite3VdbeAddOp2(v, OP_DecrJumpZero, p^.iLimit, addrSortBrkOB);
-        sqlite3VdbeResolveLabel(v, addrSortContOB);
-        sqlite3VdbeAddOp2(v, OP_SorterNext, iSorterOB, addrSortLoopOB);
-        sqlite3VdbeResolveLabel(v, addrSortBrkOB);
-        sqlite3ReleaseTempReg(pParse, regSortOutOB);
-      end;
+        generateSortTail
+      else
+        sqlite3VdbeResolveLabel(v, addrSortBrk);
 
       pAggI2^.useSortingIdx := 0;
       if pParse^.nErr <> 0 then Result := SQLITE_ERROR else Result := SQLITE_OK;
@@ -37855,8 +36930,6 @@ begin
   if (p^.pSrc <> nil) and (p^.pSrc^.nSrc = 0) and (p^.pWin = nil)
      and ((p^.selFlags and SF_Aggregate) = 0) then
     begin Result := SQLITE_OK; Exit; end;
-  if p^.pEList = nil then begin Result := SQLITE_OK; Exit; end;
-  if p^.pEList^.nExpr < 1 then begin Result := SQLITE_OK; Exit; end;
   { p^.pWhere <> nil gate lifted in sub-progress 9 — sqlite3WhereBegin
     now drives whereShortCut → IPK / SCAN with per-row residual filter
     emission, so any single-table WHERE shape produces a stepable body. }
@@ -37875,14 +36948,6 @@ begin
     (mirrors C: HAVING without aggregates is meaningless). }
   if (p^.pHaving <> nil) and ((p^.selFlags and SF_Aggregate) = 0) then
     begin Result := SQLITE_OK; Exit; end;
-  { ORDER BY gate lifted 2026-05-02 — when WhereBegin can satisfy the
-    ORDER BY through an index or rowid scan (pWInfo^.nOBSat == nExpr),
-    no sorter is needed and the existing inner-loop path produces
-    rows in the requested order.  When nOBSat < nExpr we still bail;
-    the sorter / generateSortTail port lands separately.  Closes the
-    four DiagIndexing rows that ride a natural rowid / index ordering
-    (`schema after create idx`, `select range via idx`, `rowid select`,
-    `rowid alias custom`). }
   { SRT_Exists: pLimit is set to LIMIT 1 by sqlite3CodeSubselect — allow it.
     Non-Exists: accept the constant-integer LIMIT shape, optionally with
     an OFFSET expression (any expr; coded via sqlite3ExprCode + MustBeInt).
@@ -37916,13 +36981,8 @@ begin
     if p^.pLimit^.pLeft = nil then
     begin Result := SQLITE_OK; Exit; end;
   end;
-  { Phase 6.26 — window-function arm.  Mirrors select.c:7686 (Rewrite) and
-    select.c:8265..8331 (the no-isAgg / no-pGroupBy pWin branch).  Subset:
-    no DISTINCT, no ORDER BY, no LIMIT, SRT_Output only.  Drives the
-    coroutine pattern: WindowCodeStep emits the frame loop and jumps to
-    addrGosubW per emitted row; the inline body below codes the result
-    columns + ResultRow then OP_Returns to Step.  Step calls WhereEnd
-    internally, so we don't. }
+  { select.c:7686,8265..8331. WindowCodeStep calls the inner loop
+    at addrGosubW for each result row and calls WhereEnd internally. }
   if p^.pWin <> nil then
   begin
     rcWin := sqlite3WindowRewrite(pParse, p);
@@ -37937,101 +36997,32 @@ begin
       sqlite3DebugPrintf('after window rewrite:'#10, []);
     {$ENDIF}
 
-    { Subset gates — extend in later 6.26 sub-phases.
-      SRT_EphemTab admitted so the recursive sqlite3Select call from the
-      eph-materialise arm below (inner sub-SELECT carrying orphan windows
-      after multi-window rewrite) can run the window arm too — that's the
-      mechanism that makes `SELECT … w1() OVER A, w2() OVER B …` (mixed
-      partitions) emit nested co-routine layers, one per distinct OVER spec
-      (window.c:1332 sqlite3WindowLink chain + select.c:7686 recursion). }
-    if (pDest^.eDest <> SRT_Output) and (pDest^.eDest <> SRT_EphemTab)
-       and (pDest^.eDest <> SRT_Coroutine) and (pDest^.eDest <> SRT_Mem)
-       and (pDest^.eDest <> SRT_Set) and (pDest^.eDest <> SRT_Exists)
-       and (pDest^.eDest <> SRT_Upfrom) and (pDest^.eDest <> SRT_Table) then
-    begin Result := SQLITE_OK; Exit; end;
-    { DISTINCT combined with ORDER BY needs OMITREF/sorter-key dedup that the
-      simple inline arm here does not implement. }
-    bSortW := 0;
-    if p^.pOrderBy <> nil then bSortW := 1;
+    bSort := Ord(p^.pOrderBy <> nil);
 
     v := sqlite3GetVdbe(pParse);
     if v = nil then begin Result := SQLITE_NOMEM; Exit; end;
-    sqlite3GenerateColumnNames(pParse, p);
 
     pTabList   := p^.pSrc;
     pEList     := p^.pEList;
     nResultCol := pEList^.nExpr;
     items      := ExprListItems(pEList);
     pDest^.nSdst := nResultCol;
-    if pDest^.iSdst = 0 then
-    begin
-      pDest^.iSdst := pParse^.nMem + 1;
-      pParse^.nMem := pParse^.nMem + nResultCol;
-    end;
 
-    p^.nSelectRow := 320;
+    { window.c:1073..1086, select.c:8043..8128. The rewritten FROM
+      term uses the ordinary coroutine or materialization path. WhereEnd
+      translates its input columns to register copies for a coroutine.
+      The separate window frame buffer is opened by WindowCodeInit. }
+    Result := CodeFromSubqueries(pTabList);
+    if Result <> SQLITE_OK then Exit;
 
-    { Materialise the rewritten subquery FROM into an ephemeral rowid
-      table — same shape as the isSubqueryAgg arm at codegen.pas:23495.
-      Pas's sqlite3WhereBegin doesn't yet auto-materialise subquery
-      FROMs, so emit OpenEphemeral + sqlite3Select(SRT_EphemTab) here
-      and let WhereBegin scan the now-populated cursor. }
-    pItem := SrcListItems(p^.pSrc);
-    if pItem^.iCursor < 0 then
-    begin
-      pItem^.iCursor := pParse^.nTab;
-      Inc(pParse^.nTab);
-    end;
-    iCsr := pItem^.iCursor;
-    if (pItem^.pSTab <> nil) then
-      sqlite3VdbeAddOp2(v, OP_OpenEphemeral, iCsr, pItem^.pSTab^.nCol)
-    else
-      sqlite3VdbeAddOp2(v, OP_OpenEphemeral, iCsr, 1);
-    sqlite3SelectDestInit(@innerDest, SRT_EphemTab, iCsr);
-    { window.c:1086 transfers the original SF_Aggregate to the inner
-      SELECT along with its GROUP BY and HAVING clauses. }
-    pSubSel := pItem^.u4.pSubq^.pSelect;
-    { CO-ROUTINE (subquery-N) EQP narrator — values-15.4/16.3/16.5/16.7.
-      sqlite3WindowRewrite wraps the original FROM in a single-source
-      subquery; C codes that FROM term as a co-routine via
-      fromClauseTermCanBeCoroutine (select.c:8043..8062, which for the
-      i==0/nSrc==1 uncorrelated case returns 1) and emits
-      ExplainQueryPlan(pParse,1,"CO-ROUTINE %!S") before recursing.  This
-      Pas port materialises the rewritten subquery into an eph table
-      instead of running a true coroutine, but the EQP tree must still
-      carry the CO-ROUTINE node so the inner SCAN (SCAN CONSTANT ROW /
-      SCAN t1) nests under it — matching the C oracle's plan exactly.
-      Push the explain node (saving/restoring pParse^.addrExplain) only
-      around the inner recursion so the consumer-side `SCAN (subquery-N)`
-      emitted later by sqlite3WhereBegin stays a sibling, not a child.
-      Mirrors the recursive-CTE narrator at codegen.pas:~39516. }
-    ctAddrExplain := pParse^.addrExplain;
-    if ((pItem^.fg.fgBits and SRCITEM_FG_IS_SUBQUERY) <> 0)
-       and OptimizationEnabled(pParse^.db, SQLITE_Coroutines) then
-      sqlite3VdbeExplain(pParse, 1, 'CO-ROUTINE %!S', [Pointer(pItem)]);
-    if sqlite3Select(pParse, pSubSel, @innerDest) <> SQLITE_OK then
-    begin
-      pParse^.addrExplain := ctAddrExplain;
-      Result := SQLITE_ERROR; Exit;
-    end;
-    pParse^.addrExplain := ctAddrExplain;
-
-    sqlite3WindowCodeInit(pParse, p);
-
-    { Outer ORDER BY sorter open — must come before WhereBegin so the
-      SorterOpen lands outside the scan loop.  KeyInfo built from
-      p^.pOrderBy. }
-    iSorterCsrW := -1; sortNKeyW := 0;
-    if bSortW <> 0 then
-    begin
-      iSorterCsrW := pParse^.nTab; Inc(pParse^.nTab);
-      sortNKeyW := p^.pOrderBy^.nExpr;
-      sortKeyInfoW := sqlite3KeyInfoFromExprList(pParse, p^.pOrderBy, 0,
-                                                 nResultCol);
-      sqlite3VdbeAddOp4(v, OP_SorterOpen, iSorterCsrW,
-                        sortNKeyW + 1 + nResultCol, 0,
-                        PAnsiChar(sortKeyInfoW), P4_KEYINFO);
-    end;
+    { select.c:8200..8249. LIMIT 0 skips both the scan and sort tail. }
+    addrSorter := OpenOrderBySorter(bSort <> 0);
+    addrSortBrk := sqlite3VdbeMakeLabel(pParse);
+    if (p^.selFlags and SF_FixedLimit) = 0 then
+      p^.nSelectRow := 320;
+    if p^.pLimit <> nil then
+      computeLimitRegisters(pParse, p, addrSortBrk);
+    ConfigureOrderBySorter;
 
     { Outer DISTINCT — open dedup ephemeral cursor.  Same shape as the
       regular SELECT path (codegen.pas:24110); per-row dedup check goes
@@ -38046,41 +37037,39 @@ begin
       sqlite3VdbeChangeP5(v, BTREE_UNORDERED);
     end;
 
-    addrGosubW := sqlite3VdbeMakeLabel(pParse);
-    iContW     := sqlite3VdbeMakeLabel(pParse);
-    iBreakW    := sqlite3VdbeMakeLabel(pParse);
-    Inc(pParse^.nMem); regGosubW := pParse^.nMem;
-
-    { LIMIT/OFFSET — allocate counters BEFORE WhereBegin so the OP_Integer
-      init lands outside the scan loop.  Inner-loop subroutine below applies
-      codeOffset + OP_DecrJumpZero around the OP_ResultRow.  Mirrors select.c
-      flow for window queries with LIMIT.  When bSortW=1 the counters are
-      still allocated here (init outside the scan), but LIMIT/OFFSET are
-      applied post-sort in the sort tail via generateSortTail, not inline.
-      For LIMIT 0 computeLimitRegisters jumps to iBreakW which skips the
-      scan, leaving the sorter empty → zero rows drained. }
-    computeLimitRegisters(pParse, p, iBreakW);
-
+    sqlite3WindowCodeInit(pParse, p);
     pWInfo := sqlite3WhereBegin(pParse, pTabList, p^.pWhere, nil,
                                 pEList, p, 0, 0);
     if pWInfo = nil then begin Result := SQLITE_ERROR; Exit; end;
 
+    addrGosubW := sqlite3VdbeMakeLabel(pParse);
+    iContW     := sqlite3VdbeMakeLabel(pParse);
+    iBreakW    := sqlite3VdbeMakeLabel(pParse);
+    Inc(pParse^.nMem); regGosubW := pParse^.nMem;
     sqlite3WindowCodeStep(pParse, p, pWInfo, regGosubW, addrGosubW);
 
     sqlite3VdbeAddOp2(v, OP_Goto, 0, iBreakW);
     sqlite3VdbeResolveLabel(v, addrGosubW);
 
-    { Inner-loop subroutine: emit each result column then OP_ResultRow.
-      For window-function exprs sqlite3ExprCodeTarget returns the
-      pre-populated regResult (no opcode emitted), so guard with OP_Copy
-      when the source register differs from the inner-loop slot. }
-    for i := 0 to nResultCol - 1 do
-    begin
-      pE := items[i].pExpr;
-      r1 := sqlite3ExprCodeTarget(pParse, pE, pDest^.iSdst + i);
-      if r1 <> pDest^.iSdst + i then
-        sqlite3VdbeAddOp2(v, OP_Copy, r1, pDest^.iSdst + i);
-    end;
+    { As in selectInnerLoop (select.c:1169..1176,1293..1301), only
+      DISTINCT or a pending sort needs results for skipped rows. }
+    if (bSort = 0) and (iTabTnct < 0) then
+      codeOffset(v, p^.iOffset, iContW);
+
+    { selectInnerLoop (select.c:1202..1285). EXISTS only needs a row.
+      A trigger SELECT evaluates its expressions even though SRT_Discard
+      ignores their values. A sorter supplies referenced results. }
+    AllocateResultRegisters(bSort);
+    if bSort <> 0 then
+      LoadSortRow
+    else if not isExists then
+      for i := 0 to nResultCol - 1 do
+      begin
+        pE := items[i].pExpr;
+        r1 := sqlite3ExprCodeTarget(pParse, pE, pDest^.iSdst + i);
+        if r1 <> pDest^.iSdst + i then
+          sqlite3VdbeAddOp2(v, OP_Copy, r1, pDest^.iSdst + i);
+      end;
 
     { DISTINCT dedup — gate ResultRow on per-row OP_Found.  Mirrors
       codegen.pas:24355.  iContinue analogue here is iContW (Returns). }
@@ -38094,91 +37083,24 @@ begin
       sqlite3VdbeAddOp4Int(v, OP_IdxInsert, iTabTnct, rDistTmp,
                            pDest^.iSdst, nResultCol);
       sqlite3ReleaseTempReg(pParse, rDistTmp);
+      if bSort = 0 then
+        codeOffset(v, p^.iOffset, iContW);
     end;
 
-    if bSortW <> 0 then
-    begin
-      { pushOntoSorter — encode (orderby keys ++ result cols) into the
-        sorter row.  Keys built via ExprCodeTarget against pOrderBy;
-        data block SCopy'd from the result-row slot just populated above. }
-      regSortBaseW := pParse^.nMem + 1;
-      Inc(pParse^.nMem, sortNKeyW + nResultCol);
-      for jj := 0 to sortNKeyW - 1 do
-      begin
-        r1 := sqlite3ExprCodeTarget(pParse,
-                ExprListItems(p^.pOrderBy)[jj].pExpr,
-                regSortBaseW + jj);
-        if r1 <> regSortBaseW + jj then
-          sqlite3VdbeAddOp2(v, OP_Copy, r1, regSortBaseW + jj);
-      end;
-      for jj := 0 to nResultCol - 1 do
-        sqlite3VdbeAddOp2(v, OP_SCopy, pDest^.iSdst + jj,
-                          regSortBaseW + sortNKeyW + jj);
-      Inc(pParse^.nMem); regSortRecW := pParse^.nMem;
-      sqlite3VdbeAddOp3(v, OP_MakeRecord, regSortBaseW,
-                        sortNKeyW + nResultCol, regSortRecW);
-      sqlite3VdbeAddOp4Int(v, OP_SorterInsert, iSorterCsrW, regSortRecW,
-                           regSortBaseW, nResultCol);
-    end
-    else if pDest^.eDest = SRT_EphemTab then
-    begin
-      { 6.26 multi-window — recursive sqlite3Select from outer eph-materialise
-        feeds an inner SELECT that itself runs the window arm.  Disposal here
-        mirrors selectInnerLoop SRT_EphemTab (codegen.pas:24609..24631):
-        MakeRecord + NewRowid + Insert (OPFLAG_APPEND) into pDest^.iSDParm. }
-      r1 := sqlite3GetTempReg(pParse);
-      r2 := sqlite3GetTempReg(pParse);
-      sqlite3VdbeAddOp3(v, OP_MakeRecord, pDest^.iSdst, nResultCol, r1);
-      sqlite3VdbeAddOp2(v, OP_NewRowid, pDest^.iSDParm, r2);
-      sqlite3VdbeAddOp3(v, OP_Insert,    pDest^.iSDParm, r1, r2);
-      sqlite3VdbeChangeP5(v, OPFLAG_APPEND);
-      sqlite3ReleaseTempReg(pParse, r2);
-      sqlite3ReleaseTempReg(pParse, r1);
-    end
+    if bSort <> 0 then
+      pushOntoSorter
+    { generateWithRecursiveQuery detaches ORDER BY and LIMIT before
+      compiling the setup term. The queue controls the dequeue order. }
+    else if pDest^.eDest in [SRT_EphemTab, SRT_Fifo, SRT_DistFifo] then
+      EmitTableRow(nResultCol)
+    else if pDest^.eDest in [SRT_Queue, SRT_DistQueue] then
+      EmitOrderedQueueRow(nResultCol)
     else if pDest^.eDest = SRT_Set then
-    begin
-      { Windowed SELECT as the RHS of an IN(...) operator (sqlite3CodeRhsOfIN
-        materialises via SRT_Set).  Mirrors selectInnerLoop SRT_Set arm
-        (select.c:1384..1407 / codegen.pas:35298): codeOffset skips the row
-        before disposal, then MakeRecord with the affinity in dest.zAffSdst,
-        IdxInsert into the set cursor, and DecrJumpZero for LIMIT. }
-      if p^.iOffset <> 0 then
-        codeOffset(v, p^.iOffset, iContW);
-      r1 := sqlite3GetTempReg(pParse);
-      sqlite3VdbeAddOp4(v, OP_MakeRecord, pDest^.iSdst, nResultCol, r1,
-                        pDest^.zAffSdst, nResultCol);
-      sqlite3VdbeAddOp4Int(v, OP_IdxInsert, pDest^.iSDParm, r1,
-                           pDest^.iSdst, nResultCol);
-      sqlite3ReleaseTempReg(pParse, r1);
-      if p^.iLimit <> 0 then
-        sqlite3VdbeAddOp2(v, OP_DecrJumpZero, p^.iLimit, iBreakW);
-    end
+      EmitSetRow(pParse, pDest, pDest^.iSdst, nResultCol)
     else if pDest^.eDest = SRT_Coroutine then
-    begin
-      { Windowed SELECT as the body of a FROM-subquery/view: the caller codes
-        it with eDest = SRT_Coroutine.  Yield each row to the consumer instead
-        of emitting ResultRow.  Mirrors selectInnerLoop's shared SRT_Coroutine
-        /SRT_Output case (select.c:1441..1451): OFFSET/LIMIT handling is the
-        same as SRT_Output, only the per-row dispatch differs (OP_Yield
-        pDest->iSDParm instead of OP_ResultRow). }
-      if p^.iOffset <> 0 then
-        codeOffset(v, p^.iOffset, iContW);
-      sqlite3VdbeAddOp1(v, OP_Yield, pDest^.iSDParm);
-      if p^.iLimit <> 0 then
-        sqlite3VdbeAddOp2(v, OP_DecrJumpZero, p^.iLimit, iBreakW);
-    end
+      sqlite3VdbeAddOp1(v, OP_Yield, pDest^.iSDParm)
     else if pDest^.eDest = SRT_Mem then
-    begin
-      { SRT_Mem (scalar/expr sub-SELECT, e.g. `SELECT (SELECT row_number()
-        OVER())`): the result columns are already coded into pDest^.iSdst
-        (= iSDParm for SRT_Mem) by the per-column loop above.  Mirrors
-        selectInnerLoop's SRT_Mem case (select.c:1428..1436) — no ResultRow;
-        the injected LIMIT 1 jumps out of the scan for us. }
-      if p^.iOffset <> 0 then
-        codeOffset(v, p^.iOffset, iContW);
-      if p^.iLimit <> 0 then
-        sqlite3VdbeAddOp2(v, OP_DecrJumpZero, p^.iLimit, iBreakW);
-    end
+      EmitScalarRow(nResultCol)
     else if (pDest^.eDest = SRT_Upfrom) or (pDest^.eDest = SRT_Table) then
     begin
       { rowvalue-30.1 — UPDATE…FROM whose synthesised FROM-driven SELECT
@@ -38191,8 +37113,6 @@ begin
         WITHOUT-ROWID PK key prefix of length iSDParm2; skip rows whose first
         col is NULL.  SRT_Table (VIEW / vtab target): MakeRecord + NewRowid +
         Insert(APPEND). }
-      if p^.iOffset <> 0 then
-        codeOffset(v, p^.iOffset, iContW);
       r1 := sqlite3GetTempReg(pParse);
       if pDest^.eDest = SRT_Upfrom then
       begin
@@ -38220,225 +37140,27 @@ begin
         sqlite3ReleaseTempReg(pParse, r2);
       end;
       sqlite3ReleaseTempReg(pParse, r1);
-      if p^.iLimit <> 0 then
-        sqlite3VdbeAddOp2(v, OP_DecrJumpZero, p^.iLimit, iBreakW);
     end
     else if pDest^.eDest = SRT_Exists then
-    begin
-      { window9-6.1/6.2 — windowed SELECT as the body of an EXISTS subquery
-        (sqlite3CodeSubselect codes it with SRT_Exists + injected LIMIT 1).
-        The subquery produced a row, so flip iSDParm to 1.  Mirrors
-        selectInnerLoop's SRT_Exists arm (select.c:1412..1416): set the
-        exists register, then break out of the scan (one row is enough).
-        No ResultRow / result-column evaluation is needed. }
-      if p^.iOffset <> 0 then
-        codeOffset(v, p^.iOffset, iContW);
-      sqlite3VdbeAddOp2(v, OP_Integer, 1, pDest^.iSDParm);
-      sqlite3VdbeAddOp2(v, OP_Goto, 0, iBreakW);
-    end
-    else
-    begin
-      { OFFSET skip — jump to iContW (which OP_Returns to Step) without emitting
-        ResultRow.  Mirrors select.c codeOffset placement. }
-      if p^.iOffset <> 0 then
-        codeOffset(v, p^.iOffset, iContW);
+      { select.c:1412..1416. sqlite3CodeSubselect supplies LIMIT 1. }
+      sqlite3VdbeAddOp2(v, OP_Integer, 1, pDest^.iSDParm)
+    else if pDest^.eDest = SRT_Output then
       sqlite3VdbeAddOp2(v, OP_ResultRow, pDest^.iSdst, nResultCol);
-      { LIMIT — decrement counter, jump to iBreakW when it hits zero.  iBreakW
-        is *outside* the Gosub subroutine, so the Step coroutine never resumes. }
-      if p^.iLimit <> 0 then
-        sqlite3VdbeAddOp2(v, OP_DecrJumpZero, p^.iLimit, iBreakW);
-    end;
+
+    { select.c:1505..1524. SRT_Discard also counts towards LIMIT. }
+    if (bSort = 0) and (p^.iLimit <> 0) then
+      sqlite3VdbeAddOp2(v, OP_DecrJumpZero, p^.iLimit, iBreakW);
 
     sqlite3VdbeResolveLabel(v, iContW);
     sqlite3VdbeAddOp1(v, OP_Return, regGosubW);
     sqlite3VdbeResolveLabel(v, iBreakW);
 
-    if bSortW <> 0 then
-    begin
-      { generateSortTail — drain the sorter, emit ResultRow per row.
-        OFFSET applies post-sort via OP_IfPos; LIMIT not supported here
-        (gated off above). }
-      { explainTempTable("ORDER BY") — generateSortTail entry
-        (select.c:1702..1711).  This hand-rolled window-arm sorter never
-        gets planner help (nOBSat is always 0 here), so it is always the
-        plain "USE TEMP B-TREE FOR ORDER BY" form.  Without this node the
-        EQP tree under-reports the per-window-layer sorts (window1-23.3
-        expects 2 ORDER nodes, 23.6 expects 3). }
-      i := sqlite3VdbeCurrentAddr(v);
-      sqlite3VdbeAddOp4(v, OP_Explain, i, pParse^.addrExplain, 0,
-                        sqlite3MPrintf(pParse^.db,
-                                       'USE TEMP B-TREE FOR %s',
-                                       ['ORDER BY']),
-                        P4_DYNAMIC);
-      Inc(pParse^.nMem); regSortOutW := pParse^.nMem;
-      iSortTabW := pParse^.nTab; Inc(pParse^.nTab);
-      addrSortBrkW := sqlite3VdbeMakeLabel(pParse);
-      sqlite3VdbeAddOp3(v, OP_OpenPseudo, iSortTabW, regSortOutW,
-                        sortNKeyW + 1 + nResultCol);
-      sqlite3VdbeAddOp2(v, OP_SorterSort, iSorterCsrW, addrSortBrkW);
-      addrSortLoopW := sqlite3VdbeCurrentAddr(v);
-      sqlite3VdbeAddOp3(v, OP_SorterData, iSorterCsrW, regSortOutW, iSortTabW);
-      addrSortContW := 0;
-      if p^.iOffset > 0 then
-      begin
-        addrSortContW := sqlite3VdbeMakeLabel(pParse);
-        sqlite3VdbeAddOp3(v, OP_IfPos, p^.iOffset, addrSortContW, 1);
-      end;
-      for i := 0 to nResultCol - 1 do
-        sqlite3VdbeAddOp3(v, OP_Column, iSortTabW,
-                          sortNKeyW + i, pDest^.iSdst + i);
-      if pDest^.eDest = SRT_EphemTab then
-      begin
-        r1 := sqlite3GetTempReg(pParse);
-        r2 := sqlite3GetTempReg(pParse);
-        sqlite3VdbeAddOp3(v, OP_MakeRecord, pDest^.iSdst, nResultCol, r1);
-        sqlite3VdbeAddOp2(v, OP_NewRowid, pDest^.iSDParm, r2);
-        sqlite3VdbeAddOp3(v, OP_Insert,    pDest^.iSDParm, r1, r2);
-        sqlite3VdbeChangeP5(v, OPFLAG_APPEND);
-        sqlite3ReleaseTempReg(pParse, r2);
-        sqlite3ReleaseTempReg(pParse, r1);
-      end
-      else if pDest^.eDest = SRT_Set then
-      begin
-        { Sorter-drain disposal for SRT_Set (IN-RHS via sqlite3CodeRhsOfIN
-          with outer ORDER BY): MakeRecord with dest.zAffSdst affinity then
-          IdxInsert into the set cursor.  Mirrors selectInnerLoop SRT_Set
-          (select.c:1384..1407 / codegen.pas:35298). }
-        r1 := sqlite3GetTempReg(pParse);
-        sqlite3VdbeAddOp4(v, OP_MakeRecord, pDest^.iSdst, nResultCol, r1,
-                          pDest^.zAffSdst, nResultCol);
-        sqlite3VdbeAddOp4Int(v, OP_IdxInsert, pDest^.iSDParm, r1,
-                             pDest^.iSdst, nResultCol);
-        sqlite3ReleaseTempReg(pParse, r1);
-      end
-      else if pDest^.eDest = SRT_Coroutine then
-        { Windowed coroutine subquery WITH outer ORDER BY: drain the sorter and
-          yield each row.  Mirrors selectInnerLoop SRT_Coroutine (select.c:1448). }
-        sqlite3VdbeAddOp1(v, OP_Yield, pDest^.iSDParm)
-      else if pDest^.eDest = SRT_Mem then
-        { generateSortTail SRT_Mem (select.c:1849..1852) — scalar subquery:
-          the result columns are already in pDest^.iSdst from the OP_Column
-          loop above and the injected LIMIT 1 terminates the drain below.
-          Emitting OP_ResultRow here instead leaked the subquery's rows into
-          the outer statement's result set (window1-33.2: [6 6 6 1] for
-          [6 1]). }
-      else
-        sqlite3VdbeAddOp2(v, OP_ResultRow, pDest^.iSdst, nResultCol);
-      { LIMIT on sorter drain — generateSortTail (select.c:1740..1748).
-        Decrement the LIMIT counter after each drained row; once it hits
-        zero jump past the drain.  OFFSET is handled pre-dispatch above. }
-      if p^.iLimit <> 0 then
-        sqlite3VdbeAddOp2(v, OP_DecrJumpZero, p^.iLimit, addrSortBrkW);
-      if addrSortContW <> 0 then
-        sqlite3VdbeResolveLabel(v, addrSortContW);
-      sqlite3VdbeAddOp2(v, OP_SorterNext, iSorterCsrW, addrSortLoopW);
-      sqlite3VdbeResolveLabel(v, addrSortBrkW);
-    end;
+    if bSort <> 0 then
+      generateSortTail
+    else
+      sqlite3VdbeResolveLabel(v, addrSortBrk);
 
     Result := SQLITE_OK; Exit;
-  end;
-
-  { Simple-count optimization — select.c:8758..8818 (isSimpleCount + the
-    inline OpenRead/Count/Close/Copy/ResultRow tail).  For
-    `SELECT count(*) FROM <ordinary-table>` with no WHERE/GROUP BY/HAVING/
-    ORDER BY/LIMIT/window/DISTINCT, emit the 5-op fast path directly so
-    bytecode matches C without porting AggInfo.  explainSimpleCount only
-    fires under EXPLAIN QUERY PLAN (explain==2) so we omit it here, same
-    as the C reference under standard EXPLAIN. }
-  if ((p^.selFlags and SF_Aggregate) <> 0)
-     and ((p^.selFlags and SF_Distinct) = 0)
-     and (p^.pWhere = nil)
-     and (p^.pHaving = nil)
-     and (p^.pSrc <> nil) and (p^.pSrc^.nSrc = 1)
-     and (p^.pEList <> nil) and (p^.pEList^.nExpr = 1)
-     and (pDest^.eDest = SRT_Output)
-  then begin
-    pItem := SrcListItems(p^.pSrc);
-    pTab  := pItem^.pSTab;
-    if (pTab <> nil)
-       and (pTab^.eTabType <> TABTYP_VTAB)
-       and (pTab^.eTabType <> TABTYP_VIEW)
-       and ((pTab^.tabFlags and TF_Ephemeral) = 0)
-       and ((pItem^.fg.fgBits and SRCITEM_FG_IS_SUBQUERY) = 0)   { isSimpleCount@select.c:5441 }
-    then begin
-      pE := ExprListItems(p^.pEList)[0].pExpr;
-      if (pE <> nil) and ((pE^.op = TK_AGG_FUNCTION) or (pE^.op = TK_FUNCTION))
-         and (pE^.u.zToken <> nil)
-         and (sqlite3StrICmp(pE^.u.zToken, 'count') = 0)
-         and ((not ExprUseXList(pE)) or (pE^.x.pList = nil))
-         and ((pE^.flags and (EP_Distinct or EP_WinFunc)) = 0)
-      then begin
-        v := sqlite3GetVdbe(pParse);
-        if v = nil then begin Result := SQLITE_NOMEM; Exit; end;
-        sqlite3GenerateColumnNames(pParse, p);
-        iDb := sqlite3SchemaToIndex(pParse^.db, pTab^.pSchema);
-        sqlite3CodeVerifySchema(pParse, iDb);
-        iCsr := pParse^.nTab;
-        Inc(pParse^.nTab);
-        { Port of select.c:8793..8818.  Search for the index with the lowest
-          scan cost (the smallest covering index): skip unordered indices
-          (do not full-scan an unordered index), skip partial indices (do not
-          count rows of a partial index), and require szIdxRow < table row
-          width.  For WITHOUT ROWID tables pBest starts at the PRIMARY KEY
-          index (select.c:8793).  KeyInfo lookup is deferred until after we
-          have iCsr so the explain output matches C bytecode order.
-
-          9.2.divbug.H — for WITHOUT ROWID the table-root pTab^.tnum IS the
-          PRIMARY KEY index b-tree; OpenRead must carry P4_KEYINFO so the
-          cursor decodes mxRecord-keyed cells (btreeParseCellPtrIndex) instead
-          of intkey-keyed cells (btreeParseCellPtr). }
-        pBestCnt    := nil;
-        iRootCnt    := i32(pTab^.tnum);
-        pKeyInfoCnt := nil;
-        if not HasRowid(pTab) then
-          pBestCnt := sqlite3PrimaryKeyIndex(pTab);
-        if (pItem^.fg.fgBits and u8($01)) = 0 then  { not notIndexed }
-        begin
-          pIdxCnt := pTab^.pIndex;
-          while pIdxCnt <> nil do
-          begin
-            if (indexBUnordered(pIdxCnt) = 0)
-               and (pIdxCnt^.szIdxRow < pTab^.szTabRow)
-               and (pIdxCnt^.pPartIdxWhere = nil)
-               and ((pBestCnt = nil) or (pIdxCnt^.szIdxRow < pBestCnt^.szIdxRow))
-            then
-              pBestCnt := pIdxCnt;
-            pIdxCnt := pIdxCnt^.pNext;
-          end;
-        end;
-        if pBestCnt <> nil then
-        begin
-          iRootCnt    := i32(pBestCnt^.tnum);
-          pKeyInfoCnt := sqlite3KeyInfoOfIndex(pParse, pBestCnt);
-        end;
-        sqlite3VdbeAddOp4Int(v, OP_OpenRead, iCsr, iRootCnt, iDb, 1);
-        if pKeyInfoCnt <> nil then
-          sqlite3VdbeChangeP4(v, -1, PAnsiChar(pKeyInfoCnt), P4_KEYINFO);
-        Inc(pParse^.nMem);
-        regAgg := pParse^.nMem;
-        Inc(pParse^.nMem);
-        pDest^.iSdst := pParse^.nMem;
-        pDest^.nSdst := 1;
-        sqlite3VdbeAddOp2(v, OP_Count, iCsr, regAgg);
-        sqlite3VdbeAddOp1(v, OP_Close, iCsr);
-        { explainSimpleCount — port of select.c:8965..8978 + the
-          select.c:8818 call.  Emits the EXPLAIN QUERY PLAN row for the
-          count(*) fast path.  sqlite3VdbeExplain self-gates on explain==2,
-          so it is a no-op outside EXPLAIN QUERY PLAN (matching the C
-          `if(pParse->explain==2)` guard). }
-        bCoverCnt := (pBestCnt <> nil)
-                     and (HasRowid(pTab)
-                          or ((pBestCnt^.idxFlags and 3) <> SQLITE_IDXTYPE_PRIMARYKEY));
-        if bCoverCnt then
-          sqlite3VdbeExplain(pParse, 0, 'SCAN %s USING COVERING INDEX %s',
-                             [pTab^.zName, pBestCnt^.zName])
-        else
-          sqlite3VdbeExplain(pParse, 0, 'SCAN %s', [pTab^.zName]);
-        sqlite3VdbeAddOp2(v, OP_Copy, regAgg, pDest^.iSdst);
-        sqlite3VdbeAddOp2(v, OP_ResultRow, pDest^.iSdst, 1);
-        Result := SQLITE_OK; Exit;
-      end;
-    end;
   end;
 
   { Pas-only: count(*) FROM <eponymous-vtab> fast path.  C routes this
@@ -38450,7 +37172,7 @@ begin
   if ((p^.selFlags and SF_Aggregate) <> 0)
      and ((p^.selFlags and SF_Distinct) = 0)
      and (p^.pWhere = nil) and (p^.pGroupBy = nil) and (p^.pHaving = nil)
-     and (p^.pOrderBy = nil)
+     and (p^.pOrderBy = nil) and (p^.pLimit = nil)
      and (p^.pSrc <> nil) and (p^.pSrc^.nSrc = 1)
      and (p^.pEList <> nil) and (p^.pEList^.nExpr = 1)
      and (pDest^.eDest = SRT_Output)
@@ -38619,7 +37341,8 @@ begin
 
   { Aggregate without GROUP BY (select.c:8819..8898).  This also handles
     an empty FROM list. WHERE filters input to the accumulator, then
-    HAVING and LIMIT/OFFSET filter the single finalized row. }
+    HAVING and LIMIT/OFFSET filter the single finalized row. A trigger
+    discards that row only after evaluating its expressions. }
   if ((p^.selFlags and SF_Aggregate) <> 0)
      and ((p^.selFlags and SF_Distinct) = 0)
      and (p^.pGroupBy = nil)
@@ -38627,7 +37350,7 @@ begin
      and (p^.pSrc <> nil)
      and (p^.pEList <> nil) and (p^.pEList^.nExpr >= 1)
      and ((pDest^.eDest = SRT_Output) or (pDest^.eDest = SRT_Mem)
-          or (pDest^.eDest = SRT_Exists)
+          or (pDest^.eDest = SRT_Exists) or (pDest^.eDest = SRT_Discard)
           or (pDest^.eDest = SRT_Coroutine) or (pDest^.eDest = SRT_EphemTab)
           or (pDest^.eDest = SRT_Set)
           or (pDest^.eDest = SRT_Fifo) or (pDest^.eDest = SRT_DistFifo)
@@ -38635,11 +37358,8 @@ begin
           or (pDest^.eDest = SRT_Upfrom) or (pDest^.eDest = SRT_Table))
   then
   begin
-    canUseAgg := True;
     isVtabAgg := False;
-    isSubqueryAgg := False;
     pItem := SrcListItems(p^.pSrc);
-    pHavingLoc := p^.pHaving;
     { Allow single-source eponymous vtab — handled below by emitting
       VOpen/VFilter/VNext directly instead of WhereBegin.  Lifts the
       `count(*) >= N FROM <eponymous-vtab>` and similar shapes that the
@@ -38667,45 +37387,18 @@ begin
        and ((p^.pWhere = nil)
             or ((pItem^.fg.fgBits and SRCITEM_FG_IS_TABFUNC) <> 0)) then
       isVtabAgg := True
-    { Pas-only: aggregate-on-subquery — Phase 6.13(b)-coagg.  Single-
-      source FROM (SELECT …) for an aggregate query: materialise the
-      subquery into an eph cursor first, then scan it with the agg
-      accumulation in the body.  Targets count(*) / sum / min / max
-      over a subquery shape (e.g. `SELECT count(*) FROM (SELECT a FROM
-      t WHERE a IS NULL)`) which the C code routes through WhereBegin
-      with viaCoroutine; we skip WhereBegin and emit the eph-table
-      scan directly. }
-    else if (p^.pSrc^.nSrc = 1)
-            and ((pItem^.fg.fgBits and SRCITEM_FG_IS_SUBQUERY) <> 0)
-            and (pItem^.pSTab <> nil)
-            and (pItem^.u4.pSubq <> nil)
-            and (pItem^.u4.pSubq^.pSelect <> nil) then
-      isSubqueryAgg := True
     else begin
-      { 9.4.divbug.87.070 — multi-source aggregate (no GROUP BY) over a
-        FROM list that mixes a materialisable VIEW / subquery source with
-        ordinary base tables (e.g. `SELECT count(*) FROM <agg-view>,t2`).
-        Such a source carries SRCITEM_FG_IS_SUBQUERY (view-expanded) and
-        a non-coroutine pSubq.  C codes the FROM term as a co-routine and
-        joins it through WhereBegin (select.c:8054, fromClauseTermCanBe-
-        Coroutine); this port pre-materialises it into an ephemeral cursor
-        (see the GROUP BY arm at codegen.pas:33167) and then drives the
-        general WhereBegin arm below over p^.pSrc, where WhereBegin skips
-        opening a cursor for the already-materialised eph source
-        (where.c:7259, codegen.pas:24133).  Only an unhandled shape
-        (vtab, coroutine subquery without a recursable pSelect, or a
-        plain NULL pSTab) still bails to the 3-op stub. }
+      { The WHERE scan handles both single- and multi-source aggregates.
+        A subquery supplies its cursor via CodeFromSubqueries. }
       for jAgg := 0 to p^.pSrc^.nSrc - 1 do
       begin
         pTab := pItem[jAgg].pSTab;
         if ((pItem[jAgg].fg.fgBits and SRCITEM_FG_IS_SUBQUERY) <> 0)
-           and ((pItem[jAgg].fg.fgBits and SRCITEM_FG_VIA_COROUTINE) = 0)
            and (pItem[jAgg].u4.pSubq <> nil)
            and (pItem[jAgg].u4.pSubq^.pSelect <> nil)
            and (pTab <> nil)
            and (pTab^.eTabType <> TABTYP_VTAB) then
-          { materialisable subquery / view source — handled by the
-            pre-materialise loop after this gate; do not bail. }
+          Continue
         else if (p^.pSrc^.nSrc = 1)
            and (pTab <> nil)
            and (pTab^.eTabType = TABTYP_VTAB)
@@ -38745,92 +37438,77 @@ begin
       pTab := pItem^.pSTab;  { restore the first source }
     if canUseAgg then
     begin
-      v := sqlite3GetVdbe(pParse);
-      if v = nil then begin Result := SQLITE_NOMEM; Exit; end;
+      Result := PrepareAggregate(addrLimitEnd);
+      if Result <> SQLITE_OK then Exit;
+      if not canUseAgg then Exit(SQLITE_OK);
+      iDb := -1;
+      if pTab <> nil then iDb := sqlite3SchemaToIndex(pParse^.db, pTab^.pSchema);
+      if iDb >= 0 then sqlite3CodeVerifySchema(pParse, iDb);
 
-      { Allocate AggInfo + register cleanup (select.c:8401..8403). }
-      pAggI2 := PAggInfo(sqlite3DbMallocZero(pParse^.db, SizeOf(TAggInfo)));
-      if pAggI2 = nil then begin Result := SQLITE_NOMEM; Exit; end;
-      sqlite3ParserAddCleanup(pParse, @agginfoFreeCleanup, pAggI2);
-      pAggI2^.selId    := p^.selId;
-      pAggI2^.pGroupBy := nil;
-
-      { NameContext bound to AggInfo (select.c:8413..8417). }
-      FillChar(sNCAgg, SizeOf(sNCAgg), 0);
-      sNCAgg.pParse        := pParse;
-      sNCAgg.pSrcList      := p^.pSrc;
-      sNCAgg.uNC.pAggInfo  := pAggI2;
-      sNCAgg.ncFlags       := NC_UAggInfo;
-
-      { Pas-only step — rewrite TK_FUNCTION → TK_AGG_FUNCTION on
-        aggregate calls in pEList so analyzeAggregate's TK_AGG_FUNCTION
-        arm fires.  The C resolver does this in resolve.c per node;
-        Pas's resolver only sets SF_Aggregate. }
-      markAggregateInExprList(pParse, p^.pEList);
-      { 10.1.bug.52 — mark HAVING aggregates so analyzeAggregates registers
-        them in pAggI2; HAVING is then evaluated post-finalize via
-        ExprIfFalse below.  Mirrors select.c:8422..8430. }
-      if pHavingLoc <> nil then
-        markAggregateInExpr(pParse, pHavingLoc);
-
-      { analyzeAggList — populates pAggI2->aCol[] / aFunc[]
-        (select.c:8420). }
-      sqlite3ExprAnalyzeAggList(@sNCAgg, p^.pEList);
-      if pHavingLoc <> nil then
-        sqlite3ExprAnalyzeAggregates(@sNCAgg, pHavingLoc);
-      pAggI2^.nAccumulator := pAggI2^.nColumn;
-      { MIN/MAX optimisation probe — select.c:8433..8437.  This MUST run
-        before analyzeAggFuncArgs, because that pass rewrites the aggregate
-        argument column from TK_COLUMN to TK_AGG_COLUMN, after which
-        sqlite3ExprCanBeNull (inside minMaxQuery) would no longer see the
-        column's NOT NULL constraint and would wrongly request a BIGNULL
-        ordering for non-nullable columns. }
-      pMinMaxOrderBy := nil;
-      if (p^.pGroupBy = nil) and (pHavingLoc = nil)
-         and (pAggI2^.nFunc = 1) then
-        minMaxFlag := minMaxQuery(pParse^.db, pAggI2^.aFunc[0].pFExpr,
-                                  @pMinMaxOrderBy)
-      else
-        minMaxFlag := WHERE_ORDERBY_NORMAL;
-      analyzeAggFuncArgs(pAggI2, @sNCAgg);
-
-      { Bail when any aggregate carries DISTINCT, ORDER BY in the arg
-        list, FILTER, or NEEDCOLL collation — those need ephemeral
-        tables / collation plumbing not in scope here.  Returning
-        SQLITE_OK here re-enters the 3-op fallback stub at the
-        general-exit gate below, preserving prior behaviour for the
-        unsupported cases. }
-      canUseAgg := True;
-      for jAgg := 0 to pAggI2^.nFunc - 1 do
+      { select.c:8758..8818. Count and general aggregation share the
+        single-row output path, including LIMIT/OFFSET and INSERT. }
+      if isSimpleCount(p, pAggI2) <> nil then
       begin
-        pAggFunc := @pAggI2^.aFunc[jAgg];
-        if ((pAggFunc^.pFExpr^.flags and EP_WinFunc) <> 0)
-           and ((pAggFunc^.pFExpr^.y.pWin = nil)
-                or (pAggFunc^.pFExpr^.y.pWin^.eFrmType <> TK_FILTER))
-        then begin canUseAgg := False; break; end;
-      end;
-      { Bail also when result list contains a non-trivial reference to
-        a base column (the directMode column-emit arm we don't fully
-        cover here).  For the targeted bug shapes (count/sum/min/max
-        with simple WHERE), nAccumulator is 0 — let those pass.  When
-        nAccumulator > 0 we'd need the assignAggregateRegisters block
-        plus the directMode column-store loop in updateAccumulator —
-        deferred until the GROUP BY path lands. }
-      if canUseAgg and (pParse^.nErr = 0) then
-      begin
-        sqlite3GenerateColumnNames(pParse, p);
-        if pTab <> nil then
+        iCsr := pParse^.nTab;
+        Inc(pParse^.nTab);
+        { Port of select.c:8793..8818.  Search for the index with the lowest
+          scan cost (the smallest covering index): skip unordered indices
+          (do not full-scan an unordered index), skip partial indices (do not
+          count rows of a partial index), and require szIdxRow < table row
+          width.  For WITHOUT ROWID tables pBest starts at the PRIMARY KEY
+          index (select.c:8793).  KeyInfo lookup is deferred until after we
+          have iCsr so the explain output matches C bytecode order.
+
+          9.2.divbug.H — for WITHOUT ROWID the table-root pTab^.tnum IS the
+          PRIMARY KEY index b-tree; OpenRead must carry P4_KEYINFO so the
+          cursor decodes mxRecord-keyed cells (btreeParseCellPtrIndex) instead
+          of intkey-keyed cells (btreeParseCellPtr). }
+        pBestCnt    := nil;
+        iRootCnt    := i32(pTab^.tnum);
+        pKeyInfoCnt := nil;
+        if not HasRowid(pTab) then
+          pBestCnt := sqlite3PrimaryKeyIndex(pTab);
+        if (pItem^.fg.fgBits and SRCITEM_FG_NOT_INDEXED) = 0 then
         begin
-          iDb := sqlite3SchemaToIndex(pParse^.db, pTab^.pSchema);
-          if iDb >= 0 then sqlite3CodeVerifySchema(pParse, iDb);
+          pIdxCnt := pTab^.pIndex;
+          while pIdxCnt <> nil do
+          begin
+            if (indexBUnordered(pIdxCnt) = 0)
+               and (pIdxCnt^.szIdxRow < pTab^.szTabRow)
+               and (pIdxCnt^.pPartIdxWhere = nil)
+               and ((pBestCnt = nil) or (pIdxCnt^.szIdxRow < pBestCnt^.szIdxRow))
+            then
+              pBestCnt := pIdxCnt;
+            pIdxCnt := pIdxCnt^.pNext;
+          end;
         end;
-
-        { Compute LIMIT/OFFSET before allocating aggregate registers.
-          A zero limit jumps over the entire scan (select.c:8239..8245). }
-        addrLimitEnd := sqlite3VdbeMakeLabel(pParse);
-        if p^.pLimit <> nil then
-          computeLimitRegisters(pParse, p, addrLimitEnd);
-
+        if pBestCnt <> nil then
+        begin
+          iRootCnt    := i32(pBestCnt^.tnum);
+          pKeyInfoCnt := sqlite3KeyInfoOfIndex(pParse, pBestCnt);
+        end;
+        sqlite3VdbeAddOp4Int(v, OP_OpenRead, iCsr, iRootCnt, iDb, 1);
+        if pKeyInfoCnt <> nil then
+          sqlite3VdbeChangeP4(v, -1, PAnsiChar(pKeyInfoCnt), P4_KEYINFO);
+        assignAggregateRegisters(pParse, pAggI2);
+        sqlite3VdbeAddOp2(v, OP_Count, iCsr, pAggI2^.iFirstReg + pAggI2^.nColumn);
+        sqlite3VdbeAddOp1(v, OP_Close, iCsr);
+        { explainSimpleCount — port of select.c:8965..8978 + the
+          select.c:8818 call.  Emits the EXPLAIN QUERY PLAN row for the
+          count(*) fast path.  sqlite3VdbeExplain self-gates on explain==2,
+          so it is a no-op outside EXPLAIN QUERY PLAN (matching the C
+          `if(pParse->explain==2)` guard). }
+        bCoverCnt := (pBestCnt <> nil)
+                     and (HasRowid(pTab)
+                          or ((pBestCnt^.idxFlags and 3) <> SQLITE_IDXTYPE_PRIMARYKEY));
+        if bCoverCnt then
+          sqlite3VdbeExplain(pParse, 0, 'SCAN %s USING COVERING INDEX %s',
+                             [pTab^.zName, pBestCnt^.zName])
+        else
+          sqlite3VdbeExplain(pParse, 0, 'SCAN %s', [pTab^.zName]);
+      end
+      else
+      begin
         { regAcc — "have we populated bare accumulator columns yet" flag.
           Mirrors select.c:8836..8848.  Allocate only when there is at
           least one accumulator column AND no min/max-style NEEDCOLL
@@ -39045,183 +37723,8 @@ begin
           sqlite3VdbeResolveLabel(v, addrEnd);
           sqlite3VdbeAddOp1(v, OP_Close, iCsr);
         end
-        else if isSubqueryAgg then
-        begin
-          if pItem^.iCursor < 0 then
-          begin
-            pItem^.iCursor := pParse^.nTab;
-            Inc(pParse^.nTab);
-          end;
-          iCsr := pItem^.iCursor;
-          { 10.1.bug.28 — when the inner subquery is the multi-VALUES
-            wrapper produced by sqlite3MultiValues, its pSrc[0] carries
-            SRCITEM_FG_VIA_COROUTINE and the coroutine body has already
-            been emitted during parse.  Recursing through sqlite3Select
-            with SRT_EphemTab walks the now-detached single-row pLeft
-            and produces a stub yielding only the first row.  Detect that
-            shape via pSubq^.pSelect^.pSrc[0]'s viaCoroutine bit and
-            instead reset the existing coroutine, drain it through
-            OP_Yield, and run updateAccumulatorSimple on each yielded
-            row with translateColumnToCopy redirecting OP_Column refs at
-            iCsr to OP_Copy from the inner coroutine's regResult.
-            Mirrors C select.c viaCoroutine handling. }
-          pInnerSel := pItem^.u4.pSubq^.pSelect;
-          pCoroItem := nil;
-          { Walk through any number of transparent `SELECT * FROM (subq)`
-            wrappers until we either reach a viaCoroutine source (use it
-            to drain the existing coroutine) or fall off (no fix needed).
-            Closes 10.1.bug.91: the bare `count(*) FROM (VALUES...)`
-            shape (10.1.bug.90) sees pInnerSel.pSrc[0] viaCoroutine
-            directly; the nested `count(*) FROM (SELECT * FROM
-            (VALUES...))` shape buries the multi-VALUES wrapper one
-            subquery deeper, so the original single-level check missed
-            it and the else-branch's recursive sqlite3Select with
-            SRT_EphemTab walked the detached single-row pLeft → 1. }
-          pSelWalk := pInnerSel;
-          while (pSelWalk <> nil) and (pSelWalk^.pSrc <> nil)
-                and (pSelWalk^.pSrc^.nSrc = 1)
-                and ((pSelWalk^.selFlags
-                      and (SF_Aggregate or SF_Distinct
-                           or SF_Compound)) = 0)
-                and (pSelWalk^.pWhere = nil)
-                and (pSelWalk^.pHaving = nil)
-                and (pSelWalk^.pGroupBy = nil)
-                and (pSelWalk^.pLimit = nil)
-                and (pSelWalk^.pPrior = nil) do
-          begin
-            pCoroProbe := SrcListItems(pSelWalk^.pSrc);
-            if (pCoroProbe^.fg.fgBits and SRCITEM_FG_VIA_COROUTINE) <> 0 then
-            begin
-              pCoroItem := pCoroProbe;
-              break;
-            end;
-            { Dive one level deeper: pCoroProbe must be a subquery whose
-              pSelect we can walk further. }
-            if ((pCoroProbe^.fg.fgBits and SRCITEM_FG_IS_SUBQUERY) = 0)
-               or (pCoroProbe^.u4.pSubq = nil)
-               or (pCoroProbe^.u4.pSubq^.pSelect = nil) then
-              break;
-            pSelWalk := pCoroProbe^.u4.pSubq^.pSelect;
-          end;
-          if pCoroItem <> nil then
-          begin
-            Assert(pCoroItem^.u4.pSubq <> nil);
-            Assert(pCoroItem^.u4.pSubq^.regReturn <> 0);
-            Assert(pCoroItem^.u4.pSubq^.regResult <> 0);
-            Assert(pCoroItem^.u4.pSubq^.addrFillSub > 0);
-            sqlite3VdbeAddOp3(v, OP_InitCoroutine,
-              pCoroItem^.u4.pSubq^.regReturn, 0,
-              pCoroItem^.u4.pSubq^.addrFillSub);
-            addrEnd := sqlite3VdbeMakeLabel(pParse);
-            addrTopOfLoop := sqlite3VdbeAddOp2(v, OP_Yield,
-                                pCoroItem^.u4.pSubq^.regReturn, addrEnd);
-            r2 := sqlite3VdbeCurrentAddr(v);
-            if p^.pWhere <> nil then
-            begin
-              addrSkip := sqlite3VdbeMakeLabel(pParse);
-              sqlite3ExprIfFalse(pParse, p^.pWhere, addrSkip,
-                                 SQLITE_JUMPIFNULL);
-              updateAccumulatorSimple(pParse, pAggI2, regAcc);
-              sqlite3VdbeResolveLabel(v, addrSkip);
-            end
-            else
-              updateAccumulatorSimple(pParse, pAggI2, regAcc);
-            translateColumnToCopy(pParse, r2, iCsr,
-                                  pCoroItem^.u4.pSubq^.regResult, 0);
-            if regAcc <> 0 then
-              sqlite3VdbeAddOp2(v, OP_Integer, 1, regAcc);
-            sqlite3VdbeAddOp2(v, OP_Goto, 0, addrTopOfLoop);
-            sqlite3VdbeResolveLabel(v, addrEnd);
-          end
-          else
-          begin
-            { Aggregate-on-subquery arm — Phase 6.13(b)-coagg.  Materialise
-              the subquery into an ephemeral rowid table at pItem^.iCursor,
-              then drive a Rewind/updateAccumulator/Next/Close scan.
-
-              EQP: C codes this FROM-subquery as a co-routine
-              (fromClauseTermCanBeCoroutine returns 1 for the i==0,nSrc==1
-              case) and emits ExplainQueryPlan((pParse,1,"CO-ROUTINE %!S"))
-              before recursing into sqlite3Select (select.c:8054).  We keep
-              the materialise bytecode shape but reproduce the EQP node so
-              the recursive CTE's SETUP / RECURSIVE STEP children nest
-              correctly underneath.  sqlite3Select does not auto-pop in this
-              port, so save/restore addrExplain manually. }
-            savedAddrExplainSub := pParse^.addrExplain;
-            sqlite3VdbeExplain(pParse, 1, 'CO-ROUTINE %!S', [Pointer(pItem)]);
-            sqlite3VdbeAddOp2(v, OP_OpenEphemeral, iCsr, pTab^.nCol);
-            sqlite3SelectDestInit(@innerDest, SRT_EphemTab, iCsr);
-            if sqlite3Select(pParse, pItem^.u4.pSubq^.pSelect, @innerDest) <> SQLITE_OK then
-            begin
-              Result := SQLITE_ERROR; Exit;
-            end;
-            pParse^.addrExplain := savedAddrExplainSub;
-            { Outer scan of the materialised result — ExplainQueryPlan
-              "SCAN %!S" (where.c:6954 / wherecode.c sqlite3WhereExplainOneScan
-              for an ephemeral / co-routine source).  C codes this outer
-              scan through sqlite3WhereBegin with minMaxFlag threaded into
-              wctrlFlags, so wherecode.c:145 isSearch forces "SEARCH" for a
-              min/max aggregate (e.g. `SELECT max(z) FROM <union-all view>`,
-              pushdown-6.3).  This Pas-only materialise path bypasses
-              WhereBegin, so reproduce that "SEARCH" selection here. }
-            if minMaxFlag <> WHERE_ORDERBY_NORMAL then
-              sqlite3VdbeExplain(pParse, 0, 'SEARCH %!S', [Pointer(pItem)])
-            else
-              sqlite3VdbeExplain(pParse, 0, 'SCAN %!S', [Pointer(pItem)]);
-            addrEnd := sqlite3VdbeMakeLabel(pParse);
-            addrTopOfLoop := sqlite3VdbeAddOp2(v, OP_Rewind, iCsr, addrEnd);
-            if p^.pWhere <> nil then
-            begin
-              addrSkip := sqlite3VdbeMakeLabel(pParse);
-              sqlite3ExprIfFalse(pParse, p^.pWhere, addrSkip,
-                                 SQLITE_JUMPIFNULL);
-              updateAccumulatorSimple(pParse, pAggI2, regAcc);
-              sqlite3VdbeResolveLabel(v, addrSkip);
-            end
-            else
-              updateAccumulatorSimple(pParse, pAggI2, regAcc);
-            if regAcc <> 0 then
-              sqlite3VdbeAddOp2(v, OP_Integer, 1, regAcc);
-            sqlite3VdbeAddOp2(v, OP_Next, iCsr, addrTopOfLoop + 1);
-            sqlite3VdbeResolveLabel(v, addrEnd);
-            sqlite3VdbeAddOp1(v, OP_Close, iCsr);
-          end;
-        end
         else
         begin
-          { 9.4.divbug.87.070 — pre-materialise FROM-subquery / view
-            sources (view-expanded items carry SRCITEM_FG_IS_SUBQUERY)
-            into an ephemeral cursor before sqlite3WhereBegin, mirroring
-            the GROUP BY arm at codegen.pas:33167.  Required for a
-            multi-source aggregate (no GROUP BY) over a VIEW / subquery
-            FROM joined to base tables, e.g.
-            `SELECT count(*) FROM <agg-view>,t2`.  WhereBegin then scans
-            the materialised cursor as an ordinary ephemeral source
-            (it skips opening a cursor for it — codegen.pas:24133). }
-          for iSrcCheck := 0 to p^.pSrc^.nSrc - 1 do
-          begin
-            pItemCheck := @SrcListItems(p^.pSrc)[iSrcCheck];
-            if ((pItemCheck^.fg.fgBits and SRCITEM_FG_IS_SUBQUERY) <> 0)
-               and ((pItemCheck^.fg.fgBits and SRCITEM_FG_VIA_COROUTINE) = 0)
-               and (pItemCheck^.u4.pSubq <> nil)
-               and (pItemCheck^.u4.pSubq^.pSelect <> nil)
-               and (pItemCheck^.pSTab <> nil) then
-            begin
-              if pItemCheck^.iCursor < 0 then
-              begin
-                pItemCheck^.iCursor := pParse^.nTab;
-                Inc(pParse^.nTab);
-              end;
-              sqlite3VdbeAddOp2(v, OP_OpenEphemeral, pItemCheck^.iCursor,
-                                pItemCheck^.pSTab^.nCol);
-              sqlite3SelectDestInit(@innerDest, SRT_EphemTab, pItemCheck^.iCursor);
-              if sqlite3Select(pParse, pItemCheck^.u4.pSubq^.pSelect, @innerDest) <> SQLITE_OK then
-              begin
-                Result := SQLITE_ERROR; Exit;
-              end;
-            end;
-          end;
-
           { MIN/MAX optimisation gate — select.c:8433.  minMaxFlag /
             pMinMaxOrderBy were computed earlier (before analyzeAggFuncArgs,
             so sqlite3ExprCanBeNull still sees the TK_COLUMN arg) and carry
@@ -39276,17 +37779,22 @@ begin
           sqlite3WhereEnd(pWInfo);
         end;
         finalizeAggFunctionsSimple(pParse, pAggI2);
+      end;
 
+      { select.c:8896..8899. No sorting or scalar ORDER BY evaluation
+        is needed for the single output row. }
+      if pParse^.nErr = 0 then
+      begin
         { 10.1.bug.52 — HAVING gate.  Mirror select.c:8897:
           sqlite3ExprIfFalse(pParse, pHaving, addrEnd, JUMPIFNULL).
           Evaluates HAVING against the now-finalized accumulator
           registers; jumps past the result-row emission when false
           or NULL. }
         addrSkip := 0;
-        if pHavingLoc <> nil then
+        if p^.pHaving <> nil then
         begin
           addrSkip := sqlite3VdbeMakeLabel(pParse);
-          sqlite3ExprIfFalse(pParse, pHavingLoc, addrSkip,
+          sqlite3ExprIfFalse(pParse, p^.pHaving, addrSkip,
                              SQLITE_JUMPIFNULL);
         end;
 
@@ -39300,8 +37808,7 @@ begin
         { Render the result row — sqlite3ExprCodeTarget routes
           TK_AGG_FUNCTION through the AggInfoFuncReg arm (added above)
           so result columns read directly from accumulators. }
-        nResultCol     := p^.pEList^.nExpr;
-        pDest^.nSdst   := nResultCol;
+        pDest^.nSdst := nResultCol;
         { SRT_Exists (TK_EXISTS subquery) — selectInnerLoop select.c:1410..1414.
           The aggregate-no-GROUP-BY query always produces exactly one row, so
           EXISTS is unconditionally true: emit OP_Integer 1 into iSDParm.  The
@@ -39326,15 +37833,7 @@ begin
             sqlite3VdbeAddOp2(v, OP_Copy, r1, pDest^.iSdst + i);
         end;
         if pDest^.eDest = SRT_Mem then
-        begin
-          { SRT_Mem (scalar TK_SELECT subquery) — selectInnerLoop
-            select.c:1422..1435.  Move the single aggregate result row into
-            the caller's result register(s); the LIMIT clause terminates the
-            loop.  iSdst==iSDParm in the common case, so the copy is elided. }
-          if pDest^.iSdst <> pDest^.iSDParm then
-            sqlite3VdbeAddOp3(v, OP_Copy, pDest^.iSdst, pDest^.iSDParm,
-                              nResultCol - 1);
-        end
+          EmitScalarRow(nResultCol)
         else if pDest^.eDest = SRT_Output then
           sqlite3VdbeAddOp2(v, OP_ResultRow, pDest^.iSdst, nResultCol)
         else if pDest^.eDest = SRT_Coroutine then
@@ -39345,31 +37844,11 @@ begin
             branch (select.c:1438..1442). }
           sqlite3VdbeAddOp1(v, OP_Yield, pDest^.iSDParm)
         else if pDest^.eDest = SRT_Set then
-        begin
-          { subquery-6.x (ticket #1380) — IN-RHS subselect (sqlite3CodeRhsOfIN
-            Case-1) whose body is an aggregate with no GROUP BY, e.g.
-            `1 IN (SELECT count(*) FROM t5 WHERE a=y)`.  The single aggregate
-            row must be hashed into the eph IN-set cursor at iSDParm, otherwise
-            the parent IN test always returns 0 (the eph set stays empty).
-            Mirrors the GROUP BY arm at codegen.pas:39486 and the C
-            selectInnerLoop SRT_Set branch (select.c:1384..1407): MakeRecord
-            with per-row affinity zAffSdst, then OP_IdxInsert into iSDParm.
-            Bloom-filter side-write at iSDParm2 included for parity. }
-          r1 := sqlite3GetTempReg(pParse);
-          sqlite3VdbeAddOp4(v, OP_MakeRecord, pDest^.iSdst, nResultCol, r1,
-                            pDest^.zAffSdst, nResultCol);
-          sqlite3VdbeAddOp4Int(v, OP_IdxInsert, pDest^.iSDParm, r1,
-                               pDest^.iSdst, nResultCol);
-          if pDest^.iSDParm2 > 0 then
-            sqlite3VdbeAddOp4Int(v, OP_FilterAdd, pDest^.iSDParm2, 0,
-                                 pDest^.iSdst, nResultCol);
-          sqlite3ReleaseTempReg(pParse, r1);
-        end
+          EmitSetRow(pParse, pDest, pDest^.iSdst, nResultCol)
         else if pDest^.eDest = SRT_EphemTab then
         begin
           { e_select-2.2.1.8/9 — when this aggregate-no-GROUP-BY arm is
-            invoked from the multi-source FROM pre-materialise pass
-            (codegen.pas:35236), the single aggregate row must be inserted
+            invoked from a fill routine, the single aggregate row must be inserted
             into the caller's ephemeral rowid cursor at iSDParm.  Without
             this arm the eph table was opened but never populated, so the
             join over the materialised subquery scanned an empty table.
@@ -39503,9 +37982,9 @@ begin
         if addrSkip <> 0 then
           sqlite3VdbeResolveLabel(v, addrSkip);
         sqlite3VdbeResolveLabel(v, addrLimitEnd);
-        if pParse^.nErr <> 0 then Result := SQLITE_ERROR else Result := SQLITE_OK;
-        Exit;
       end;
+      if pParse^.nErr <> 0 then Result := SQLITE_ERROR else Result := SQLITE_OK;
+      Exit;
     end;
   end;
 
@@ -39799,136 +38278,25 @@ begin
     end;
   end;
 
-  { Phase 6.13(b)-fl wiring — try flattenSubquery on the single-source
-    subquery FROM item before the co-routine arm.  Mirrors C select.c
-    tag-select-0240 site at select.c:7867 in the narrow nSrc=1,
-    pPrior=nil, non-aggregate-outer, non-aggregate-inner, non-MATERIALIZED-
-    CTE case.  When flatten returns 1, p^.pSrc^.a[0] has been rewritten
-    into the inner's regular table source(s); subsequent paths
-    (co-routine, materialise, WhereBegin) fall through naturally and
-    behave as if the user had written the flattened SELECT directly.
-    Closes 6.10 step 6 sub-FROM bytecode-Δ row. }
-  if (p^.pPrior = nil) and (p^.pSrc <> nil) and (p^.pSrc^.nSrc = 1)
-     and ((p^.selFlags and SF_Aggregate) = 0)
-  then
-  begin
-    pItem := SrcListItems(p^.pSrc);
-    if (pItem^.pSTab <> nil)
-       and SrcItemIsSubquery(pItem^.fg)
-       and (pItem^.u4.pSubq <> nil)
-       and (pItem^.u4.pSubq^.pSelect <> nil) then
-    begin
-      { filter1-1.8 / aggsub-subq SIGSEGV — C sets SF_Aggregate in
-        resolveSelectStep (resolve.c:1961..1964) on every nested SELECT.
-        Pas selectMarkAggregate runs only on the outer SELECT inside
-        sqlite3Select, so an aggregate-bearing inner subquery enters
-        flattenSubquery with selFlags clean and gets absorbed — its
-        sum()/avg()/etc. lose aggregate codegen and emit OP_Function,
-        whose sumStep then sees a pCtx with no pMem and segfaults.
-        Mark the inner explicitly here, just like C's resolver would.
-        Compound variant so each UNION arm is marked (select4-17.2). }
-      selectMarkAggregateCompound(pParse, pItem^.u4.pSubq^.pSelect);
-    end;
-    if (pItem^.pSTab <> nil)
-       and SrcItemIsSubquery(pItem^.fg)
-       and (pItem^.u4.pSubq <> nil)
-       and (pItem^.u4.pSubq^.pSelect <> nil)
-       and ((pItem^.u4.pSubq^.pSelect^.selFlags and SF_Aggregate) = 0)
-       { 9.4.divbug.24.b — also reject when the inner carries GROUP BY,
-         HAVING, or SF_HasAgg.  C asserts pSub->pGroupBy==0 at select.c:7797
-         under the assumption that SF_Aggregate is always set whenever
-         pGroupBy is present; Pas selectMarkAggregate is not guaranteed
-         to tag every aggregate subquery, so the explicit pGroupBy/
-         pHaving/SF_HasAgg check is required to keep flatten from
-         silently dropping GROUP BY (aggnested-3.2 / 3.3). }
-       and (pItem^.u4.pSubq^.pSelect^.pGroupBy = nil)
-       and (pItem^.u4.pSubq^.pSelect^.pHaving = nil)
-       and ((pItem^.u4.pSubq^.pSelect^.selFlags and SF_HasAgg) = 0)
-       { MATERIALIZED-CTE optimisation fence (select.c:7782..7788,
-         restriction 28) — see the analysis-phase single-source site;
-         flattening an AS MATERIALIZED CTE breaks non-deterministic
-         bodies (fpconv1-2.0). }
-       and not (((pItem^.fg.fgBits2 and u8($02)) <> 0)          { isCte }
-                and (pItem^.u2.pCteUse <> nil)
-                and (pItem^.u2.pCteUse^.eM10d = u8(0)))         { M10d_Yes }
-    then
-    begin
-      if flattenSubquery(pParse, p, 0, 0) <> 0 then
-      begin
-        if pParse^.nErr <> 0 then begin Result := SQLITE_ERROR; Exit; end;
-        { Refresh pTabList — the subquery's source replaced the outer's
-          single FROM item.  Subsequent code paths read p^.pSrc directly. }
-        pTabList := p^.pSrc;
-        { Compound-subquery flatten: when the inner was a UNION ALL,
-          flattenSubquery rewrites the OUTER query into an equivalent
-          compound (p^.pPrior now chains one peer per prior inner arm —
-          select.c:4490..4527).  In C the flattener runs during the
-          analysis phase, BEFORE the multiSelect compound dispatch, so the
-          rewritten compound is then coded by multiSelect and every arm
-          emits.  This Pas port runs flatten LATE (in the per-FROM-item
-          codegen path, well past the compound dispatch at
-          codegen.pas:30938), so a fall-through here would code only the
-          rightmost arm (p itself) and silently drop every peer.  Re-enter
-          sqlite3Select on the now-compound p so the compound dispatch
-          fires and all arms are coded. }
-        if p^.pPrior <> nil then
-        begin
-          Result := sqlite3Select(pParse, p, pDest);
-          Exit;
-        end;
-      end;
-    end;
-  end;
-
-  { Sub-SELECT co-routine arm — Phase 6.13(b) piece 4.
-    Faithful port of select.c tag-select-0482 (the
-    fromClauseTermCanBeCoroutine branch around select.c:8043..8062).
-    For uncorrelated single-source FROM (SELECT ...) we prefer a
-    co-routine over materialisation: the inner SELECT is wrapped in
-    OP_InitCoroutine + OP_EndCoroutine, the outer scan drives it via
-    OP_Yield, and TK_COLUMN refs into the subquery cursor are
-    rewritten OP_Column → OP_Copy (translateColumnToCopy) so they
-    read directly from the inner's regResult block instead of through
-    a materialised eph cursor.  Mirrors the C bytecode shape (no
-    OpenEphemeral / NewRowid / Insert) and avoids the eph-table
-    allocation entirely.  Correlated sources fall through to the
-    materialisation loop below. }
+  { sqlite3MultiValues already emitted the producer for a VALUES source.
+    Keep its direct consumer for simple queries.  DISTINCT, SRT_EphemTab
+    and SRT_Set need the shared WHERE scan for deduplication, sorted
+    inserts and IN index / Bloom filter population respectively.  Fresh
+    FROM coroutines are generated in CodeFromSubqueries below. }
   if (p^.pSrc^.nSrc = 1)
      and ((p^.selFlags and SF_Distinct) = 0)
-     and ((pDest^.eDest = SRT_Output) or (pDest^.eDest = SRT_EphemTab)
-          or (pDest^.eDest = SRT_Coroutine) or (pDest^.eDest = SRT_Mem)
-          or (pDest^.eDest = SRT_Exists) or (pDest^.eDest = SRT_Set))
-  then
+     and (pDest^.eDest in [SRT_Output, SRT_Coroutine, SRT_Mem, SRT_Exists]) then
   begin
     pItem := SrcListItems(p^.pSrc);
     pTab  := pItem^.pSTab;
     if (pTab <> nil)
        and ((pItem^.fg.fgBits and SRCITEM_FG_IS_SUBQUERY) <> 0)
+       and ((pItem^.fg.fgBits and SRCITEM_FG_VIA_COROUTINE) <> 0)
        and (pItem^.u4.pSubq <> nil)
        and (pItem^.u4.pSubq^.pSelect <> nil)
        and ((pItem^.u4.pSubq^.pSelect^.selFlags and SF_Correlated) = 0)
-       and OptimizationEnabled(pParse^.db, SQLITE_Coroutines)
-       { 10.1.bug.95 — SRT_EphemTab is admitted here ONLY when the
-         srcitem already carries an emitted coroutine.  Other
-         SRT_EphemTab cases (correlated, materialise-needed) must fall
-         through to the materialise arm below; we'd otherwise re-emit
-         a coroutine that the parse-time pass never built.
-         10.1.bug.113 — SRT_Coroutine (outer being coded as a coroutine
-         producer, e.g. LEFT/RIGHT MERGE arm) admits FROM-subquery
-         coroutine emission unconditionally, matching C select.c:8043
-         which has no eDest gate.
-         divbug.89.004 — SRT_Mem (scalar subquery) and SRT_Exists
-         (EXISTS subquery from sqlite3CodeSubselect) also admit
-         FROM-subquery coroutine emission; without this the outer
-         scalar/EXISTS body emits OP_Rewind on a cursor that was never
-         opened (fuzz-1.5 / fuzz-1.11 AV at vdbe.c OP_Rewind). }
-       and ((pDest^.eDest = SRT_Output) or (pDest^.eDest = SRT_Coroutine)
-            or (pDest^.eDest = SRT_Mem) or (pDest^.eDest = SRT_Exists)
-            or (pDest^.eDest = SRT_Set)
-            or ((pItem^.fg.fgBits and SRCITEM_FG_VIA_COROUTINE) <> 0))
-    then
+       and FromClauseTermCanBeCoroutine(p^.pSrc, 0) then
     begin
-      fCoroFallThru := False;
       v := sqlite3GetVdbe(pParse);
       if v = nil then begin Result := SQLITE_NOMEM; Exit; end;
       if pDest^.eDest = SRT_Output then
@@ -39941,203 +38309,17 @@ begin
       end;
       iCsr := pItem^.iCursor;
 
-      { fromClauseTermCanBeCoroutine restriction (2) (select.c:7265..7267) —
-        a CTE that is referenced more than once and is not declared NOT
-        MATERIALIZED must be MATERIALIZED, not coded as a co-routine.  The
-        multi-source pre-materialise loop below (tag-select-0488) already
-        handles this for nSrc>1; replicate it here for the single-source
-        FROM-subquery path (e.g. the IN-RHS `SELECT n FROM k` where k is a
-        CTE used 3 times — pushdown-6.1).  Emit the once-run materialisation
-        subroutine + MATERIALIZE EQP node, invoke it via OP_Gosub, mark the
-        item fg.isMaterialized, then fall through to the generic
-        sqlite3WhereBegin consumer (which scans the now-populated eph cursor
-        and builds the CREATE BLOOM FILTER for the IN-RHS). }
-      pCteUseLoc := nil;
-      if ((pItem^.fg.fgBits2 and u8($02)) <> 0)        { isCte }
-         and (pItem^.u2.pCteUse <> nil) then
-      begin
-        pCteUseLoc := pItem^.u2.pCteUse;
-        if not ((pCteUseLoc^.nUse >= 2)
-                and (pCteUseLoc^.eM10d <> u8(2))) then  { M10d_No }
-          pCteUseLoc := nil;
-      end;
-      if pCteUseLoc <> nil then
-      begin
-        if pCteUseLoc^.addrM9e > 0 then
-        begin
-          { tag-select-0484 — materialisation already coded by a prior
-            reference: Gosub then OpenDup this cursor off the shared one. }
-          sqlite3VdbeAddOp2(v, OP_Gosub, pCteUseLoc^.regRtn,
-                            pCteUseLoc^.addrM9e);
-          if pItem^.iCursor <> pCteUseLoc^.iCur then
-            sqlite3VdbeAddOp2(v, OP_OpenDup, pItem^.iCursor,
-                              pCteUseLoc^.iCur);
-          pItem^.u4.pSubq^.pSelect^.nSelectRow := pCteUseLoc^.nRowEst;
-        end
-        else
-        begin
-          Inc(pParse^.nMem);
-          pItem^.u4.pSubq^.regReturn := pParse^.nMem;
-          ctTopAddr := sqlite3VdbeAddOp0(v, OP_Goto);
-          pItem^.u4.pSubq^.addrFillSub := ctTopAddr + 1;
-          pItem^.fg.fgBits := pItem^.fg.fgBits or SRCITEM_FG_IS_MATERIALIZED;
-          ctOnceAddr := 0;
-          if (pItem^.fg.fgBits and u8($10)) = 0 then  { not isCorrelated }
-            ctOnceAddr := sqlite3VdbeAddOp0(v, OP_Once);
-          sqlite3VdbeAddOp2(v, OP_OpenEphemeral, pItem^.iCursor,
-                            pItem^.pSTab^.nCol);
-          sqlite3SelectDestInit(@innerDest, SRT_EphemTab, pItem^.iCursor);
-          ctAddrExplain := pParse^.addrExplain;
-          sqlite3VdbeExplain(pParse, 1, 'MATERIALIZE %!S', [Pointer(pItem)]);
-          if sqlite3Select(pParse, pItem^.u4.pSubq^.pSelect, @innerDest) <> SQLITE_OK then
-          begin
-            Result := SQLITE_ERROR; Exit;
-          end;
-          pParse^.addrExplain := ctAddrExplain;
-          pItem^.pSTab^.nRowLogEst := pItem^.u4.pSubq^.pSelect^.nSelectRow;
-          if ctOnceAddr <> 0 then sqlite3VdbeJumpHere(v, ctOnceAddr);
-          sqlite3VdbeAddOp2(v, OP_Return, pItem^.u4.pSubq^.regReturn,
-                            ctTopAddr + 1);
-          sqlite3VdbeJumpHere(v, ctTopAddr);
-          SaveCteMaterialization(pCteUseLoc, pItem);
-          ctOnceAddr := 0;
-          if (pItem^.fg.fgBits and u8($10)) = 0 then  { not isCorrelated }
-            ctOnceAddr := sqlite3VdbeAddOp0(v, OP_Once);
-          sqlite3VdbeAddOp2(v, OP_Gosub, pItem^.u4.pSubq^.regReturn,
-                            pItem^.u4.pSubq^.addrFillSub);
-          if ctOnceAddr <> 0 then sqlite3VdbeJumpHere(v, ctOnceAddr);
-        end;
-        { The shared CTE cursor is ready for sqlite3WhereBegin. }
-        fCoroFallThru := True;
-      end
-      else
-
-      { 10.1.bug.19 — when sqlite3MultiValues already emitted the
-        coroutine body during parse (VALUES(1),(2),(3) wrapper), the
-        SrcItem carries SRCITEM_FG_VIA_COROUTINE and pSubq holds the
-        existing regReturn / regResult / addrFillSub.  Re-emitting via
-        a recursive sqlite3Select would walk a single-row pLeft (the
-        wrapper detached pPrior) and produce a stub coroutine with
-        only the first row.  Instead, just emit a reset
-        InitCoroutine pointing at the existing addrFillSub and fall
-        through to the outer Yield loop.  Mirrors C select.c handling
-        of viaCoroutine FROM items at the consumer site. }
-      if (pItem^.fg.fgBits and SRCITEM_FG_VIA_COROUTINE) <> 0 then
-      begin
-        Assert(pItem^.u4.pSubq^.regReturn <> 0);
-        Assert(pItem^.u4.pSubq^.regResult <> 0);
-        Assert(pItem^.u4.pSubq^.addrFillSub > 0);
-        { The consumer-side reset InitCoroutine is emitted unconditionally
-          below, right before the OP_Yield loop (mirrors C where.c:1199 /
-          wherecode.c:1550).  Nothing to do here for the pre-emitted
-          (VALUES) coroutine beyond the asserts.
-
-          EXPLAIN QUERY PLAN narrator — port of wherecode.c:1544..1554,
-          which codes the viaCoroutine FROM item under sqlite3WhereBegin's
-          ExplainQueryPlan(pParse,0,"SCAN %S",pTabItem).  For a multi-row
-          VALUES wrapper (SF_MultiValue on the coroutine body) printf.c:998
-          renders that "%S" as "<u1.nRow>-ROW VALUES CLAUSE".  Without this
-          node a top-level standalone `VALUES(1),(2),...` (eDest=SRT_Output)
-          produced an EQP with no rows at all, so the tester.tcl
-          query_plan_graph helper crashed reading cx(0) (values.test FAIL). }
-        if ((pItem^.u4.pSubq^.pSelect^.selFlags and SF_MultiValue) <> 0)
-           and (pItem^.pSTab <> nil) then
-          sqlite3VdbeAddOp4(v, OP_Explain, sqlite3VdbeCurrentAddr(v),
-                            pParse^.addrExplain, 0,
-                            sqlite3MPrintf(pParse^.db, 'SCAN %d-ROW VALUES CLAUSE',
-                                           [PtrInt(pItem^.u1.nRow)]),
-                            P4_DYNAMIC);
-      end
-      else
-      begin
-        { OP_InitCoroutine regReturn, jumpAfter, addrTop — primes the
-          coroutine to start at addrTop (the address of the first inner
-          opcode emitted right after this InitCoroutine) and jumps over
-          the inner body on first execution.  jumpAfter is patched once
-          the inner body and EndCoroutine have been emitted.  Mirrors
-          select.c:8047:  `int addrTop = sqlite3VdbeCurrentAddr(v)+1;`. }
-        Inc(pParse^.nMem);
-        pItem^.u4.pSubq^.regReturn := pParse^.nMem;
-        addrEnd := sqlite3VdbeCurrentAddr(v) + 1;  { = addrTop, repurposed temp }
-        addrTopOfLoop := sqlite3VdbeAddOp3(v, OP_InitCoroutine,
-                            pItem^.u4.pSubq^.regReturn, 0, addrEnd);
-        pItem^.u4.pSubq^.addrFillSub := addrEnd;
-
-        { EQP — port of select.c:8054.  C emits
-          ExplainQueryPlan((pParse,1,"CO-ROUTINE %!S",pItem)) immediately
-          before recursing into sqlite3Select for the co-routine body.  The
-          inner SELECT's plan nests under this CO-ROUTINE node, and the
-          outer Yield-driven scan is reported as a sibling SCAN node below
-          (mirroring the SCAN %!S that C's sqlite3WhereBegin emits for the
-          viaCoroutine FROM item).  sqlite3Select does not auto-pop the EQP
-          parent in this port, so save/restore addrExplain around the
-          recursion (same pattern as codegen.pas:39781). }
-        savedAddrExplainSub := pParse^.addrExplain;
-        sqlite3VdbeExplain(pParse, 1, 'CO-ROUTINE %!S', [Pointer(pItem)]);
-
-        { Recursively code the inner with SRT_Coroutine.  Per-row OP_Yield
-          comes from the disposal arm above; the inner's first OP_Yield
-          transfers control back to the OP_Yield in the outer scan. }
-        sqlite3SelectDestInit(@innerDest, SRT_Coroutine,
-                              pItem^.u4.pSubq^.regReturn);
-        if sqlite3Select(pParse, pItem^.u4.pSubq^.pSelect, @innerDest) <> SQLITE_OK then
-        begin
-          Result := SQLITE_ERROR; Exit;
-        end;
-        pParse^.addrExplain := savedAddrExplainSub;
-        { fg.viaCoroutine bit — visible to other paths that walk SrcItems
-          (e.g. the where-code viaCoroutine arm).  Not strictly required
-          for this hot-path arm but keeps the SrcItem state consistent
-          with the C oracle. }
-        pItem^.fg.fgBits := pItem^.fg.fgBits or SRCITEM_FG_VIA_COROUTINE;
-        pItem^.u4.pSubq^.regResult := innerDest.iSdst;
-
-        sqlite3VdbeEndCoroutine(v, pItem^.u4.pSubq^.regReturn);
-        { Patch the InitCoroutine jump-past target to skip over the
-          coroutine body on first entry. }
-        sqlite3VdbeChangeP2(v, addrTopOfLoop,
-                            sqlite3VdbeCurrentAddr(v));
-
-        { Phase: route the freshly-coded co-routine CONSUMER through the
-          generic sqlite3WhereBegin path (select.c structure: code the
-          FROM-subquery co-routine at select.c:8043..8062, set
-          fg.viaCoroutine, then FALL THROUGH to the generic consumer at
-          select.c:8265 which calls sqlite3WhereBegin).  The hand-rolled
-          OP_Yield scan loop below never invoked the WHERE planner, so a
-          WHERE term over the co-routine's columns (e.g. a correlated
-          scalar subquery `(SELECT v.c FROM v WHERE v.d=?)` over a
-          DISTINCT/ORDER-BY view) could not build an AUTOMATIC COVERING
-          INDEX + BLOOM FILTER.  sqlite3WhereBegin already handles
-          viaCoroutine items (forces the full planner via
-          fSingleTabCoroutine, emits the SCAN/SEARCH EQP via
-          sqlite3WhereExplainOneScan, and drives the consumer with
-          InitCoroutine/Yield in the wherecode viaCoroutine arm).
-
-          Gated to the destinations the generic consumer (selectInnerLoop
-          dispatch) covers and that the inline block targeted, so the
-          hand-roll remains for cases the fall-through cannot serve. }
-        if (pDest^.eDest = SRT_Output)
-           or (pDest^.eDest = SRT_Mem)
-           or (pDest^.eDest = SRT_Exists)
-           or (pDest^.eDest = SRT_EphemTab)
-           or (pDest^.eDest = SRT_Coroutine)
-           or (pDest^.eDest = SRT_Set) then
-          fCoroFallThru := True
-        else
-          { Outer-scan EQP node — sibling SCAN %!S for the viaCoroutine FROM
-            item (wherecode.c sqlite3WhereExplainOneScan reports the
-            co-routine source as a plain SCAN). }
-          sqlite3VdbeExplain(pParse, 0, 'SCAN %!S', [Pointer(pItem)]);
-      end;
-
-      if fCoroFallThru then
-      begin
-        { Skip the hand-rolled OP_Yield consumer below; fall through to the
-          generic sqlite3WhereBegin consumer.  Restore pItem/pTab so the
-          generic path's pre-loop sees the same first source. }
-      end
-      else
-      begin
+      Assert(pItem^.u4.pSubq^.regReturn <> 0);
+      Assert(pItem^.u4.pSubq^.regResult <> 0);
+      Assert(pItem^.u4.pSubq^.addrFillSub > 0);
+      { wherecode.c:1544..1554, printf.c:998.  This direct consumer
+        bypasses the usual WHERE loop SCAN description. }
+      if (pItem^.u4.pSubq^.pSelect^.selFlags and SF_MultiValue) <> 0 then
+        sqlite3VdbeAddOp4(v, OP_Explain, sqlite3VdbeCurrentAddr(v),
+                          pParse^.addrExplain, 0,
+                          sqlite3MPrintf(pParse^.db, 'SCAN %d-ROW VALUES CLAUSE',
+                                         [PtrInt(pItem^.u1.nRow)]),
+                          P4_DYNAMIC);
 
       { Outer scan — alloc result-register block, OP_Yield to drive,
         emit pEList, translateColumnToCopy to redirect OP_Columns at
@@ -40242,14 +38424,7 @@ begin
       begin
         regSortBase := pParse^.nMem + 1;
         Inc(pParse^.nMem, sortNKey + nResultCol);
-        for jj := 0 to sortNKey - 1 do
-        begin
-          r1 := sqlite3ExprCodeTarget(pParse,
-                  ExprListItems(p^.pOrderBy)[jj].pExpr,
-                  regSortBase + jj);
-          if r1 <> regSortBase + jj then
-            sqlite3VdbeAddOp2(v, OP_Copy, r1, regSortBase + jj);
-        end;
+        CodeSortKeys(regSortBase, pDest^.iSdst);
       end;
 
       { Rewrite OP_Column iCsr,col,dest → OP_Copy regResult+col,dest. }
@@ -40260,28 +38435,12 @@ begin
       begin
         { pushOntoSorter — copy iSdst payload after the keys, then
           MakeRecord + SorterInsert. }
-        for jj := 0 to nResultCol - 1 do
-          sqlite3VdbeAddOp2(v, OP_SCopy, pDest^.iSdst + jj,
-                            regSortBase + sortNKey + jj);
+        CodeSortPayload(regSortBase + sortNKey, nResultCol, OP_SCopy);
         Inc(pParse^.nMem); regSortRec := pParse^.nMem;
         sqlite3VdbeAddOp3(v, OP_MakeRecord, regSortBase,
                           sortNKey + nResultCol, regSortRec);
         sqlite3VdbeAddOp4Int(v, OP_SorterInsert, iSorterCsr, regSortRec,
                              regSortBase, nResultCol);
-      end
-      else if pDest^.eDest = SRT_EphemTab then
-      begin
-        { 10.1.bug.95 — disposal mirrors selectInnerLoop SRT_EphemTab
-          arm: MakeRecord + NewRowid + Insert(APPEND) into the caller's
-          eph cursor at iSDParm. }
-        r1 := sqlite3GetTempReg(pParse);
-        r2 := sqlite3GetTempReg(pParse);
-        sqlite3VdbeAddOp3(v, OP_MakeRecord, pDest^.iSdst, nResultCol, r1);
-        sqlite3VdbeAddOp2(v, OP_NewRowid, pDest^.iSDParm, r2);
-        sqlite3VdbeAddOp3(v, OP_Insert, pDest^.iSDParm, r1, r2);
-        sqlite3VdbeChangeP5(v, OPFLAG_APPEND);
-        sqlite3ReleaseTempReg(pParse, r2);
-        sqlite3ReleaseTempReg(pParse, r1);
       end
       else if pDest^.eDest = SRT_Coroutine then
       begin
@@ -40327,10 +38486,7 @@ begin
 
       if bSort <> 0 then
       begin
-        { generateSortTail — drain sorter and emit ResultRow per row.
-          OFFSET applied post-sort via IfPos; LIMIT applied via
-          DecrJumpZero after ResultRow.  Mirrors select.c:1673
-          generateSortTail. }
+        PrepareScalarSortTail;
         Inc(pParse^.nMem); regSortOut := pParse^.nMem;
         iSortTab := pParse^.nTab; Inc(pParse^.nTab);
         sqlite3VdbeAddOp3(v, OP_OpenPseudo, iSortTab, regSortOut,
@@ -40376,7 +38532,6 @@ begin
       if pParse^.nErr <> 0 then Result := SQLITE_ERROR
                           else Result := SQLITE_OK;
       Exit;
-      end;  { close the "else begin" guarding the hand-rolled consumer }
     end;
   end;
 
@@ -40384,273 +38539,23 @@ begin
   pItem    := SrcListItems(pTabList);
   pTab     := pItem^.pSTab;
 
-  { Materialise any remaining FROM subqueries before sqlite3WhereBegin
-    (select.c:8089..8128).  This includes a single source when coroutines
-    are disabled, regardless of the outer destination.  The shared scan
-    below handles OFFSET, LIMIT and row delivery (select.c:1172,1441..1453,
-    1523,8245), including Yield for INSERT ... SELECT.  The coroutine
-    branch above may already have populated a shared CTE cursor. }
+  { The shared WHERE scan handles OFFSET, LIMIT and row delivery,
+    including Yield for INSERT ... SELECT (select.c:1172,1441..1453,1523). }
   if (pTabList^.nSrc > 1)
-     or ((pTabList^.nSrc = 1) and not fCoroFallThru
-         and ((pItem^.fg.fgBits and SRCITEM_FG_IS_SUBQUERY) <> 0)) then
+     or ((pItem^.fg.fgBits and SRCITEM_FG_IS_SUBQUERY) <> 0) then
   begin
     v := sqlite3GetVdbe(pParse);
-    if v <> nil then
-    begin
-      for i := 0 to pTabList^.nSrc - 1 do
-      begin
-        pItem := @SrcListItems(pTabList)[i];
-        if ((pItem^.fg.fgBits and SRCITEM_FG_IS_SUBQUERY) <> 0)
-           and ((pItem^.fg.fgBits and SRCITEM_FG_VIA_COROUTINE) = 0)
-           and (pItem^.u4.pSubq <> nil)
-           and (pItem^.u4.pSubq^.pSelect <> nil)
-           and (pItem^.pSTab <> nil) then
-        begin
-          if pItem^.iCursor < 0 then
-          begin
-            pItem^.iCursor := pParse^.nTab;
-            Inc(pParse^.nTab);
-          end;
-          { with3-5.1 — CTE materialise-once.  A CTE referenced more than
-            once (pCteUse->nUse>=2) and not declared NOT MATERIALIZED is
-            materialised into a once-run subroutine on its first reference;
-            subsequent references reuse the materialisation via OP_Gosub +
-            OP_OpenDup rather than re-coding the (possibly recursive) CTE
-            body for every reference.  Faithful port of select.c tag-select-
-            0484 (reuse, 8063..8074) and tag-select-0488 (materialise into a
-            subroutine, 8088..8128).  pCteUse is shared across the SrcItems
-            that reference the same CTE (set in resolveFromTermToCte). }
-          pCteUseLoc := nil;
-          if ((pItem^.fg.fgBits2 and u8($02)) <> 0)        { isCte }
-             and (pItem^.u2.pCteUse <> nil) then
-          begin
-            pCteUseLoc := pItem^.u2.pCteUse;
-            if not ((pCteUseLoc^.nUse >= 2)
-                    and (pCteUseLoc^.eM10d <> u8(2))) then  { M10d_No }
-              pCteUseLoc := nil;   { single-use CTE → materialise inline }
-          end;
-
-          if (pCteUseLoc <> nil) and (pCteUseLoc^.addrM9e > 0) then
-          begin
-            { tag-select-0484 — materialisation subroutine already coded by
-              an earlier reference.  Invoke it, then make this item's cursor
-              an OpenDup of the shared ephemeral table holding the result. }
-            sqlite3VdbeAddOp2(v, OP_Gosub, pCteUseLoc^.regRtn,
-                              pCteUseLoc^.addrM9e);
-            if pItem^.iCursor <> pCteUseLoc^.iCur then
-              sqlite3VdbeAddOp2(v, OP_OpenDup, pItem^.iCursor,
-                                pCteUseLoc^.iCur);
-            pItem^.u4.pSubq^.pSelect^.nSelectRow := pCteUseLoc^.nRowEst;
-          end
-          else if pCteUseLoc <> nil then
-          begin
-            { tag-select-0488 — first reference of a multiply-used CTE.
-              Wrap the materialisation in a once-run subroutine:
-                OP_Goto -> (over body)
-                addrM9e: [OP_Once] OpenEphemeral; MATERIALIZE; <body> ;
-                         OP_Return regRtn, addrM9e
-                <here> ...
-              The non-correlated gate adds OP_Once so the body runs only on
-              the first OP_Gosub. }
-            Inc(pParse^.nMem);
-            pItem^.u4.pSubq^.regReturn := pParse^.nMem;
-            ctTopAddr := sqlite3VdbeAddOp0(v, OP_Goto);
-            pItem^.u4.pSubq^.addrFillSub := ctTopAddr + 1;
-            pItem^.fg.fgBits := pItem^.fg.fgBits or SRCITEM_FG_IS_MATERIALIZED;
-            ctOnceAddr := 0;
-            if (pItem^.fg.fgBits and u8($10)) = 0 then  { not isCorrelated }
-              ctOnceAddr := sqlite3VdbeAddOp0(v, OP_Once);
-            sqlite3VdbeAddOp2(v, OP_OpenEphemeral, pItem^.iCursor,
-                              pItem^.pSTab^.nCol);
-            sqlite3SelectDestInit(@innerDest, SRT_EphemTab, pItem^.iCursor);
-            { ExplainQueryPlan2 (select.c:8113) — push a MATERIALIZE node so
-              the CTE body's SETUP / RECURSIVE STEP / SCAN children nest
-              underneath.  sqlite3Select does not auto-pop here, so
-              save/restore pParse^.addrExplain around the recursion. }
-            ctAddrExplain := pParse^.addrExplain;
-            sqlite3VdbeExplain(pParse, 1, 'MATERIALIZE %!S', [Pointer(pItem)]);
-            if sqlite3Select(pParse, pItem^.u4.pSubq^.pSelect, @innerDest) <> SQLITE_OK then
-            begin
-              Result := SQLITE_ERROR; Exit;
-            end;
-            pParse^.addrExplain := ctAddrExplain;
-            { select.c:8115 — see the inline arm below. }
-            pItem^.pSTab^.nRowLogEst := pItem^.u4.pSubq^.pSelect^.nSelectRow;
-            if ctOnceAddr <> 0 then sqlite3VdbeJumpHere(v, ctOnceAddr);
-            sqlite3VdbeAddOp2(v, OP_Return, pItem^.u4.pSubq^.regReturn,
-                              ctTopAddr + 1);
-            sqlite3VdbeJumpHere(v, ctTopAddr);
-            SaveCteMaterialization(pCteUseLoc, pItem);
-
-            { Invoke the just-coded materialisation subroutine for THIS (the
-              first) reference.  In C this OP_Gosub is emitted by
-              sqlite3WhereBegin for every fg.isMaterialized source
-              (where.c:7439..7451): `[OP_Once] OP_Gosub regReturn,addrFillSub`.
-              The Pas port materialises here (before WhereBegin) instead of
-              inside the WHERE prologue, so emit the invocation at this site.
-              The non-correlated gate adds OP_Once so the Gosub is skipped on
-              re-entry of an enclosing loop. }
-            ctOnceAddr := 0;
-            if (pItem^.fg.fgBits and u8($10)) = 0 then  { not isCorrelated }
-              ctOnceAddr := sqlite3VdbeAddOp0(v, OP_Once);
-            sqlite3VdbeAddOp2(v, OP_Gosub, pItem^.u4.pSubq^.regReturn,
-                              pItem^.u4.pSubq^.addrFillSub);
-            if ctOnceAddr <> 0 then sqlite3VdbeJumpHere(v, ctOnceAddr);
-          end
-          else if isSelfJoinView(pTabList, pItem, 0, i) <> nil then
-          begin
-            { with1-24.1 — self-join of a view/subquery already materialised
-              by an earlier entry in this same FROM clause.  Faithful port of
-              select.c:8075..8087 (tag-select-0486): invoke the prior
-              materialisation subroutine (if it has one) then make this
-              cursor an OP_OpenDup of the prior cursor.  This avoids
-              re-materialising the view N times. }
-            pSelfPrior := isSelfJoinView(pTabList, pItem, 0, i);
-            if pSelfPrior^.u4.pSubq^.addrFillSub <> 0 then
-              sqlite3VdbeAddOp2(v, OP_Gosub,
-                                pSelfPrior^.u4.pSubq^.regReturn,
-                                pSelfPrior^.u4.pSubq^.addrFillSub);
-            sqlite3VdbeAddOp2(v, OP_OpenDup, pItem^.iCursor,
-                              pSelfPrior^.iCursor);
-            pItem^.u4.pSubq^.pSelect^.nSelectRow :=
-              pSelfPrior^.u4.pSubq^.pSelect^.nSelectRow;
-          end
-          else if isSelfJoinView(pTabList, pItem, i + 1, pTabList^.nSrc) <> nil
-          then
-          begin
-            { with1-24.1 — first reference of a view/subquery that is
-              self-joined later in this same FROM clause.  Materialise it
-              into a once-run subroutine (select.c:8088..8128, tag-select-
-              0488) so the later reference(s) can reuse it via OP_Gosub +
-              OP_OpenDup.  Mirrors the CTE materialise-once arm above. }
-            Inc(pParse^.nMem);
-            pItem^.u4.pSubq^.regReturn := pParse^.nMem;
-            ctTopAddr := sqlite3VdbeAddOp0(v, OP_Goto);
-            pItem^.u4.pSubq^.addrFillSub := ctTopAddr + 1;
-            pItem^.fg.fgBits := pItem^.fg.fgBits or SRCITEM_FG_IS_MATERIALIZED;
-            ctOnceAddr := 0;
-            if (pItem^.fg.fgBits and u8($10)) = 0 then  { not isCorrelated }
-              ctOnceAddr := sqlite3VdbeAddOp0(v, OP_Once);
-            sqlite3VdbeAddOp2(v, OP_OpenEphemeral, pItem^.iCursor,
-                              pItem^.pSTab^.nCol);
-            sqlite3SelectDestInit(@innerDest, SRT_EphemTab, pItem^.iCursor);
-            ctAddrExplain := pParse^.addrExplain;
-            sqlite3VdbeExplain(pParse, 1, 'MATERIALIZE %!S', [Pointer(pItem)]);
-            if sqlite3Select(pParse, pItem^.u4.pSubq^.pSelect, @innerDest) <> SQLITE_OK then
-            begin
-              pParse^.addrExplain := ctAddrExplain;
-              Result := SQLITE_ERROR; Exit;
-            end;
-            pParse^.addrExplain := ctAddrExplain;
-            pItem^.pSTab^.nRowLogEst := pItem^.u4.pSubq^.pSelect^.nSelectRow;
-            if ctOnceAddr <> 0 then sqlite3VdbeJumpHere(v, ctOnceAddr);
-            sqlite3VdbeAddOp2(v, OP_Return, pItem^.u4.pSubq^.regReturn,
-                              ctTopAddr + 1);
-            sqlite3VdbeJumpHere(v, ctTopAddr);
-            { Invoke the just-coded materialisation for THIS (first) reference.
-              The non-correlated gate adds OP_Once so the Gosub is skipped on
-              re-entry of an enclosing loop. }
-            ctOnceAddr := 0;
-            if (pItem^.fg.fgBits and u8($10)) = 0 then  { not isCorrelated }
-              ctOnceAddr := sqlite3VdbeAddOp0(v, OP_Once);
-            sqlite3VdbeAddOp2(v, OP_Gosub, pItem^.u4.pSubq^.regReturn,
-                              pItem^.u4.pSubq^.addrFillSub);
-            if ctOnceAddr <> 0 then sqlite3VdbeJumpHere(v, ctOnceAddr);
-          end
-          else
-          begin
-            sqlite3VdbeAddOp2(v, OP_OpenEphemeral, pItem^.iCursor,
-                              pItem^.pSTab^.nCol);
-            sqlite3SelectDestInit(@innerDest, SRT_EphemTab, pItem^.iCursor);
-            { with3-3.1.2 / 3.1.3 / 3.2.2 — recursive-CTE FROM item:
-              C runs this as a coroutine (fromClauseTermCanBeCoroutine true)
-              and emits "CO-ROUTINE %!S" before recursing (select.c:8054),
-              under which the body's SETUP / RECURSIVE STEP nest.  Pas
-              materialises here instead, but the EQP wrapper must still be
-              emitted so the inner SETUP/RECURSIVE STEP nest correctly.
-              Narrowly gated on recursive-compound subqueries to avoid
-              perturbing non-recursive FROM-subquery EQP. }
-            if (pItem^.u4.pSubq^.pSelect^.pPrior <> nil)
-               and ((pItem^.u4.pSubq^.pSelect^.selFlags and SF_Recursive) <> 0)
-               and (hasAnchor(pItem^.u4.pSubq^.pSelect) <> 0) then
-            begin
-              ctAddrExplain := pParse^.addrExplain;
-              sqlite3VdbeExplain(pParse, 1, 'CO-ROUTINE %!S', [Pointer(pItem)]);
-              if sqlite3Select(pParse, pItem^.u4.pSubq^.pSelect, @innerDest) <> SQLITE_OK then
-              begin
-                pParse^.addrExplain := ctAddrExplain;
-                Result := SQLITE_ERROR; Exit;
-              end;
-              pParse^.addrExplain := ctAddrExplain;
-            end
-            { orderbyB-1.1a / 1.2a — single-use CTE FROM item.  C never
-              flattens a CTE here (the CTE body carries its own ORDER BY and,
-              under restriction (11)/(28), is materialised as a coroutine or
-              an explicit MATERIALIZE node) — see select.c:8043..8114.  This
-              Pas port materialises every single-use FROM subquery into an
-              ephemeral table without an EQP wrapper (the known architectural
-              deviation), which left the CTE body's SCAN / USE TEMP B-TREE at
-              the OUTER indent level.  For a CTE item, mirror C's wrapper-node
-              choice so the body nests correctly:
-                eM10d = M10d_Yes (AS MATERIALIZED)          -> "MATERIALIZE %!S"
-                                  (fromClauseTermCanBeCoroutine 2a returns 0)
-                otherwise (single-use, planner's choice)    -> "CO-ROUTINE %!S"
-              Narrowly gated on isCte so non-CTE FROM subqueries keep their
-              current (wrapper-less) EQP shape and TestExplainParity stays
-              pinned. }
-            else if ((pItem^.fg.fgBits2 and u8($02)) <> 0)   { isCte }
-                    and (pItem^.u2.pCteUse <> nil) then
-            begin
-              ctAddrExplain := pParse^.addrExplain;
-              if pItem^.u2.pCteUse^.eM10d = u8(0) then  { M10d_Yes }
-                sqlite3VdbeExplain(pParse, 1, 'MATERIALIZE %!S', [Pointer(pItem)])
-              else
-                sqlite3VdbeExplain(pParse, 1, 'CO-ROUTINE %!S', [Pointer(pItem)]);
-              if sqlite3Select(pParse, pItem^.u4.pSubq^.pSelect, @innerDest) <> SQLITE_OK then
-              begin
-                pParse^.addrExplain := ctAddrExplain;
-                Result := SQLITE_ERROR; Exit;
-              end;
-              pParse^.addrExplain := ctAddrExplain;
-            end
-            else
-            if sqlite3Select(pParse, pItem^.u4.pSubq^.pSelect, @innerDest) <> SQLITE_OK then
-            begin
-              Result := SQLITE_ERROR; Exit;
-            end;
-            { select.c:8115 — propagate the materialised subquery's computed
-              row count to the ephemeral table the planner sees, so the auto-
-              index cost model (whereLoopAddBtree, rSize=pTab^.nRowLogEst) does
-              not treat a small VALUES/CTE source as a default ~1M-row table.
-              Without this the planner over-eagerly builds an automatic index
-              on a tiny UPDATE..FROM source and reverses the join order, which
-              breaks last-write-wins for duplicate target rows (upfrom2-1.x.10). }
-            pItem^.pSTab^.nRowLogEst := pItem^.u4.pSubq^.pSelect^.nSelectRow;
-          end;
-        end;
-      end;
-    end;
-    pItem := SrcListItems(pTabList);
-    pTab  := pItem^.pSTab;
+    if v = nil then begin Result := SQLITE_NOMEM; Exit; end;
+    Result := CodeFromSubqueries(pTabList);
+    if Result <> SQLITE_OK then Exit;
   end;
 
-  { All source items must be real or virtual base tables — view expansion
-    is not in scope.  Subquery sources are allowed when the pre-
-    materialisation pass above has populated their eph cursor.
-    Phase 6.13.B.8: vtab sources are admitted; sqlite3WhereBegin's vtab
-    arm emits OP_VOpen + OP_VFilter via the new whereLoopAddVirtual /
-    Case-1 codegen pair. }
   for i := 0 to pTabList^.nSrc - 1 do
   begin
     pTab := SrcListItems(pTabList)[i].pSTab;
     if pTab = nil then begin Result := SQLITE_OK; Exit; end;
-    { 6.10 step 9(f) — allow TF_Ephemeral source items that are recursive-CTE
-      pseudo-cursors (fgBits bit 7 set), or post-materialisation subquery
-      sources (SRCITEM_FG_IS_SUBQUERY set, materialised by the pre-pass
-      above).  Their cursor is opened independently; WhereBegin's open
-      prelude (codegen.pas:17077) skips opening TF_Ephemeral cursors so
-      no double-open occurs.  Mirrors C select.c which lets the standard
-      scan path drive ephemeral sources. }
+    { Recursive CTE pseudo-cursors and subqueries supply their own
+      cursors.  The WHERE prelude skips OpenRead for these sources. }
     if ((pTab^.tabFlags and TF_Ephemeral) <> 0)
        and ((SrcListItems(pTabList)[i].fg.fgBits
              and (u8($80) or SRCITEM_FG_IS_SUBQUERY)) = 0) then
@@ -40697,6 +38602,14 @@ begin
     see the emission below the ORDER BY block.  Initialise the trackers here. }
   iTabTnct := -1;
   addrDistinctEph := -1;
+
+  { select.c:8200..8249. The LIMIT 0 jump skips the sort tail too. }
+  sortNKey := 0;
+  bSort := Ord((p^.pOrderBy <> nil)
+               and (pDest^.eDest in [SRT_Output, SRT_EphemTab, SRT_Table,
+                                      SRT_Coroutine, SRT_Mem, SRT_Set]));
+  addrSorter := OpenOrderBySorter(bSort <> 0);
+  addrSortBrk := sqlite3VdbeMakeLabel(pParse);
 
   { SRT_Exists LIMIT setup — mirrors computeLimitRegisters (select.c:2508).
     sqlite3CodeSubselect always adds LIMIT 1 to the inner SELECT.  Emit
@@ -40806,91 +38719,7 @@ begin
     end;
   end;
 
-  { ORDER BY sorter open — minimal slice: SRT_Output only, no DISTINCT,
-    no Exists, no LIMIT.  Open the sorter cursor BEFORE sqlite3WhereBegin
-    so the open executes once at the top of the program, not inside the
-    per-row loop body.  Mirrors C select.c:7470 (allocSortIndex /
-    OP_OpenEphemeral with KeyInfo, later promoted to OP_SorterOpen).
-    Always sorts even when WhereBegin could satisfy ORDER BY through an
-    index — the nOBSat shortcut is deferred. }
-  bSort := 0; iSorterCsr := -1; sortNKey := 0; addrSorter := -1;
-  nPrefixReg := 0; bSortOmitRef := 0;
-  bUseSorter := 1; bSeqExtra := 0;
-  addrSortBrk := 0;  { 0 = unallocated; valid labels are < 0 }
-  if (p^.pOrderBy <> nil)
-     and ((pDest^.eDest = SRT_Output) or (pDest^.eDest = SRT_EphemTab)
-          or (pDest^.eDest = SRT_Coroutine) or (pDest^.eDest = SRT_Mem)
-          or (pDest^.eDest = SRT_Set))
-     and (not isExists) then
-  begin
-    bSort := 1;
-    { Pre-allocate the post-sort break label so the LIMIT-0 short-circuit
-      Goto can target it (the Goto must skip over the sort-tail body, not
-      land on the WHERE-loop's iBreak which would dispatch into OP_Sort
-      against a sorter cursor that the Goto itself just skipped). }
-    addrSortBrk := sqlite3VdbeMakeLabel(pParse);
-    { Top-N path: when LIMIT is in effect we keep the cursor as a real
-      ephemeral B-tree (CURTYPE_BTREE) so OP_Last/OP_IdxLE/OP_Delete are
-      supported.  Mirrors C select.c:8246..8249 where SorterOpen is only
-      installed when p->iLimit==0. }
-    if p^.pLimit <> nil then begin bUseSorter := 0; bSeqExtra := 1; end;
-    iSorterCsr := pParse^.nTab; Inc(pParse^.nTab);
-    sortNKey := p^.pOrderBy^.nExpr;
-    sortKeyInfo := sqlite3KeyInfoFromExprList(pParse, p^.pOrderBy, 0,
-                                              nResultCol);
-    { OMITREF detect (select.c:1216..1238) — count whether every pEList
-      result column has a matching ORDER BY entry whose iOrderByCol points
-      back to it.  When true, set bSortOmitRef=1 so the inner loop and
-      sort tail emit the C-shape (no duplicate Column for the data side). }
-    if (pDest^.eDest = SRT_Output) and ((p^.selFlags and SF_Distinct) = 0) then
-    begin
-      pOBItm := ExprListItems(p^.pOrderBy);
-      pELItm := items;
-      bSortOmitRef := 1;
-      { reset pEList iOrderByCol — sqlite3ResolveOrderGroupBy sets it for
-        ORDER BY items only; the propagation to pEList items is what
-        select.c:1224..1228 does. }
-      for i := 0 to pEList^.nExpr - 1 do
-        pELItm[i].u.x.iOrderByCol := 0;
-      for i := 0 to sortNKey - 1 do
-      begin
-        jOBC := pOBItm[i].u.x.iOrderByCol;
-        if (jOBC > 0) and (jOBC <= pEList^.nExpr) then
-          pELItm[jOBC - 1].u.x.iOrderByCol := u16(i + 1);
-      end;
-      for i := 0 to pEList^.nExpr - 1 do
-        if pELItm[i].u.x.iOrderByCol = 0 then begin
-          bSortOmitRef := 0;
-          break;
-        end;
-    end;
-    { Top-N (bUseSorter=0) emits a sequence column between keys and
-      data; the OMITREF prefix-register layout doesn't yet account for
-      that slot, so disable OMITREF on the LIMIT path. }
-    if bUseSorter = 0 then bSortOmitRef := 0;
-    if bSortOmitRef <> 0 then
-      nPrefixReg := sortNKey;
-    { Bug 6.12 fix: do NOT bump nMem here.  Mirror C select.c:1181..1186 —
-      the nPrefixReg slots are reserved *inside* selectInnerLoop, after
-      sqlite3WhereBegin has already emitted any WHERE-clause constants
-      (e.g. LIKE pattern / ESCAPE arg).  Reserving them early caused the
-      WHERE-LIKE escape constant register to overlap with the sorter
-      OMITREF prefix slot, so the sorter MakeRecord stomped the escape
-      between loop iterations and patternCompare raised "ESCAPE
-      expression must be a single character" on the second row. }
-    { OpenEphemeral p2 mirrors C select.c:8211 —
-      pOrderBy->nExpr + 1 + pEList->nExpr.  The +1 reserves the rowid /
-      sequence slot in the sorter row layout; later promoted to
-      OP_SorterOpen by allocSortIndex when there is no LIMIT. }
-    if bUseSorter <> 0 then
-      addrSorter := sqlite3VdbeAddOp4(v, OP_SorterOpen, iSorterCsr,
-                        sortNKey + 1 + nResultCol, 0,
-                        PAnsiChar(sortKeyInfo), P4_KEYINFO)
-    else
-      addrSorter := sqlite3VdbeAddOp4(v, OP_OpenEphemeral, iSorterCsr,
-                        sortNKey + 1 + nResultCol, 0,
-                        PAnsiChar(sortKeyInfo), P4_KEYINFO);
-  end;
+  ConfigureOrderBySorter;
 
   { DISTINCT — open the dedup ephemeral cursor (select.c:8253..8260,
     tag-select-0680).  C emits this AFTER the ORDER BY sorter open
@@ -40972,7 +38801,7 @@ begin
       iTabTnct := -1;
     end;
   end;
-  { select.c:8295..8297 — save the ordered prefix for generateSortTail
+  { select.c:8295..8297 — save the ordered prefix for block sorting
     before sqlite3WhereEnd frees pWInfo. Capture the LIMIT early-out label now
     that the planner has decided its loop order.  When the inner-most loop
     delivers rows in ORDER BY order, a full Top-N sorter can short-circuit
@@ -40996,18 +38825,9 @@ begin
     if addrSorter >= 0 then
       sqlite3VdbeChangeToNoop(v, addrSorter);
     bSort := 0;
-    { 10.1.bug.109 — when the planner satisfies ORDER BY natively, there
-      is no sort tail to read back OMITREF'd columns from the sorter KEY,
-      so the inner loop must emit the result columns directly.  Clear
-      bSortOmitRef / nPrefixReg so the column-emit loop below fires. }
-    bSortOmitRef := 0;
-    nPrefixReg   := 0;
   end;
 
-  { ORDER BY bail — destinations / shapes the sorter slice does not
-    handle yet (DISTINCT+ORDER BY, SRT_Set/EphemTab/Coroutine/Mem with
-    sorting, LIMIT-with-sort).  Bail cleanly via WhereEnd to avoid
-    emitting a body that returns rows in the wrong order. }
+  { Bail cleanly for destinations that do not handle ordered rows. }
   if (p^.pOrderBy <> nil) and (bSort = 0)
      and (nOBSat < p^.pOrderBy^.nExpr) then
   begin
@@ -41028,23 +38848,7 @@ begin
       sqlite3VdbeChangeP2(v, iLimit0Goto, pWInfo^.iBreak);
   end;
 
-  { Allocate the iSdst result-register block unconditionally — mirrors
-    selectInnerLoop:1179-1194 which bumps pDest->iSdst/pParse->nMem even
-    for SRT_Exists (code emission is skipped for SRT_Exists but the register
-    slot is still reserved, matching C's register-allocation order). }
-  if pDest^.iSdst = 0 then
-  begin
-    { Bug 6.12 fix: reserve the OMITREF prefix slots here, mirroring
-      C select.c:1181..1186, so they sit between the WHERE-clause
-      registers and iSdst (and never overlap with WHERE-LIKE
-      constants reserved during sqlite3WhereBegin). }
-    if (bSort <> 0) and (nPrefixReg > 0) then
-      pParse^.nMem := pParse^.nMem + nPrefixReg;
-    pDest^.iSdst := pParse^.nMem + 1;
-    pParse^.nMem := pParse^.nMem + nResultCol;
-  end
-  else if pDest^.iSdst + nResultCol > pParse^.nMem then
-    pParse^.nMem := pParse^.nMem + nResultCol;
+  AllocateResultRegisters(bSort);
 
   { select.c:1170..1173 — even EXISTS skips qualifying rows before
     producing its first result.  Sorted and DISTINCT scans offset later. }
@@ -41063,21 +38867,9 @@ begin
     if iLimitReg > 0 then
       sqlite3VdbeAddOp2(v, OP_DecrJumpZero, iLimitReg, pWInfo^.iBreak);
   end else begin
-    { Non-EXISTS path: emit result columns. iSdst was already allocated above. }
-
-    { Inner loop body — one OP_Column per result column (selectInnerLoop:1197).
-      For TK_COLUMN / TK_AGG_COLUMN use sqlite3ExprCodeGetColumnOfTable
-      (preserves the OP_Column-direct-to-target shape that the existing
-      passing rows depend on).  For general expressions (TK_PLUS, literals,
-      etc.) defer to sqlite3ExprCode, which walks sqlite3ExprCodeTarget
-      and handles the operator-table arms.
-
-      OMITREF skip (select.c:1244..1252) — when the column was tagged with
-      iOrderByCol > 0 by the OMITREF setup loop above, it will be supplied
-      by the ORDER BY emit in pushOntoSorter (overlapping prefix region)
-      and read back from the sorter KEY on output.  Skip the duplicate
-      emit here. }
-    if bSortOmitRef = 0 then
+    if bSort <> 0 then
+      LoadSortRow
+    else
       for i := 0 to nResultCol - 1 do
       begin
         pE := items[i].pExpr;
@@ -41180,352 +38972,17 @@ begin
        and ((p^.selFlags and SF_Distinct) <> 0) then
       sqlite3VdbeAddOp3(v, OP_IfPos, p^.iOffset, pWInfo^.iContinue, 1);
 
-    { Disposal — selectInnerLoop:1304..1370.  SRT_Output emits
-      OP_ResultRow; SRT_Set hashes the row into the eph cursor referenced
-      by iSDParm via OP_MakeRecord + OP_IdxInsert with the per-row
-      affinity string in P4. }
-    if (bSort <> 0) and (pDest^.eDest = SRT_EphemTab) then
+    if bSort <> 0 then
+      pushOntoSorter
+    else if pDest^.eDest = SRT_Output then
     begin
-      { pushOntoSorter for SRT_EphemTab — mirrors the SRT_Output non-OMITREF
-        arm below, including the bUseSorter=0 Top-N B-tree gate
-        (Sequence/Last/IdxLE/Delete + IdxInsert).  Sort tail (32316..) drains
-        the sorted store via OP_SorterSort/OP_Sort and re-emits
-        MakeRecord+NewRowid+Insert into iSDParm instead of OP_ResultRow.
-        9.4.divbug.82 — without the bUseSorter switch, SorterInsert into a
-        B-tree cursor opened with OpenEphemeral silently no-ops; the sort
-        tail then drains an empty store, so an outer GROUP BY over a
-        FROM-subquery with ORDER BY + LIMIT yields zero rows
-        (tkt-31338dca7e-3.1).  Port of select.c:1341..1352 routed through
-        pushOntoSorter (select.c:860..866). }
-      regSortBase := pParse^.nMem + 1;
-      Inc(pParse^.nMem, sortNKey + bSeqExtra + nResultCol);
-      for jj := 0 to sortNKey - 1 do
-      begin
-        r1 := sqlite3ExprCodeTarget(pParse,
-                ExprListItems(p^.pOrderBy)[jj].pExpr,
-                regSortBase + jj);
-        if r1 <> regSortBase + jj then
-          sqlite3VdbeAddOp2(v, OP_Copy, r1, regSortBase + jj);
-      end;
-      { bSeq=1 path (Top-N): emit OP_Sequence between keys and data so
-        duplicate sort-keys remain insertable into the B-tree. }
-      if bSeqExtra <> 0 then
-      begin
-        regSeq := regSortBase + sortNKey;
-        sqlite3VdbeAddOp2(v, OP_Sequence, iSorterCsr, regSeq);
-      end;
-      for jj := 0 to nResultCol - 1 do
-        sqlite3VdbeAddOp2(v, OP_SCopy, pDest^.iSdst + jj,
-                          regSortBase + sortNKey + bSeqExtra + jj);
-      { Top-N gate (select.c pushOntoSorter:832..856).  When LIMIT is set
-        and we are in B-tree mode (bUseSorter=0), cap the B-tree at
-        LIMIT+OFFSET entries via the Last+IdxLE+Delete sequence. }
-      iSkipTopN := 0;
-      if (bUseSorter = 0) and (p^.iLimit <> 0) then
-      begin
-        if p^.iOffset <> 0 then iLimitTopN := p^.iOffset + 1
-                            else iLimitTopN := p^.iLimit;
-        sqlite3VdbeAddOp2(v, OP_IfNotZero, iLimitTopN,
-                          sqlite3VdbeCurrentAddr(v) + 4);
-        sqlite3VdbeAddOp2(v, OP_Last, iSorterCsr, 0);
-        iSkipTopN := sqlite3VdbeAddOp4Int(v, OP_IdxLE,
-                          iSorterCsr, 0,
-                          regSortBase,
-                          sortNKey);
-        sqlite3VdbeAddOp1(v, OP_Delete, iSorterCsr);
-      end;
-      Inc(pParse^.nMem);
-      regSortRec := pParse^.nMem;
-      sqlite3VdbeAddOp3(v, OP_MakeRecord, regSortBase,
-                        sortNKey + bSeqExtra + nResultCol, regSortRec);
-      if bUseSorter <> 0 then
-        sqlite3VdbeAddOp4Int(v, OP_SorterInsert, iSorterCsr, regSortRec,
-                             regSortBase, nResultCol)
-      else
-        sqlite3VdbeAddOp4Int(v, OP_IdxInsert, iSorterCsr, regSortRec,
-                             regSortBase,
-                             sortNKey + bSeqExtra + nResultCol);
-      if iSkipTopN > 0 then
-      begin
-        { select.c:867..869 — retarget the Top-N IdxLE to labelOBLopt (the
-          ORDER BY LIMIT early-out) when set, else fall through to the next
-          instruction.  This lets a full sorter abandon the rest of an
-          ordered inner scan. }
-        if labelOBLopt <> 0 then
-          sqlite3VdbeChangeP2(v, iSkipTopN, labelOBLopt)
-        else
-          sqlite3VdbeChangeP2(v, iSkipTopN, sqlite3VdbeCurrentAddr(v));
-      end;
-    end
-    else if (bSort <> 0) and (pDest^.eDest = SRT_Mem) then
-    begin
-      { 9.4.divbug.90.007 — pushOntoSorter for SRT_Mem scalar subquery
-        with ORDER BY.  Mirrors the SRT_EphemTab arm above; sort tail
-        below (extended to admit SRT_Mem) re-emits OP_Column from the
-        sorter into pDest^.iSdst on the first sorted row, then the
-        post-tail OP_DecrJumpZero on p^.iLimit short-circuits out of
-        the sort drain after row 1.  Without this, scalar subqueries
-        like `(SELECT x FROM t ORDER BY random() LIMIT 1)` silently
-        dropped the ORDER BY and returned the natural-scan-first row.
-        Port of selectInnerLoop SRT_Mem + sSort arm via pushOntoSorter
-        (select.c:1422..1438 dispatch through select.c:730..870). }
-      regSortBase := pParse^.nMem + 1;
-      Inc(pParse^.nMem, sortNKey + bSeqExtra + nResultCol);
-      for jj := 0 to sortNKey - 1 do
-      begin
-        r1 := sqlite3ExprCodeTarget(pParse,
-                ExprListItems(p^.pOrderBy)[jj].pExpr,
-                regSortBase + jj);
-        if r1 <> regSortBase + jj then
-          sqlite3VdbeAddOp2(v, OP_Copy, r1, regSortBase + jj);
-      end;
-      if bSeqExtra <> 0 then
-      begin
-        regSeq := regSortBase + sortNKey;
-        sqlite3VdbeAddOp2(v, OP_Sequence, iSorterCsr, regSeq);
-      end;
-      for jj := 0 to nResultCol - 1 do
-        sqlite3VdbeAddOp2(v, OP_SCopy, pDest^.iSdst + jj,
-                          regSortBase + sortNKey + bSeqExtra + jj);
-      iSkipTopN := 0;
-      if (bUseSorter = 0) and (p^.iLimit <> 0) then
-      begin
-        if p^.iOffset <> 0 then iLimitTopN := p^.iOffset + 1
-                            else iLimitTopN := p^.iLimit;
-        sqlite3VdbeAddOp2(v, OP_IfNotZero, iLimitTopN,
-                          sqlite3VdbeCurrentAddr(v) + 4);
-        sqlite3VdbeAddOp2(v, OP_Last, iSorterCsr, 0);
-        iSkipTopN := sqlite3VdbeAddOp4Int(v, OP_IdxLE,
-                          iSorterCsr, 0,
-                          regSortBase,
-                          sortNKey);
-        sqlite3VdbeAddOp1(v, OP_Delete, iSorterCsr);
-      end;
-      Inc(pParse^.nMem);
-      regSortRec := pParse^.nMem;
-      sqlite3VdbeAddOp3(v, OP_MakeRecord, regSortBase,
-                        sortNKey + bSeqExtra + nResultCol, regSortRec);
-      if bUseSorter <> 0 then
-        sqlite3VdbeAddOp4Int(v, OP_SorterInsert, iSorterCsr, regSortRec,
-                             regSortBase, nResultCol)
-      else
-        sqlite3VdbeAddOp4Int(v, OP_IdxInsert, iSorterCsr, regSortRec,
-                             regSortBase,
-                             sortNKey + bSeqExtra + nResultCol);
-      if iSkipTopN > 0 then
-      begin
-        { select.c:867..869 — retarget the Top-N IdxLE to labelOBLopt (the
-          ORDER BY LIMIT early-out) when set, else fall through to the next
-          instruction.  This lets a full sorter abandon the rest of an
-          ordered inner scan. }
-        if labelOBLopt <> 0 then
-          sqlite3VdbeChangeP2(v, iSkipTopN, labelOBLopt)
-        else
-          sqlite3VdbeChangeP2(v, iSkipTopN, sqlite3VdbeCurrentAddr(v));
-      end;
-      { selectInnerLoop SRT_Mem + sort (select.c:1427) — `pDest->iSDParm =
-        regResult`.  The result columns were coded into pDest^.iSdst (==
-        regResult here) and re-read into the same registers by the sort
-        tail; point iSDParm at them so the caller (sqlite3CodeSubselect /
-        the outer BeginSubrtn Copy) reads the sorted value rather than the
-        stale NULL it pre-allocated.  Without this, a scalar subquery with
-        both DISTINCT and OFFSET (which forces iSdst<>iSDParm) returned
-        empty — subquery2-7.4. }
-      pDest^.iSDParm := pDest^.iSdst;
-    end
-    else if (bSort <> 0) and (pDest^.eDest = SRT_Set) then
-    begin
-      { pushOntoSorter for SRT_Set (IN (...) RHS) with ORDER BY.  Mirrors
-        the SRT_Mem / SRT_EphemTab arms above.  C selectInnerLoop:1384..1407
-        notes that even though set membership ignores row order, a LIMIT on
-        the subquery makes the ORDER BY significant — so the rows must be
-        sorted and the Top-N cap applied before the surviving rows are
-        IdxInserted into the set cursor by the sort tail below.  Setting
-        pDest^.iSDParm2 := 0 signals that any companion Bloom filter is left
-        unpopulated on this path (select.c:1392).  Without this arm the
-        ORDER BY bail emitted an empty loop body, leaving the IN-set empty
-        so `x IN (SELECT ... ORDER BY ... LIMIT n)` matched nothing
-        (subselect-3.10/4.2/4.3). }
-      regSortBase := pParse^.nMem + 1;
-      Inc(pParse^.nMem, sortNKey + bSeqExtra + nResultCol);
-      for jj := 0 to sortNKey - 1 do
-      begin
-        r1 := sqlite3ExprCodeTarget(pParse,
-                ExprListItems(p^.pOrderBy)[jj].pExpr,
-                regSortBase + jj);
-        if r1 <> regSortBase + jj then
-          sqlite3VdbeAddOp2(v, OP_Copy, r1, regSortBase + jj);
-      end;
-      if bSeqExtra <> 0 then
-      begin
-        regSeq := regSortBase + sortNKey;
-        sqlite3VdbeAddOp2(v, OP_Sequence, iSorterCsr, regSeq);
-      end;
-      for jj := 0 to nResultCol - 1 do
-        sqlite3VdbeAddOp2(v, OP_SCopy, pDest^.iSdst + jj,
-                          regSortBase + sortNKey + bSeqExtra + jj);
-      iSkipTopN := 0;
-      if (bUseSorter = 0) and (p^.iLimit <> 0) then
-      begin
-        if p^.iOffset <> 0 then iLimitTopN := p^.iOffset + 1
-                            else iLimitTopN := p^.iLimit;
-        sqlite3VdbeAddOp2(v, OP_IfNotZero, iLimitTopN,
-                          sqlite3VdbeCurrentAddr(v) + 4);
-        sqlite3VdbeAddOp2(v, OP_Last, iSorterCsr, 0);
-        iSkipTopN := sqlite3VdbeAddOp4Int(v, OP_IdxLE,
-                          iSorterCsr, 0,
-                          regSortBase,
-                          sortNKey);
-        sqlite3VdbeAddOp1(v, OP_Delete, iSorterCsr);
-      end;
-      Inc(pParse^.nMem);
-      regSortRec := pParse^.nMem;
-      sqlite3VdbeAddOp3(v, OP_MakeRecord, regSortBase,
-                        sortNKey + bSeqExtra + nResultCol, regSortRec);
-      if bUseSorter <> 0 then
-        sqlite3VdbeAddOp4Int(v, OP_SorterInsert, iSorterCsr, regSortRec,
-                             regSortBase, nResultCol)
-      else
-        sqlite3VdbeAddOp4Int(v, OP_IdxInsert, iSorterCsr, regSortRec,
-                             regSortBase,
-                             sortNKey + bSeqExtra + nResultCol);
-      if iSkipTopN > 0 then
-      begin
-        { select.c:867..869 — retarget the Top-N IdxLE to labelOBLopt (the
-          ORDER BY LIMIT early-out) when set, else fall through to the next
-          instruction.  This lets a full sorter abandon the rest of an
-          ordered inner scan. }
-        if labelOBLopt <> 0 then
-          sqlite3VdbeChangeP2(v, iSkipTopN, labelOBLopt)
-        else
-          sqlite3VdbeChangeP2(v, iSkipTopN, sqlite3VdbeCurrentAddr(v));
-      end;
-      pDest^.iSDParm2 := 0;
-    end
-    else if (pDest^.eDest = SRT_Output)
-         or ((pDest^.eDest = SRT_Coroutine) and (bSort <> 0)) then
-    begin
-      if bSort <> 0 then
-      begin
-        { pushOntoSorter (select.c:730..870) — minimal slice.
-          OMITREF arm (bSortOmitRef=1): regBase = iSdst - nPrefixReg
-          overlaps the prefix window reserved before iSdst; emit ORDER BY
-          exprs there and MakeRecord(regBase, sortNKey, regOut).  No
-          data section.
-          Non-OMITREF arm: keep the original [orderBy ; resultCols] layout
-          for compatibility with already-passing rows. }
-        if bSortOmitRef <> 0 then
-        begin
-          regSortBase := pDest^.iSdst - nPrefixReg;
-          for jj := 0 to sortNKey - 1 do
-          begin
-            r1 := sqlite3ExprCodeTarget(pParse,
-                    ExprListItems(p^.pOrderBy)[jj].pExpr,
-                    regSortBase + jj);
-            if r1 <> regSortBase + jj then
-              sqlite3VdbeAddOp2(v, OP_Copy, r1, regSortBase + jj);
-          end;
-          Inc(pParse^.nMem);
-          regSortRec := pParse^.nMem;
-          sqlite3VdbeAddOp3(v, OP_MakeRecord, regSortBase,
-                            sortNKey, regSortRec);
-          sqlite3VdbeAddOp4Int(v, OP_SorterInsert, iSorterCsr, regSortRec,
-                               regSortBase, sortNKey);
-        end
-        else
-        begin
-          regSortBase := pParse^.nMem + 1;
-          Inc(pParse^.nMem, sortNKey + bSeqExtra + nResultCol);
-          for jj := 0 to sortNKey - 1 do
-          begin
-            r1 := sqlite3ExprCodeTarget(pParse,
-                    ExprListItems(p^.pOrderBy)[jj].pExpr,
-                    regSortBase + jj);
-            if r1 <> regSortBase + jj then
-              sqlite3VdbeAddOp2(v, OP_Copy, r1, regSortBase + jj);
-          end;
-          { bSeq=1 path (Top-N): emit OP_Sequence between keys and data
-            so duplicate sort-keys remain insertable into the B-tree. }
-          if bSeqExtra <> 0 then
-          begin
-            regSeq := regSortBase + sortNKey;
-            sqlite3VdbeAddOp2(v, OP_Sequence, iSorterCsr, regSeq);
-          end;
-          for jj := 0 to nResultCol - 1 do
-            sqlite3VdbeAddOp2(v, OP_SCopy, pDest^.iSdst + jj,
-                              regSortBase + sortNKey + bSeqExtra + jj);
-          { Top-N gate (select.c pushOntoSorter:832..856).  When LIMIT
-            is set, cap the B-tree at LIMIT+OFFSET entries: when iLimit
-            > 0 there is room (skip the delete); otherwise compare new
-            key against largest (Last+IdxLE) — if new >= largest, jump
-            past IdxInsert; else delete the largest first. }
-          iSkipTopN := 0;
-          if (bUseSorter = 0) and (p^.iLimit <> 0) then
-          begin
-            if p^.iOffset <> 0 then iLimitTopN := p^.iOffset + 1
-                                else iLimitTopN := p^.iLimit;
-            sqlite3VdbeAddOp2(v, OP_IfNotZero, iLimitTopN,
-                              sqlite3VdbeCurrentAddr(v) + 4);
-            sqlite3VdbeAddOp2(v, OP_Last, iSorterCsr, 0);
-            { 9.4.divbug.54 — C pushOntoSorter (select.c:852..853) uses
-              `regBase+nOBSat, nExpr-nOBSat` because the nOBSat>0 arm at
-              select.c:789..831 has already flushed the sorter at every
-              block boundary, leaving only entries that share the first
-              nOBSat key columns.  The Pas port of that block-flush arm
-              is deferred — so feeding `nOBSat>0, nExpr-nOBSat` here lets
-              the Top-N cap compare only the trailing (non-satisfied)
-              keys across block boundaries, which is wrong:  after the
-              first block exhausts the LIMIT+OFFSET budget the second
-              block's trailing-key comparison drops valid rows of the
-              new block (orderby6-1.12..1.14 with `b DESC,a`).  Until
-              the block-flush lands, compare the FULL sort key (which is
-              correct in all cases, only slightly less efficient). }
-            iSkipTopN := sqlite3VdbeAddOp4Int(v, OP_IdxLE,
-                              iSorterCsr, 0,
-                              regSortBase,
-                              sortNKey);
-            sqlite3VdbeAddOp1(v, OP_Delete, iSorterCsr);
-          end;
-          Inc(pParse^.nMem);
-          regSortRec := pParse^.nMem;
-          sqlite3VdbeAddOp3(v, OP_MakeRecord, regSortBase,
-                            sortNKey + bSeqExtra + nResultCol, regSortRec);
-          if bUseSorter <> 0 then
-            sqlite3VdbeAddOp4Int(v, OP_SorterInsert, iSorterCsr, regSortRec,
-                                 regSortBase, nResultCol)
-          else
-            sqlite3VdbeAddOp4Int(v, OP_IdxInsert, iSorterCsr, regSortRec,
-                                 regSortBase,
-                                 sortNKey + bSeqExtra + nResultCol);
-          if iSkipTopN > 0 then
-          begin
-            { select.c:867..869 — retarget to labelOBLopt when set. }
-            if labelOBLopt <> 0 then
-              sqlite3VdbeChangeP2(v, iSkipTopN, labelOBLopt)
-            else
-              sqlite3VdbeChangeP2(v, iSkipTopN, sqlite3VdbeCurrentAddr(v));
-          end;
-        end;
-      end
-      else
-      begin
-        sqlite3VdbeAddOp2(v, OP_ResultRow, pDest^.iSdst, nResultCol);
-        { LIMIT decrement — selectInnerLoop:1522..1525.  Constant-integer
-          LIMIT case only (matched at the gate above); see computeLimitRegisters
-          block earlier in this function. }
-        if (p^.iLimit <> 0) and (not isExists) then
-          sqlite3VdbeAddOp2(v, OP_DecrJumpZero, p^.iLimit, pWInfo^.iBreak);
-      end;
+      sqlite3VdbeAddOp2(v, OP_ResultRow, pDest^.iSdst, nResultCol);
+      if p^.iLimit <> 0 then
+        sqlite3VdbeAddOp2(v, OP_DecrJumpZero, p^.iLimit, pWInfo^.iBreak);
     end
     else if pDest^.eDest = SRT_Mem then
     begin
-      { selectInnerLoop:1422..1438 — scalar subquery disposal.  Result
-        registers were coded directly into iSdst (== iSDParm) above; no
-        further emit is needed here.  sqlite3CodeSubselect always installs
-        LIMIT 1, so the OP_DecrJumpZero below breaks the loop after the
-        first matching row.  Mirrors the "LIMIT clause will jump out of
-        the loop" comment in C. }
-      Assert(pDest^.iSdst = pDest^.iSDParm);
+      EmitScalarRow(nResultCol);
       if p^.iLimit <> 0 then
         sqlite3VdbeAddOp2(v, OP_DecrJumpZero, p^.iLimit, pWInfo^.iBreak);
     end
@@ -41546,74 +39003,10 @@ begin
       if (p^.iLimit <> 0) and (not isExists) then
         sqlite3VdbeAddOp2(v, OP_DecrJumpZero, p^.iLimit, pWInfo^.iBreak);
     end
-    else if (pDest^.eDest = SRT_Table) or (pDest^.eDest = SRT_EphemTab)
-         or (pDest^.eDest = SRT_Fifo) or (pDest^.eDest = SRT_DistFifo) then
-    begin
-      { 6.13(b) piece 1 — selectInnerLoop:1349..1370 SRT_Table /
-        SRT_EphemTab disposal.  Caller has opened a rowid eph cursor at
-        iSDParm; append each result row via NewRowid+MakeRecord+Insert
-        with OPFLAG_APPEND.  The two temp regs (record / rowid) are
-        released to the pool immediately.
-
-        SRT_Table is the destination used by UPDATE...FROM when the target
-        is a virtual table or view (eDest = SRT_Table, iSDParm2 set): C
-        treats it identically to SRT_EphemTab here (select.c:1309 shared
-        case), differing only in the SQLITE_DEBUG OPFLAG_NOCHNG_MAGIC tag.
-
-        SRT_Fifo (recursive-CTE Queue) reuses the same shape; SRT_DistFifo
-        also pre-emits OP_IdxInsert into the iSDParm+1 dedup cursor
-        (selectInnerLoop:1338..1346). }
-      r1 := sqlite3GetTempReg(pParse);
-      r2 := sqlite3GetTempReg(pParse);
-      sqlite3VdbeAddOp3(v, OP_MakeRecord, pDest^.iSdst, nResultCol, r1);
-      if pDest^.eDest = SRT_DistFifo then
-      begin
-        { select.c:1334..1338 — Found short-circuits IdxInsert + NewRowid +
-          Insert when the row is already present in the dedup index. }
-        sqlite3VdbeAddOp4Int(v, OP_Found, pDest^.iSDParm + 1,
-                             sqlite3VdbeCurrentAddr(v) + 4, r1, 0);
-        sqlite3VdbeAddOp4Int(v, OP_IdxInsert, pDest^.iSDParm + 1, r1,
-          pDest^.iSdst, nResultCol);
-      end;
-      sqlite3VdbeAddOp2(v, OP_NewRowid, pDest^.iSDParm, r2);
-      sqlite3VdbeAddOp3(v, OP_Insert, pDest^.iSDParm, r1, r2);
-      sqlite3VdbeChangeP5(v, OPFLAG_APPEND);
-      sqlite3ReleaseTempReg(pParse, r2);
-      sqlite3ReleaseTempReg(pParse, r1);
-    end
-    else if (pDest^.eDest = SRT_Queue) or (pDest^.eDest = SRT_DistQueue) then
-    begin
-      { selectInnerLoop SRT_Queue / SRT_DistQueue arm (select.c:1469..1510).
-        Used by generateWithRecursiveQuery's recursive arm when ORDER BY is
-        present.  Layout in the Queue ephemeral: [ORDER BY keys ; sequence ;
-        payload-record].  See codegen.pas:20146..20179 for the parallel
-        no-FROM path. }
-      Assert(pDest^.pOrderBy <> nil);
-      nKeyNF := pDest^.pOrderBy^.nExpr;
-      r1 := sqlite3GetTempReg(pParse);
-      r2 := sqlite3GetTempRange(pParse, nKeyNF + 2);
-      r3 := r2 + nKeyNF + 1;
-      addrTestNF := 0;
-      if pDest^.eDest = SRT_DistQueue then
-        addrTestNF := sqlite3VdbeAddOp4Int(v, OP_Found, pDest^.iSDParm + 1, 0,
-                                           pDest^.iSdst, nResultCol);
-      sqlite3VdbeAddOp3(v, OP_MakeRecord, pDest^.iSdst, nResultCol, r3);
-      if pDest^.eDest = SRT_DistQueue then
-      begin
-        sqlite3VdbeAddOp2(v, OP_IdxInsert, pDest^.iSDParm + 1, r3);
-        sqlite3VdbeChangeP5(v, OPFLAG_USESEEKRESULT);
-      end;
-      pSOItemsNF := ExprListItems(pDest^.pOrderBy);
-      for iiNF := 0 to nKeyNF - 1 do
-        sqlite3VdbeAddOp2(v, OP_SCopy,
-          pDest^.iSdst + i32(pSOItemsNF[iiNF].u.x.iOrderByCol) - 1, r2 + iiNF);
-      sqlite3VdbeAddOp2(v, OP_Sequence, pDest^.iSDParm, r2 + nKeyNF);
-      sqlite3VdbeAddOp3(v, OP_MakeRecord, r2, nKeyNF + 2, r1);
-      sqlite3VdbeAddOp4Int(v, OP_IdxInsert, pDest^.iSDParm, r1, r2, nKeyNF + 2);
-      if addrTestNF <> 0 then sqlite3VdbeJumpHere(v, addrTestNF);
-      sqlite3ReleaseTempReg(pParse, r1);
-      sqlite3ReleaseTempRange(pParse, r2, nKeyNF + 2);
-    end
+    else if pDest^.eDest in [SRT_Table, SRT_EphemTab, SRT_Fifo, SRT_DistFifo] then
+      EmitTableRow(nResultCol)
+    else if pDest^.eDest in [SRT_Queue, SRT_DistQueue] then
+      EmitOrderedQueueRow(nResultCol)
     else if pDest^.eDest = SRT_Upfrom then
     begin
       { selectInnerLoop:1355..1377 — UPDATE FROM disposal.  iSDParm2 < 0
@@ -41650,21 +39043,7 @@ begin
         record register at runtime (BEFORE-trigger crash). }
     end
     else
-    begin
-      i := sqlite3GetTempReg(pParse);
-      sqlite3VdbeAddOp4(v, OP_MakeRecord, pDest^.iSdst, nResultCol, i,
-        pDest^.zAffSdst, nResultCol);
-      sqlite3VdbeAddOp4Int(v, OP_IdxInsert, pDest^.iSDParm, i,
-        pDest^.iSdst, nResultCol);
-      if pDest^.iSDParm2 <> 0 then begin
-        sqlite3VdbeAddOp4Int(v, OP_FilterAdd, pDest^.iSDParm2, 0,
-          pDest^.iSdst, nResultCol);
-        { select.c:1402 — narrate the Bloom filter populated for this IN-RHS
-          materialisation as a child of the enclosing LIST SUBQUERY node. }
-        sqlite3VdbeExplain(pParse, 0, 'CREATE BLOOM FILTER', []);
-      end;
-      sqlite3ReleaseTempReg(pParse, i);
-    end;
+      EmitSetRow(pParse, pDest, pDest^.iSdst, nResultCol);
 
     { 9.4.divbug.46 — post-disposal LIMIT decrement (select.c:1522..1524):
       `if (pSort==0 && p->iLimit) sqlite3VdbeAddOp2(v, OP_DecrJumpZero,
@@ -41715,166 +39094,8 @@ begin
   {$ENDIF}
   sqlite3WhereEnd(pWInfo);
 
-  { generateSortTail (select.c:1673) — minimal slice for SRT_Output:
-      OpenPseudo iSortTab, regSortOut, nKey+nData
-      SorterSort iSorter -> addrBrk
-      addrLoop: SorterData iSorter, regSortOut, iSortTab
-      for i in 0..nData-1: Column iSortTab, nKey+i, iSdst+i
-      ResultRow iSdst, nData
-      SorterNext iSorter -> addrLoop
-      addrBrk: (no Close — eph cursor freed at Halt) }
   if bSort <> 0 then
-  begin
-    { explainTempTable("ORDER BY") — select.c:8905..8907 (and the analogous
-      USE TEMP B-TREE banner near generateSortTail entry).  Emits the EQP
-      annotation that distinguishes a sorter-driven ORDER BY from one
-      satisfied by an index. }
-    i := sqlite3VdbeCurrentAddr(v);
-    { select.c:1702..1711 — when the planner already satisfies a leading
-      prefix of ORDER BY (nOBSat>0), distinguish single-trailing-key
-      "LAST TERM OF ORDER BY" from multi-trailing-key "LAST N TERMS OF
-      ORDER BY".  Otherwise plain "ORDER BY". }
-    if (nOBSat = 0) or (sortNKey - nOBSat = 1) then
-    begin
-      if nOBSat <> 0 then
-        sqlite3VdbeAddOp4(v, OP_Explain, i, pParse^.addrExplain, 0,
-                          sqlite3MPrintf(pParse^.db,
-                                         'USE TEMP B-TREE FOR %s',
-                                         ['LAST TERM OF ORDER BY']),
-                          P4_DYNAMIC)
-      else
-        sqlite3VdbeAddOp4(v, OP_Explain, i, pParse^.addrExplain, 0,
-                          sqlite3MPrintf(pParse^.db,
-                                         'USE TEMP B-TREE FOR %s',
-                                         ['ORDER BY']),
-                          P4_DYNAMIC);
-    end
-    else
-    begin
-      sqlite3VdbeAddOp4(v, OP_Explain, i, pParse^.addrExplain, 0,
-                        sqlite3MPrintf(pParse^.db,
-                                       'USE TEMP B-TREE FOR LAST %d TERMS OF ORDER BY',
-                                       [sortNKey - nOBSat]),
-                        P4_DYNAMIC);
-    end;
-    if addrSortBrk = 0 then
-      addrSortBrk := sqlite3VdbeMakeLabel(pParse);
-    { generateSortTail (select.c:1734..1737) — for a scalar subquery
-      (SRT_Mem) with an OFFSET, re-initialise the destination register to
-      NULL before draining the sorter.  The inner-loop pushOntoSorter arm
-      already coded the candidate value into pDest^.iSdst while scanning, so
-      without this NULL reset an OFFSET that skips every sorted row would
-      still leave that stale scan value in the result register (the IfPos
-      below jumps over the Column readback).  subquery2-6.5: OFFSET 5 over a
-      one-row table must yield empty, not the row's value. }
-    if (pDest^.eDest = SRT_Mem) and (p^.iOffset <> 0) then
-      sqlite3VdbeAddOp2(v, OP_Null, 0, pDest^.iSdst);
-    if bUseSorter <> 0 then
-    begin
-      Inc(pParse^.nMem); regSortOut := pParse^.nMem;
-      iSortTab := pParse^.nTab; Inc(pParse^.nTab);
-      sqlite3VdbeAddOp3(v, OP_OpenPseudo, iSortTab, regSortOut,
-                        sortNKey + 1 + nResultCol);
-      sqlite3VdbeAddOp2(v, OP_SorterSort, iSorterCsr, addrSortBrk);
-      addrSortLoop := sqlite3VdbeCurrentAddr(v);
-      sqlite3VdbeAddOp3(v, OP_SorterData, iSorterCsr, regSortOut, iSortTab);
-    end
-    else
-    begin
-      { Top-N B-tree tail (select.c generateSortTail:1763..1771).  iSortTab
-        is the B-tree itself; OP_Sort acts like Rewind on the sorted
-        index. }
-      iSortTab := iSorterCsr;
-      sqlite3VdbeAddOp2(v, OP_Sort, iSorterCsr, addrSortBrk);
-      addrSortLoop := sqlite3VdbeCurrentAddr(v);
-    end;
-    { OFFSET skip post-sort — codeOffset (select.c:881..887) inside
-      generateSortTail.  IfPos decrements iOffset and jumps over the
-      ResultRow when the offset has not yet been consumed. }
-    if p^.iOffset > 0 then
-    begin
-      addrSortContinue := sqlite3VdbeMakeLabel(pParse);
-      sqlite3VdbeAddOp3(v, OP_IfPos, p^.iOffset, addrSortContinue, 1);
-      { generateSortTail (select.c:1768..1770) — in Top-N B-tree mode the
-        sorter was capped at LIMIT+OFFSET entries during insert, so the
-        OFFSET skip above leaves exactly the LIMIT rows; decrement the LIMIT
-        counter once per surviving OFFSET boundary so it stays consistent
-        with the cap.  Emitted only in the non-sorter (OP_Sort) path, after
-        codeOffset, exactly as C does. }
-      if bUseSorter = 0 then
-        sqlite3VdbeAddOp2(v, OP_AddImm, p^.iLimit, -1);
-    end
-    else
-      addrSortContinue := 0;
-    { OMITREF readback (select.c:1722..1737) — when bSortOmitRef=1, every
-      result column was tagged with iOrderByCol > 0, meaning it lives in
-      the sorter KEY area at index (iOrderByCol-1).  Read from there
-      instead of from the data area at sortNKey + bSeqExtra + i. }
-    if bSortOmitRef <> 0 then
-    begin
-      pELItm := items;
-      for i := 0 to nResultCol - 1 do
-        sqlite3VdbeAddOp3(v, OP_Column, iSortTab,
-                          i32(pELItm[i].u.x.iOrderByCol) - 1,
-                          pDest^.iSdst + i);
-    end
-    else
-      for i := 0 to nResultCol - 1 do
-        sqlite3VdbeAddOp3(v, OP_Column, iSortTab,
-                          sortNKey + bSeqExtra + i,
-                          pDest^.iSdst + i);
-    if pDest^.eDest = SRT_EphemTab then
-    begin
-      r1 := sqlite3GetTempReg(pParse);
-      r2 := sqlite3GetTempReg(pParse);
-      sqlite3VdbeAddOp3(v, OP_MakeRecord, pDest^.iSdst, nResultCol, r1);
-      sqlite3VdbeAddOp2(v, OP_NewRowid, pDest^.iSDParm, r2);
-      sqlite3VdbeAddOp3(v, OP_Insert, pDest^.iSDParm, r1, r2);
-      sqlite3VdbeChangeP5(v, OPFLAG_APPEND);
-      sqlite3ReleaseTempReg(pParse, r2);
-      sqlite3ReleaseTempReg(pParse, r1);
-    end
-    else if pDest^.eDest = SRT_Coroutine then
-      sqlite3VdbeAddOp1(v, OP_Yield, pDest^.iSDParm)
-    else if pDest^.eDest = SRT_Set then
-    begin
-      { generateSortTail SRT_Set (select.c:1837..1842) — read-back columns
-        are now in pDest^.iSdst; build a record with the per-column affinity
-        string and IdxInsert it into the set cursor (iSDParm).  This is the
-        sorted/Top-N counterpart of the non-sort SRT_Set disposal arm. }
-      r1 := sqlite3GetTempReg(pParse);
-      sqlite3VdbeAddOp4(v, OP_MakeRecord, pDest^.iSdst, nResultCol, r1,
-                        pDest^.zAffSdst, nResultCol);
-      sqlite3VdbeAddOp4Int(v, OP_IdxInsert, pDest^.iSDParm, r1,
-                           pDest^.iSdst, nResultCol);
-      sqlite3ReleaseTempReg(pParse, r1);
-    end
-    else if pDest^.eDest = SRT_Mem then
-    begin
-      { 9.4.divbug.90.007 — SRT_Mem sort tail.  Result registers were
-        already populated into pDest^.iSdst by the Column-emit loop
-        immediately above; no further opcode is required to land the
-        first sorted row.  The post-tail OP_DecrJumpZero (always emitted
-        for SRT_Mem inner-loop since p^.iLimit is forced to 1 by
-        sqlite3CodeSubselect) breaks the SorterNext loop after row 1. }
-    end
-    else
-      sqlite3VdbeAddOp2(v, OP_ResultRow, pDest^.iSdst, nResultCol);
-    { LIMIT decrement after each emitted row (post-sort).  Sorter mode
-      only — in Top-N B-tree mode (bUseSorter=0) the cap was enforced
-      during insert via the IfNotZero/IdxLE/Delete gate, and the C
-      generateSortTail B-tree arm omits DecrJumpZero entirely
-      (select.c:1860..1890). }
-    if (p^.iLimit <> 0) and (not isExists) and (bUseSorter <> 0) then
-      sqlite3VdbeAddOp2(v, OP_DecrJumpZero, p^.iLimit, addrSortBrk);
-    if addrSortContinue <> 0 then
-      sqlite3VdbeResolveLabel(v, addrSortContinue);
-    if bUseSorter <> 0 then
-      sqlite3VdbeAddOp2(v, OP_SorterNext, iSorterCsr, addrSortLoop)
-    else
-      sqlite3VdbeAddOp2(v, OP_Next, iSorterCsr, addrSortLoop);
-    sqlite3VdbeResolveLabel(v, addrSortBrk);
-  end;
+    generateSortTail;
 
   { explainTempTable("DISTINCT") — select.c:8905..8907.  Emitted after
     sqlite3WhereEnd so the EQP entry sits between OP_Next and OP_Halt,
@@ -41882,7 +39103,7 @@ begin
   if iTabTnct >= 0 then
   begin
     i := sqlite3VdbeCurrentAddr(v);
-    sqlite3VdbeAddOp4(v, OP_Explain, i, 0, 0,
+    sqlite3VdbeAddOp4(v, OP_Explain, i, pParse^.addrExplain, 0,
                       sqlite3MPrintf(pParse^.db,
                                      'USE TEMP B-TREE FOR %s',
                                      ['DISTINCT']),
@@ -41917,7 +39138,7 @@ end;
 
 { sqlite3DeleteColumnNames — port of build.c:760.  Free Table.aCol[] plus
   any per-column zCnName allocations.  For ordinary tables, also free the
-  pDfltList (DEFAULT-expression list); when not in a tear-down sweep
+  pDfltList (DEFAULT-expression list); outside a schema memory measurement
   (db^.pnBytesFreed=nil), zero out aCol/nCol/pDfltList so the Table object
   remains in a consistent state. }
 procedure sqlite3DeleteColumnNames(db: PTsqlite3; pTable: PTable2);
@@ -41958,15 +39179,20 @@ var
   pIdxSchema: passqlite3util.PSchema;
 begin
   if pTab = nil then Exit;
-  Dec(pTab^.nTabRef);
-  if pTab^.nTabRef > 0 then Exit;
+  { build.c:861 — SCHEMA_USED counts even shared tables without
+    releasing a reference or removing their indexes from the schema. }
+  if db^.pnBytesFreed = nil then begin
+    Dec(pTab^.nTabRef);
+    if pTab^.nTabRef > 0 then Exit;
+  end;
 
   { Walk the index list and free each, unlinking from idxHash for
     non-virtual tables (mirrors build.c:817..830). }
   pIndex := pTab^.pIndex;
   while pIndex <> nil do begin
     pNext := pIndex^.pNext;
-    if (pTab^.eTabType <> TABTYP_VTAB) and (pIndex^.zName <> nil) then begin
+    if (db^.pnBytesFreed = nil) and (pTab^.eTabType <> TABTYP_VTAB)
+       and (pIndex^.zName <> nil) then begin
       pIdxSchema := passqlite3util.PSchema(pIndex^.pSchema);
       { Only unlink when the live idxHash entry actually points to *this*
         pIndex.  Mirrors the spirit of build.c:828
@@ -42715,10 +39941,11 @@ begin
   end;
 end;
 
-{ sqlite3DeleteTrigger — free a single Trigger object }
+{ trigger.c:640 — the transient RETURNING trigger is embedded in a
+  Returning object and owned by sqlite3DeleteReturning. }
 procedure sqlite3DeleteTrigger(db: PTsqlite3; pTrg: PTrigger);
 begin
-  if pTrg = nil then Exit;
+  if (pTrg = nil) or (pTrg^.bReturning <> 0) then Exit;
   sqlite3DeleteTriggerStep(db, pTrg^.step_list);
   sqlite3DbFree(db, pTrg^.zName);
   sqlite3DbFree(db, pTrg^.table);
@@ -47105,25 +44332,11 @@ begin
   end;
 end;
 
-{ sqlite3Insert — port of insert.c:894 (structural skeleton).
-
-  This step (Phase 6.9-bis step 11c) lays down the C-shaped prologue of
-  sqlite3Insert: every early-out check, the SrcListLookup -> AuthCheck ->
-  IsReadOnly -> GetVdbe -> CountChanges -> BeginWriteOperation chain, plus
-  register allocation for the rowid + per-column data block.  The actual
-  VALUES emission loop and OP_NewRowid / OP_MakeRecord / OP_Insert tail
-  remain TODOs because they require sqlite3ExprCode (still unported — see
-  codegen:7618).  A literal-only stub of sqlite3ExprCode is the next sub-step
-  (11d) and will be the actual DIVERGE-flipper in TestExplainParity.
-
-  Restricted to the simplest path per the step plan: single-row VALUES, no
-  IDLIST (pColumn=nil), no triggers, no view, no UPSERT, no XFER opt, no
-  vtab DML.  Branches outside that envelope route directly to insert_cleanup
-  with an explicit TODO marker. }
+{ sqlite3Insert — port of insert.c:894. }
 procedure sqlite3Insert(pParse: PParse; pTabList: PSrcList; pSelect: PSelect;
   pColumn: PIdList; onError: i32; pUpsert: PUpsert);
 label
-  insert_cleanup, insert_end, generic_coro_done;
+  insert_cleanup, insert_end;
 var
   db:             PTsqlite3;
   pTab:           PTable2;
@@ -47150,19 +44363,10 @@ var
   iIdxCur:        i32;
   pIdx:           PIndex2;
   bMayReplace:    Boolean;
-  ipkColumnPresent: Boolean;
-  pkChng:         u8;
-  appendBias:     i32;
+  appendFlag:     u8;
   addrIpkNotNull: i32;
   pListItems:     PExprListItem;
   pIdItems:       PIdListItem;
-  pRowsList:      array of PExprList;
-  nRows:          i32;
-  iRow:           i32;
-  pCurRow:        PExprList;
-  pTmp:           PSelect;
-  isMulti:        Boolean;
-  rowsOk:         Boolean;
   endOfLoop:      i32;
   regCols:        i32;
   addrIpkBefore:  i32;
@@ -47177,13 +44381,10 @@ var
   addrCont:       i32;
   pSubqCoro:      PSubquery;
   pCoroItem:      PSrcItem;
-  ipkInSelect:    Boolean;
   k:              i32;
   pNx:            PUpsert;
   ipkColumn:      i32;
   pTabItem0:      PSrcItem;
-  needsGenericCoro: Boolean;
-  srcWasSelect:   Boolean;
   addrTopCoro:    i32;
   rcSel:          i32;
   destCoro:       TSelectDest;
@@ -47214,9 +44415,7 @@ begin
   v             := nil;
   bIdListInOrder := 0;
   ipkColumn     := -1;
-  pRowsList     := nil;
-  nRows         := 1;
-  isMulti       := False;
+  appendFlag    := 0;
   isVirtual     := False;
   pVTab         := nil;
   p5Conflict    := 0;
@@ -47227,9 +44426,7 @@ begin
   addrCont      := 0;
   pSubqCoro     := nil;
   pCoroItem     := nil;
-  ipkInSelect   := False;
   useTempTable  := False;
-  srcWasSelect  := False;
   srcTab        := -1;
 
   db := pParse^.db;
@@ -47240,53 +44437,13 @@ begin
     DropIndex / DropTable / CreateIndex idiom and free-and-exit early. }
   if db^.eOpenState <> $76 then goto insert_cleanup;
 
-  { If pSelect is just a single-row VALUES list, capture pEList as pList and
-    discard the wrapping Select.  Phase 10.1.bug.32: also catch the bare
-    no-FROM single-row SELECT shape (`INSERT INTO t SELECT <exprs>` with no
-    FROM / WHERE / GROUP / ORDER / LIMIT / window) — semantically a
-    single-row VALUES, and the rest of sqlite3Insert handles it via pList. }
-  { with1-27.1 / cte-in-insert-source — if pSelect carries a WITH clause,
-    do NOT strip the wrapping Select to feed only pEList through the
-    expression-row path: that drops the CTE on the floor (sqlite3WithPush
-    is only invoked from selectExpander, never reached by the pList drain),
-    so any bare table reference inside a SELECT-list scalar subquery
-    resolves to a schema table instead of the shadowing CTE.  Keep pSelect
-    wrapped and let the generic SRT_Coroutine arm below run, which calls
-    sqlite3Select → selectExpander → sqlite3WithPush(pSelect->pWith). }
+  { insert.c:949..958. A single VALUES tuple supplies expressions
+    directly, discarding any WITH attached to the tuple. Even a SELECT
+    with no FROM must evaluate its results once in SELECT order. }
   if (pSelect <> nil)
-     and (pSelect^.pWith = nil)
      and ((pSelect^.selFlags and SF_Values) <> 0)
      and (pSelect^.pPrior = nil) then
   begin
-    pList := pSelect^.pEList;
-    pSelect^.pEList := nil;
-    sqlite3SelectDelete(db, pSelect);
-    pSelect := nil;
-  end
-  else if (pSelect <> nil)
-     and (pSelect^.pWith = nil)
-     and (pSelect^.pPrior = nil)
-     and ((pSelect^.pSrc = nil) or (pSelect^.pSrc^.nSrc = 0))
-     and (pSelect^.pWhere = nil)
-     and (pSelect^.pGroupBy = nil)
-     and (pSelect^.pHaving = nil)
-     and (pSelect^.pOrderBy = nil)
-     and (pSelect^.pLimit = nil)
-     and (pSelect^.pWin = nil)
-     { SF_Aggregate is set later, during SELECT preparation. Keep the
-       SELECT wrapper so aggregates get their own accumulator and final
-       value in the coroutine (insert.c:953,1139..1156). }
-     and (not selectListHasAggregate(pParse, pSelect)) then
-  begin
-    { This bare no-FROM SELECT strip is a port-local optimization with no C
-      equivalent (C keeps pSelect non-null for `INSERT...SELECT <exprs>`).
-      Remember the source was genuinely a SELECT so the multi-write/FK
-      semantics below match C: sqlite3BeginWriteOperation must still pass
-      setStatement=1, which makes the parent-side sqlite3FkCheck loop run
-      sqlite3FkLocateIndex (raising "foreign key mismatch" for a malformed
-      FK) instead of taking the immediate-single-row-insert continue at
-      fkey.c:1028..1035. }
-    srcWasSelect := True;
     pList := pSelect^.pEList;
     pSelect^.pEList := nil;
     sqlite3SelectDelete(db, pSelect);
@@ -47344,13 +44501,8 @@ begin
   v := sqlite3GetVdbe(pParse);
   if v = nil then goto insert_cleanup;
   if pParse^.nested = 0 then sqlite3VdbeCountChanges(v);
-  { insert.c:1018 — sqlite3BeginWriteOperation(pParse, pSelect||pTrigger, iDb).
-    In C `INSERT...SELECT <exprs>` keeps pSelect non-null here, so a SELECT
-    source always sets isMultiWrite.  This port may have already stripped a
-    bare no-FROM SELECT into pList (srcWasSelect) — OR that in so the
-    statement is still flagged multi-write, matching C. }
   sqlite3BeginWriteOperation(pParse,
-    i32(ord((pSelect <> nil) or srcWasSelect or (pTrg <> nil))), iDb);
+    i32(ord((pSelect <> nil) or (pTrg <> nil))), iDb);
 
   { xferOptimization — insert.c:1030..1038.  Take the transfer fast path
     for `INSERT INTO t1 SELECT * FROM t2;`.  When it returns 1 the
@@ -47425,6 +44577,12 @@ begin
           ipkColumn := i;
           { assert( withoutRowid = 0 ) }
         end;
+        if (pTab^.aCol[j].colFlags and COLFLAG_GENERATED) <> 0 then
+        begin
+          sqlite3ErrorMsgArgs(pParse, 'cannot INSERT into generated column "%s"',
+            [pTab^.aCol[j].zCnName]);
+          goto insert_cleanup;
+        end;
       end
       else if (sqlite3IsRowid(pIdItems[i].zName) <> 0) and (withoutRowid = 0) then
       begin
@@ -47442,118 +44600,32 @@ begin
     end;
   end;
 
-  { Compound-SELECT-of-constants chain detection (Phase 6.8.6 narrowed scope).
-    Multi-row VALUES is now produced via sqlite3MultiValues' viaCoroutine
-    arm (caught above by useCoroutine), so the SF_Values fallback chain
-    no longer reaches here.  This block survives only to handle the
-    `INSERT INTO t SELECT a UNION ALL SELECT b ...` shape — every leaf
-    has empty FROM and is linked through pPrior with op=TK_ALL.  Phase
-    10.1.bug.33: the non-TK_ALL case (UNION / EXCEPT / INTERSECT compound)
-    now falls through to the generic SRT_Coroutine emission below.
-    Single-row VALUES is captured into pList above; pSelect is nil here. }
-  needsGenericCoro := False;
-  if (pSelect <> nil) and (not useCoroutine) then
-  begin
-    rowsOk := True;
-    nRows := 0;
-    pTmp := pSelect;
-    while pTmp <> nil do
-    begin
-      if (pTmp^.pSrc = nil) or (pTmp^.pSrc^.nSrc <> 0) then
-        begin rowsOk := False; Break; end;
-      if (pTmp^.pPrior <> nil) and (pTmp^.op <> TK_ALL) then
-        begin rowsOk := False; Break; end;
-      { insert2-6.1 — a compound carrying an explicit ORDER BY (or
-        LIMIT/OFFSET) must NOT be flattened into a multi-row VALUES insert:
-        that drain emits each leaf's row straight into the INSERT in chain
-        order, dropping the sort.  C has no such fast path — every non-VALUES
-        SELECT source runs through the generic SRT_Coroutine arm
-        (insert.c:1139..1156 → sqlite3Select → multiSelectByMerge), which
-        accumulates rows into the ORDER BY sorter and drains them sorted to
-        the coroutine.  Reject the rows-chain so we fall through to that arm. }
-      { Each UNION ALL arm must emit exactly one unfiltered scalar row
-        before we can treat its result list as a VALUES row. }
-      if (pTmp^.pOrderBy <> nil) or (pTmp^.pLimit <> nil)
-         or (pTmp^.pWhere <> nil) or (pTmp^.pGroupBy <> nil)
-         or (pTmp^.pHaving <> nil)
-         or selectListHasAggregate(pParse, pTmp) then
-        begin rowsOk := False; Break; end;
-      Inc(nRows);
-      pTmp := pTmp^.pPrior;
-    end;
-    if (not rowsOk) or (nRows < 2) then
-    begin
-      { Generic SELECT-as-source path — port of insert.c:1108..1153
-        (the non-viaCoroutine arm).  Emit OP_InitCoroutine, drive
-        sqlite3Select with SRT_Coroutine, then OP_EndCoroutine + jump
-        back-patch.  After this, useCoroutine=True so the existing
-        consumer path (Yield loop / SCopy / NewRowid / Insert) handles
-        it.  Constraints relative to C: readsTable / useTempTable not
-        ported — self-referential `INSERT INTO t SELECT … FROM t` may
-        misbehave (separate work item). }
-      Inc(pParse^.nMem);
-      regYield := pParse^.nMem;
-      addrTopCoro := sqlite3VdbeCurrentAddr(v) + 1;
-      sqlite3VdbeAddOp3(v, OP_InitCoroutine, regYield, 0, addrTopCoro);
-      sqlite3SelectDestInit(@destCoro, SRT_Coroutine, regYield);
-      if bIdListInOrder <> 0 then destCoro.iSdst := regData
-      else destCoro.iSdst := 0;
-      destCoro.nSdst := i32(pTab^.nCol);
-      rcSel := sqlite3Select(pParse, pSelect, @destCoro);
-      if (rcSel <> 0) or (pParse^.nErr <> 0) then goto insert_cleanup;
-      regFromSelect := destCoro.iSdst;
-      sqlite3VdbeEndCoroutine(v, regYield);
-      sqlite3VdbeJumpHere(v, addrTopCoro - 1);
-      Assert(pSelect^.pEList <> nil);
-      nColumn := pSelect^.pEList^.nExpr;
-      useCoroutine := True;
-      needsGenericCoro := True;
-      goto generic_coro_done;
-    end;
-    SetLength(pRowsList, nRows);
-    pTmp := pSelect;
-    iRow := nRows - 1;
-    while pTmp <> nil do
-    begin
-      pRowsList[iRow] := pTmp^.pEList;
-      Dec(iRow);
-      pTmp := pTmp^.pPrior;
-    end;
-    for iRow := 1 to nRows - 1 do
-    begin
-      if (pRowsList[iRow] = nil)
-         or (pRowsList[0] = nil)
-         or (pRowsList[iRow]^.nExpr <> pRowsList[0]^.nExpr) then
-      begin
-        sqlite3ErrorMsg(pParse,
-          PAnsiChar('all VALUES must have the same number of terms'));
-        goto insert_cleanup;
-      end;
-    end;
-    isMulti := True;
-  end;
-
-generic_coro_done:
-  { Single-row VALUES productive emission (Phase 6.9-bis step 11e).
-    Hand-rolled inline of the schema-row INSERT path used by sqlite3NestedParse
-    (CREATE INDEX / DROP INDEX / DROP TABLE / sqlite_statN cleanup).  Mirrors
-    the C reference's "no triggers, no IDLIST, no view, no UPSERT, HasRowid"
-    shape — emits the four-op OpenWrite / column-eval / NewRowid /
-    MakeRecord / Insert sequence directly.  sqlite3GenerateConstraintChecks
-    (6.8.2) and sqlite3CompleteInsertion (6.8.3) are now real bodies; the
-    productive sqlite3Insert cascade routes through them via 6.8.6. }
-  { pList = nil  ⇔  INSERT … DEFAULT VALUES (insert.c:1213..1215). }
-  if useCoroutine and (pSubqCoro <> nil) then
+  { insert.c:1110..1156. Multi-row VALUES may already have a coroutine.
+    Use the ordinary SELECT coroutine for all other SELECT sources,
+    including UNION ALL of constant rows. }
+  if useCoroutine then
     nColumn := pSubqCoro^.pSelect^.pEList^.nExpr
-  else if useCoroutine then
-    { needsGenericCoro path — nColumn already set above. }
-    nColumn := nColumn
-  else if isMulti then
-    nColumn := pRowsList[0]^.nExpr
+  else if pSelect <> nil then
+  begin
+    Inc(pParse^.nMem);
+    regYield := pParse^.nMem;
+    addrTopCoro := sqlite3VdbeCurrentAddr(v) + 1;
+    sqlite3VdbeAddOp3(v, OP_InitCoroutine, regYield, 0, addrTopCoro);
+    sqlite3SelectDestInit(@destCoro, SRT_Coroutine, regYield);
+    if bIdListInOrder <> 0 then destCoro.iSdst := regData
+    else destCoro.iSdst := 0;
+    destCoro.nSdst := i32(pTab^.nCol);
+    rcSel := sqlite3Select(pParse, pSelect, @destCoro);
+    if (rcSel <> 0) or (pParse^.nErr <> 0) then goto insert_cleanup;
+    regFromSelect := destCoro.iSdst;
+    sqlite3VdbeEndCoroutine(v, regYield);
+    sqlite3VdbeJumpHere(v, addrTopCoro - 1);
+    Assert(pSelect^.pEList <> nil);
+    nColumn := pSelect^.pEList^.nExpr;
+    useCoroutine := True;
+  end
   else if pList <> nil then
-    nColumn := pList^.nExpr
-  else
-    nColumn := 0;
+    nColumn := pList^.nExpr;
 
   { useTempTable decision + template-4 drain loop — port of insert.c:1158..1198.
     A temp table must be used if the table being updated is also one of the
@@ -47598,43 +44670,17 @@ generic_coro_done:
     if sqlite3ResolveExprListNames(@sNC, pList) <> 0 then
       goto insert_cleanup;
   end;
-  if isMulti then
-  begin
-    FillChar(sNC, SizeOf(sNC), 0);
-    sNC.pParse := pParse;
-    for i := 0 to High(pRowsList) do
-      if (pRowsList[i] <> nil)
-         and (sqlite3ResolveExprListNames(@sNC, pRowsList[i]) <> 0) then
-        goto insert_cleanup;
-  end;
 
-  { IDLIST resolution — port of insert.c:1077..1108.  Build aTabColMap so
-    aTabColMap[i] = (1-based) index into pColumn for table column i, or 0
-    if column i is not named in the IDLIST (default value path).  IPK alias
-    and generated-column arms are deferred until the IPK INSERT path lands. }
-  { No-IDLIST count mismatch — port of insert.c:1222..1254.
-
-    Two arms run before the count check:
-      (a) insert.c:1224..1235 — if the table has an INTEGER PRIMARY KEY *and*
-          generated columns precede it, ipkColumn drops one slot for each so
-          that the positional VALUES list (which skips generated cols) still
-          aligns the rowid term to the right index.
-      (b) insert.c:1241..1248 — tally NOINSERT (= GENERATED | HIDDEN) columns
-          into nHidden so the expected count nCol-nHidden ignores cols the
-          user can't supply.  Without this gencol1-2.1.150
-          (INSERT INTO t1 VALUES(a,b,c) on a 3-real + 3-generated table)
-          spuriously errored "table t1 has 6 columns but 3 values were
-          supplied". }
+  { insert.c:1218..1254. For positional input, convert the declared
+    INTEGER PRIMARY KEY index to its position in the source row. }
   if (pColumn = nil) and (nColumn > 0) then
   begin
-    { Port of insert.c:1241..1254 — tally NOINSERT (= GENERATED | HIDDEN)
-      columns into nHidden so the expected count nCol-nHidden ignores cols
-      the user cannot supply.  Without this, gencol1-2.1.150 (3-real +
-      3-generated table) spuriously errored "table t1 has 6 columns but
-      3 values were supplied".  ipkColumn is left untouched; the row-
-      emission loop below recomputes nHidden in storage order and downstream
-      ipkColumnPresent logic relies on ipkColumn = -1 for the no-IDLIST
-      path. }
+    ipkColumn := i32(pTab^.iPKey);
+    if (ipkColumn >= 0) and ((pTab^.tabFlags and TF_HasGenerated) <> 0) then
+      for i := ipkColumn - 1 downto 0 do
+        if (pTab^.aCol[i].colFlags and COLFLAG_GENERATED) <> 0 then
+          Dec(ipkColumn);
+
     nHidden := 0;
     if (pTab^.tabFlags and (TF_HasGenerated or TF_HasHidden)) <> 0 then
     begin
@@ -47677,36 +44723,10 @@ generic_coro_done:
     else regIns := regRowid;
   end;
 
-  { Allocate aRegIdx[nIdx + 1] (Phase 6.8.6 — replaces the inline four-op
-    shortcut so non-IPK indexes get populated by sqlite3CompleteInsertion).
-    aRegIdx[i] for i in 0..nIdx-1 := first reg of per-index key block;
-    aRegIdx[nIdx] := the table-record register OP_MakeRecord writes.
-    Layout matches sqlite3Update's update.c:566..595 pattern. }
-  nIdx := 0;
-  pIdx := pTab^.pIndex;
-  while pIdx <> nil do begin
-    Inc(nIdx);
-    pIdx := pIdx^.pNext;
-  end;
-  aRegIdx := Pi32(sqlite3DbMallocZero(db,
-                  u64(SizeOf(i32)) * u64(nIdx + 1)));
-  if (aRegIdx = nil) and (nIdx + 1 > 0) then goto insert_cleanup;
-  i := 0;
-  pIdx := pTab^.pIndex;
-  while pIdx <> nil do begin
-    Inc(pParse^.nMem);
-    (aRegIdx + i)^ := pParse^.nMem;
-    pParse^.nMem := pParse^.nMem + i32(pIdx^.nColumn);
-    Inc(i);
-    pIdx := pIdx^.pNext;
-  end;
-  Inc(pParse^.nMem);
-  (aRegIdx + nIdx)^ := pParse^.nMem;
-
   { ExplainQueryPlan SCAN announcement — insert.c:1133 (ExplainQueryPlan
     "SCAN %S").  C emits this before OpenWrite so the EQP marker leads the
     consumer block.  Only the viaCoroutine arm (pSubqCoro <> nil) narrates
-    here; the generic SRT_Coroutine arm (needsGenericCoro) gets its own EQP
+    here; the generic SRT_Coroutine arm gets its own EQP
     node from sqlite3Select, so it must not also emit here.  printf.c:998
     renders "%S" of the SF_MultiValue subquery SrcItem as "<u1.nRow>-ROW
     VALUES CLAUSE"; we inline that text (sqlite3MPrintf does not set
@@ -47725,9 +44745,26 @@ generic_coro_done:
 
   iDataCur := 0;
   iIdxCur  := 0;
-  if not (isView <> 0) then
-    sqlite3OpenTableAndIndices(pParse, pTab, OP_OpenWrite, 0, -1,
-                               nil, @iDataCur, @iIdxCur);
+  { insert.c:1273..1287. Only a non-view needs index keys and a table
+    record. Use the count returned when opening the write cursors. }
+  if isView = 0 then
+  begin
+    nIdx := sqlite3OpenTableAndIndices(pParse, pTab, OP_OpenWrite, 0, -1,
+                                      nil, @iDataCur, @iIdxCur);
+    aRegIdx := Pi32(sqlite3DbMallocRawNN(db, u64(SizeOf(i32)) * u64(nIdx + 2)));
+    if aRegIdx = nil then goto insert_cleanup;
+    pIdx := pTab^.pIndex;
+    for i := 0 to nIdx - 1 do
+    begin
+      Assert(pIdx <> nil);
+      Inc(pParse^.nMem);
+      aRegIdx[i] := pParse^.nMem;
+      Inc(pParse^.nMem, pIdx^.nColumn);
+      pIdx := pIdx^.pNext;
+    end;
+    Inc(pParse^.nMem);
+    aRegIdx[nIdx] := pParse^.nMem;
+  end;
 
   { UPSERT setup — port of insert.c:1289..1316.  Must run after
     OpenTableAndIndices so iDataCur/iIdxCur are populated. }
@@ -47762,108 +44799,27 @@ generic_coro_done:
     until pNx = nil;
   end;
 
-  { Evaluate column values into regData..regData+nCol-1, iterating in table
-    storage order.  Three sub-cases per column:
-      * pColumn != nil  → consult aTabColMap; named columns get pList[k],
-                           unnamed ones get the column default (NULL stub).
-      * pList   = nil   → DEFAULT VALUES — every column gets its default.
-      * else            → positional VALUES — pList[i] is the value for
-                           table column i (parser-validated count match).
-    The DEFAULT/missing-column arms factor through sqlite3ExprCodeRunJustOnce
-    when PARSEFLAG_OkConstFactor is on, mirroring insert.c:1413..1418's
-    sqlite3ExprCodeFactorable.  sqlite3ColumnExpr returns the bound DEFAULT /
-    AS expression for the column (or nil for columns without one — those
-    fall through to OP_Null via the constant-factor short-circuit). }
-  { viaCoroutine bytecode-loop framing — port of insert.c:1343..1351.
-    Emit ReleaseRegisters over the destination block, OP_Yield(regYield)
-    as the loop top, and (if IPK column present) pre-load regRowid from
-    the coroutine's IPK slot — the rowid arm then skips the SCopy.
-    Yield drops to addrInsTop+1 on coroutine exhaustion (loop exit). }
+  { insert.c:1321..1352. For a direct coroutine, save the supplied rowid
+    before OP_SoftNull can overwrite its slot. A materialized source can
+    be read separately by the BEFORE trigger and the insertion. }
   if useTempTable then
   begin
-    { Template-4 main loop top — port of insert.c:1322..1333.
-      Rewind srcTab; loop body reads each row via OP_Column srcTab.
-      Per C insert.c:1505..1509, the IPK pre-load only fires when
-      ipkColumn >= 0 (i.e. the IPK is positionally present in the
-      coroutine output / IDLIST), and it reads srcTab column ipkColumn
-      (the IDLIST index of the IPK term), NOT pTab^.iPKey.  divbug.87.034:
-      reading column iPKey unconditionally treated the IDLIST's first
-      value (e.g. b=987) as the rowid when IDLIST didn't name the IPK,
-      surfacing as "UNIQUE constraint failed". }
-    nRows := 1;
     addrInsTop := sqlite3VdbeAddOp1(v, OP_Rewind, srcTab);
     addrCont   := sqlite3VdbeCurrentAddr(v);
-    ipkInSelect := False;
-    if (pColumn = nil) and (pTab^.iPKey >= 0) then
-    begin
-      { No-IDLIST positional path — IPK appears at storage position iPKey
-        in srcTab.  C insert.c:1505..1509 reads it via the same OP_Column. }
-      sqlite3VdbeAddOp3(v, OP_Column, srcTab, i32(pTab^.iPKey), regRowid);
-      ipkInSelect := True;
-    end
-    else if ipkColumn >= 0 then
-    begin
-      { IDLIST names the IPK (or rowid alias) at index ipkColumn. }
-      sqlite3VdbeAddOp3(v, OP_Column, srcTab, ipkColumn, regRowid);
-      ipkInSelect := True;
-    end;
   end
   else if useCoroutine then
   begin
-    nRows := 1;
     sqlite3VdbeReleaseRegisters(pParse, regData, i32(pTab^.nCol), 0, 0);
     addrInsTop := sqlite3VdbeAddOp1(v, OP_Yield, regYield);
     addrCont   := addrInsTop;
-    if pTab^.iPKey >= 0 then
-    begin
-      ipkInSelect := False;
-      if pColumn <> nil then
-      begin
-        k := (aTabColMap + i32(pTab^.iPKey))^;
-        if k <> 0 then
-        begin
-          sqlite3VdbeAddOp2(v, OP_Copy,
-            regFromSelect + (k - 1), regRowid);
-          ipkInSelect := True;
-        end;
-      end
-      else
-      begin
-        sqlite3VdbeAddOp2(v, OP_Copy,
-          regFromSelect + i32(pTab^.iPKey), regRowid);
-        ipkInSelect := True;
-      end;
-    end
-    else if ipkColumn >= 0 then
-    begin
-      { Rowid-alias IDLIST term, no declared IPK — C insert.c:1346..1350.
-        The coroutine streams IDLIST values into regFromSelect in order,
-        so the rowid term lives at regFromSelect + ipkColumn. }
-      sqlite3VdbeAddOp2(v, OP_Copy,
-        regFromSelect + ipkColumn, regRowid);
-      ipkInSelect := True;
-    end;
+    if ipkColumn >= 0 then
+      sqlite3VdbeAddOp2(v, OP_Copy, regFromSelect + ipkColumn, regRowid);
   end;
 
-  { Per-row emission loop.  For single-row / DEFAULT VALUES this runs once
-    with pCurRow = pList.  For compound-SELECT-of-constants (isMulti) this
-    loops over pRowsList[0..nRows-1].  For viaCoroutine this runs once
-    inside the bytecode loop framed above; the column-eval inner loop is
-    skipped (or emits SCopy when regData != regFromSelect) since values
-    arrive via OP_Yield. }
-  for iRow := 0 to nRows - 1 do
+  { Emit the body of the insertion loop. }
   begin
-    if useCoroutine then
-      pCurRow := nil
-    else if isMulti then
-      pCurRow := pRowsList[iRow]
-    else
-      pCurRow := pList;
-
-    if (pCurRow <> nil) and (not useCoroutine) then
-      pListItems := ExprListItems(pCurRow)
-    else
-      pListItems := nil;
+    if pList <> nil then pListItems := ExprListItems(pList)
+    else pListItems := nil;
 
     { Port of insert.c:1361..1437.  Walk pTab columns in storage order.
       iRegStore tracks the destination register; VIRTUAL generated columns
@@ -47878,6 +44834,14 @@ generic_coro_done:
     tmaskBefore := (tmask and TRIGGER_BEFORE) <> 0;
     for i := 0 to i32(pTab^.nCol) - 1 do
     begin
+      if i = i32(pTab^.iPKey) then
+      begin
+        { The record stores NULL in the INTEGER PRIMARY KEY slot.
+          Its value comes from the rowid (insert.c:1367..1374). }
+        sqlite3VdbeAddOp1(v, OP_SoftNull, iRegStore);
+        Inc(iRegStore);
+        Continue;
+      end;
       colFlg := pTab^.aCol[i].colFlags;
       if (colFlg and COLFLAG_NOINSERT) <> 0 then
       begin
@@ -47907,91 +44871,60 @@ generic_coro_done:
         end;
       end;
 
-      if useTempTable then
-      begin
-        { Template-4 column extraction — port of insert.c:1363..1424. }
-        if pColumn <> nil then
-        begin
-          k := (aTabColMap + i)^;
-          if k = 0 then
-            sqlite3ExprCodeFactorable(pParse,
-              sqlite3ColumnExpr(pTab, @pTab^.aCol[i]), iRegStore)
-          else
-            sqlite3VdbeAddOp3(v, OP_Column, srcTab, k - 1, iRegStore);
-        end
-        else
-          sqlite3VdbeAddOp3(v, OP_Column, srcTab, i - nHidden, iRegStore);
-      end
-      else if useCoroutine then
-      begin
-        if pColumn <> nil then
-        begin
-          k := (aTabColMap + i)^;
-          if k = 0 then
-            sqlite3ExprCodeFactorable(pParse,
-              sqlite3ColumnExpr(pTab, @pTab^.aCol[i]), iRegStore)
-          else if regData <> regFromSelect then
-            sqlite3VdbeAddOp2(v, OP_SCopy,
-              regFromSelect + (k - 1), iRegStore);
-        end
-        else if regData <> regFromSelect then
-          sqlite3VdbeAddOp2(v, OP_SCopy,
-            regFromSelect + (i - nHidden), iRegStore);
-      end
-      else if pColumn <> nil then
+      if pColumn <> nil then
       begin
         j := (aTabColMap + i)^;
         if j = 0 then
+        begin
           sqlite3ExprCodeFactorable(pParse,
-            sqlite3ColumnExpr(pTab, @pTab^.aCol[i]), iRegStore)
-        else
-          sqlite3ExprCode(pParse, pListItems[j - 1].pExpr, iRegStore);
+            sqlite3ColumnExpr(pTab, @pTab^.aCol[i]), iRegStore);
+          Inc(iRegStore);
+          Continue;
+        end;
+        k := j - 1;
       end
-      else if pCurRow = nil then
+      else if nColumn = 0 then
+      begin
         sqlite3ExprCodeFactorable(pParse,
-          sqlite3ColumnExpr(pTab, @pTab^.aCol[i]), iRegStore)
+          sqlite3ColumnExpr(pTab, @pTab^.aCol[i]), iRegStore);
+        Inc(iRegStore);
+        Continue;
+      end
       else
-        sqlite3ExprCode(pParse, pListItems[i - nHidden].pExpr, iRegStore);
+        k := i - nHidden;
+
+      if useTempTable then
+        sqlite3VdbeAddOp3(v, OP_Column, srcTab, k, iRegStore)
+      else if useCoroutine then
+      begin
+        if regData <> regFromSelect then
+          sqlite3VdbeAddOp2(v, OP_SCopy, regFromSelect + k, iRegStore);
+      end
+      else
+        sqlite3ExprCode(pParse, pListItems[k].pExpr, iRegStore);
       Inc(iRegStore);
     end;
 
-    { Determine whether the user supplied a value for the IPK alias column
-      (insert.c around 1213..1230).  ipkColumnPresent gates the user-rowid
-      path below; with no IPK alias or no user value, OP_NewRowid auto-picks. }
-    ipkColumnPresent := False;
-    if pTab^.iPKey >= 0 then
-    begin
-      if pColumn <> nil then
-        ipkColumnPresent := (aTabColMap + i32(pTab^.iPKey))^ <> 0
-      else if useCoroutine then
-        ipkColumnPresent := True  { positional via SELECT — IPK column streams. }
-      else
-        ipkColumnPresent := pCurRow <> nil;  { positional VALUES — IPK is
-                                                included.  DEFAULT VALUES
-                                                (pCurRow=nil) → no user value. }
-    end;
-
-    { Per-row endOfLoop label (insert.c:1442).  Trigger jumps and
-      constraint-failure ignoreDest land here; OP_Next / yield-bottom
-      land just past it.  Allocated per Pascal-loop iteration so that
-      one row's BEFORE-trigger abort doesn't skip subsequent rows. }
+    { BEFORE may ignore this row and continue with the next source row. }
     endOfLoop := sqlite3VdbeMakeLabel(pParse);
 
-    { BEFORE / INSTEAD OF trigger fire (insert.c:1442..1499).
-      Build the NEW.* pseudo-table at regCols..regCols+nCol (rowid at
-      regCols, columns at regCols+1..), apply table affinity, then
-      dispatch via sqlite3CodeRowTrigger.  Now fully productive: the
-      trgGetRowTrigger / codeRowTrigger pipeline (trigger.c:1347 / 1231)
-      is wired, so this fires the compiled BEFORE-trigger sub-program
-      end-to-end.  Task 6.28.7. }
-    if (tmask and TRIGGER_BEFORE) <> 0 then
+    { insert.c:1442..1499. NEW.rowid is -1 only for omitted or NULL
+      rowids. Check any supplied value before invoking the trigger. }
+    if tmaskBefore then
     begin
       regCols := sqlite3GetTempRange(pParse, i32(pTab^.nCol) + 1);
-      if pTab^.iPKey < 0 then
+      if ipkColumn < 0 then
         sqlite3VdbeAddOp2(v, OP_Integer, -1, regCols)
       else
       begin
-        sqlite3VdbeAddOp2(v, OP_SCopy, regData + i32(pTab^.iPKey), regCols);
+        Assert(withoutRowid = 0);
+        if useTempTable then
+          sqlite3VdbeAddOp3(v, OP_Column, srcTab, ipkColumn, regCols)
+        else
+        begin
+          Assert(pSelect = nil);
+          sqlite3ExprCode(pParse, pListItems[ipkColumn].pExpr, regCols);
+        end;
         addrIpkBefore := sqlite3VdbeAddOp1(v, OP_NotNull, regCols);
         sqlite3VdbeAddOp2(v, OP_Integer, -1, regCols);
         sqlite3VdbeJumpHere(v, addrIpkBefore);
@@ -48004,7 +44937,9 @@ generic_coro_done:
         sqlite3VdbeAddOp3(v, OP_Copy, regData, regCols + 1,
                           i32(pTab^.nNVCol) - 1);
 
-      if not (isView <> 0) then
+      if (pTab^.tabFlags and TF_HasGenerated) <> 0 then
+        sqlite3ComputeGeneratedColumns(pParse, regCols + 1, pTab);
+      if isView = 0 then
         sqlite3TableAffinity(v, pTab, regCols + 1);
 
       sqlite3CodeRowTrigger(pParse, pTrg, TK_INSERT, nil, TRIGGER_BEFORE,
@@ -48013,81 +44948,48 @@ generic_coro_done:
       sqlite3ReleaseTempRange(pParse, regCols, i32(pTab^.nCol) + 1);
     end;
 
-    { Rowid emission (insert.c:1488..1531).  See banner above the
-      single-row implementation for the (a)/(b)/(c) breakdown.
-
-      Virtual-table arm (insert.c:1502..1537): emit OP_Null at regIns to
-      mark argv[0] as "no row to delete" for the OP_VUpdate, then honour any
-      user-supplied rowid/docid alias (ipkColumn>=0) by loading it into
-      regRowid (argv[1]); a NULL value is left unset so the module allocates
-      one. }
-    if isVirtual then
+    { insert.c:1501..1542. Evaluate a single VALUES rowid again after
+      BEFORE. SELECT and multi-row VALUES reuse the source row. }
+    if isView = 0 then
     begin
-      { Virtual-table arm (insert.c:1502..1537).  First mark argv[0]
-        (regIns) NULL to tell OP_VUpdate there is no row to delete.  Then,
-        when the user named a rowid/docid alias in the IDLIST (ipkColumn>=0),
-        load that value into regRowid so the vtab receives an explicit
-        rowid; a NULL value is left in place so the module allocates one.
-        A vtab uses OP_IsNull (not OP_NewRowid) to skip OP_MustBeInt when
-        the supplied rowid is NULL — see insert.c:1531..1534. }
-      sqlite3VdbeAddOp2(v, OP_Null, 0, regIns);
+      if isVirtual then
+        sqlite3VdbeAddOp2(v, OP_Null, 0, regIns);
       if ipkColumn >= 0 then
       begin
         if useTempTable then
           sqlite3VdbeAddOp3(v, OP_Column, srcTab, ipkColumn, regRowid)
-        else if useCoroutine then
+        else if not useCoroutine then
         begin
-          { Rowid already copied into regRowid in the coroutine arm. }
-        end
-        else
-          sqlite3ExprCode(pParse, pListItems[ipkColumn].pExpr, regRowid);
-        { addr1+2: skip the following OP_MustBeInt when regRowid is NULL. }
-        sqlite3VdbeAddOp2(v, OP_IsNull, regRowid,
-          sqlite3VdbeCurrentAddr(v) + 2);
-        sqlite3VdbeAddOp1(v, OP_MustBeInt, regRowid);
-      end
-      else
-        sqlite3VdbeAddOp2(v, OP_Null, 0, regRowid);
-    end
-    else if not (isView <> 0) then
-    begin
-      if (pTab^.iPKey >= 0) and ipkColumnPresent then
-      begin
-        if not (useCoroutine and ipkInSelect) then
-          sqlite3VdbeAddOp2(v, OP_SCopy, regData + i32(pTab^.iPKey), regRowid);
-        addrIpkNotNull := sqlite3VdbeAddOp1(v, OP_NotNull, regRowid);
-        sqlite3VdbeAddOp3(v, OP_NewRowid, iDataCur, regRowid, regAutoinc);
-        sqlite3VdbeJumpHere(v, addrIpkNotNull);
-        sqlite3VdbeAddOp1(v, OP_MustBeInt, regRowid);
-      end
-      else if ipkColumn >= 0 then
-      begin
-        { Rowid alias named in IDLIST (rowid/_rowid_/oid) — whether or not the
-          table has a declared INTEGER PRIMARY KEY.  C insert.c:1506..1535
-          treats both cases identically once ipkColumn>=0: load the
-          user-supplied rowid term, fall back to OP_NewRowid when NULL.
-          Previously the iPKey>=0 + rowid-alias case fell through to the
-          default OP_NewRowid arm (auto-rowid=1), losing the user value. }
-        if useTempTable then
-          sqlite3VdbeAddOp3(v, OP_Column, srcTab, ipkColumn, regRowid)
-        else if useCoroutine then
+          if (pListItems[ipkColumn].pExpr^.op = TK_NULL) and not isVirtual then
+          begin
+            sqlite3VdbeAddOp3(v, OP_NewRowid, iDataCur, regRowid, regAutoinc);
+            appendFlag := 1;
+          end
+          else
+            sqlite3ExprCode(pParse, pListItems[ipkColumn].pExpr, regRowid);
+        end;
+
+        if appendFlag = 0 then
         begin
-          { Rowid already copied into regRowid in the coroutine arm. }
-        end
-        else
-          sqlite3ExprCode(pParse, pListItems[ipkColumn].pExpr, regRowid);
-        addrIpkNotNull := sqlite3VdbeAddOp1(v, OP_NotNull, regRowid);
-        sqlite3VdbeAddOp3(v, OP_NewRowid, iDataCur, regRowid, regAutoinc);
-        sqlite3VdbeJumpHere(v, addrIpkNotNull);
-        sqlite3VdbeAddOp1(v, OP_MustBeInt, regRowid);
+          if not isVirtual then
+          begin
+            addrIpkNotNull := sqlite3VdbeAddOp1(v, OP_NotNull, regRowid);
+            sqlite3VdbeAddOp3(v, OP_NewRowid, iDataCur, regRowid, regAutoinc);
+            sqlite3VdbeJumpHere(v, addrIpkNotNull);
+          end
+          else
+            sqlite3VdbeAddOp2(v, OP_IsNull, regRowid,
+              sqlite3VdbeCurrentAddr(v) + 2);
+          sqlite3VdbeAddOp1(v, OP_MustBeInt, regRowid);
+        end;
       end
-      else if withoutRowid <> 0 then
+      else if isVirtual or (withoutRowid <> 0) then
         sqlite3VdbeAddOp2(v, OP_Null, 0, regRowid)
       else
+      begin
         sqlite3VdbeAddOp3(v, OP_NewRowid, iDataCur, regRowid, regAutoinc);
-
-      if pTab^.iPKey >= 0 then
-        sqlite3VdbeAddOp2(v, OP_Null, 0, regData + i32(pTab^.iPKey));
+        appendFlag := 1;
+      end;
     end;
 
     { autoIncStep — port of insert.c:521 + call site at insert.c:1542.
@@ -48125,27 +45027,13 @@ generic_coro_done:
     else if not (isView <> 0) then
     begin
       bMayReplace := False;
-      { C insert.c:1570 passes ipkColumn>=0 as pkChng.  ipkColumn is set
-        for a declared IPK named in the IDLIST/positional, or for a rowid
-        alias named in the IDLIST. }
-      if ((pTab^.iPKey >= 0) and ipkColumnPresent) or (ipkColumn >= 0) then
-        pkChng := 1
-      else
-        pkChng := 0;
-      { appendFlag (C) is set only in the auto-NewRowid branches; a
-        user-supplied rowid (declared IPK present, or rowid alias) leaves
-        it 0 so appendBias stays 0. }
-      if ((pTab^.iPKey >= 0) and ipkColumnPresent) or (ipkColumn >= 0) then
-        appendBias := 0
-      else
-        appendBias := 1;
       sqlite3GenerateConstraintChecks(pParse, pTab, aRegIdx, iDataCur, iIdxCur,
-        regIns, 0, pkChng, u8(onError), endOfLoop,
+        regIns, 0, ord(ipkColumn >= 0), u8(onError), endOfLoop,
         @bMayReplace, nil, pUpsert);
       if (db^.flags and SQLITE_ForeignKeys) <> 0 then
         sqlite3FkCheck(pParse, pTab, 0, regIns, nil, 0);
       sqlite3CompleteInsertion(pParse, pTab, iDataCur, iIdxCur, regIns,
-        aRegIdx, 0, appendBias, ord(not bMayReplace));
+        aRegIdx, 0, appendFlag, ord(not bMayReplace));
     end;
 
     if regRowCount <> 0 then
@@ -48153,8 +45041,7 @@ generic_coro_done:
 
     { AFTER trigger fire (insert.c:1604..1608).  Base register layout:
       reg = regData-2-nCol → NEW base = reg + nCol+1 = regRowid, with
-      rowid at regRowid and columns at regRowid+1..regRowid+nCol.
-      Same dead-code-today caveat as BEFORE; structurally faithful to C. }
+      rowid at regRowid and columns at regRowid+1..regRowid+nCol. }
     if pTrg <> nil then
       sqlite3CodeRowTrigger(pParse, pTrg, TK_INSERT, nil, TRIGGER_AFTER,
         pTab, regData - 2 - i32(pTab^.nCol), onError, endOfLoop);
@@ -49051,6 +45938,9 @@ begin
       sqlite3VdbeChangeP5(v, SQLITE_NOTNULL);
     end;
 
+    { insert.c:2295. As for the index check below, the oracle enables
+      SQLITE_ENABLE_EXPLAIN_COMMENTS ("uniqueness check for ROWID"). }
+    sqlite3VdbeAddOp0(v, OP_Noop);
     sqlite3VdbeVerifyAbortable(v, onError);
     sqlite3VdbeAddOp3(v, OP_NotExists, iDataCur, addrRowidOk, regNewData);
 
@@ -51532,41 +48422,6 @@ begin
   end;
 end;
 
-{ wrapTokenSpanExpr — internal helper for sqlite3AddDefaultValue.
-  Returns a freshly-allocated TK_SPAN Expr whose u.zToken is the trimmed
-  source text from zStart..zEnd (inlined into the same allocation, matching
-  sqlite3ExprAlloc tail layout) and whose pLeft is a fresh ExprDup of pExpr.
-  pExpr is NOT consumed; the caller still owns it.  Returns nil on OOM. }
-function wrapTokenSpanExpr(db: PTsqlite3; pExpr: PExpr;
-  zStart: PAnsiChar; zEnd: PAnsiChar): PExpr;
-var
-  pNew:     PExpr;
-  zSpan:    PAnsiChar;
-  pLeftDup: PExpr;
-  tk:       TToken;
-begin
-  zSpan := sqlite3DbSpanDup(db, zStart, zEnd);
-  tk.z  := zSpan;
-  if zSpan <> nil then
-    tk.n := u32(strlen(zSpan))
-  else
-    tk.n := 0;
-  pLeftDup := sqlite3ExprDup(db, pExpr, EXPRDUP_REDUCE);
-  pNew := sqlite3ExprAlloc(db, TK_SPAN, @tk, 0);
-  sqlite3DbFree(db, zSpan);
-  if pNew = nil then
-  begin
-    sqlite3ExprDelete(db, pLeftDup);
-    Result := nil;
-    Exit;
-  end;
-  pNew^.flags := pNew^.flags or EP_Skip;
-  pNew^.pLeft := pLeftDup;
-  if pLeftDup <> nil then
-    pNew^.nHeight := pLeftDup^.nHeight + 1;
-  Result := pNew;
-end;
-
 { sqlite3AddDefaultValue — port of build.c:1729.  Validate and bind a DEFAULT
   expression to the most recently added column on pNewTable.  pExpr's tokens
   point at volatile parser memory, so we wrap pExpr in a heap-allocated TK_SPAN
@@ -51580,6 +48435,7 @@ var
   pCol:      PColumn;
   db:        PTsqlite3;
   isInit:    u8;
+  x:         TExpr;
   pDfltExpr: PExpr;
 begin
   db := pParse^.db;
@@ -51604,13 +48460,15 @@ begin
     end
     else
     begin
-      { Wrap pExpr in a TK_SPAN node that carries the source text so
-        downstream consumers (sqlite3AlterFinishAddColumn, EXPLAIN) can
-        recover the original DEFAULT expression.  Matches build.c:1751.
-        We allocate the wrapper with the span string in its tail buffer
-        (same layout as sqlite3ExprAlloc) so a single sqlite3DbFree on
-        the wrapper releases u.zToken too. }
-      pDfltExpr := wrapTokenSpanExpr(db, pExpr, zStart, zEnd);
+      { build.c:1755–1762 — duplicate the span and its child together.
+        A token-only child has no nHeight after reduction. }
+      FillChar(x, SizeOf(x), 0);
+      x.op := TK_SPAN;
+      x.u.zToken := sqlite3DbSpanDup(db, zStart, zEnd);
+      x.pLeft := pExpr;
+      x.flags := EP_Skip;
+      pDfltExpr := sqlite3ExprDup(db, @x, EXPRDUP_REDUCE);
+      sqlite3DbFree(db, x.u.zToken);
       sqlite3ColumnSetExpr(pParse, p, pCol, pDfltExpr);
     end;
   end;
@@ -65013,6 +61871,7 @@ var
   z: Pu8;
   zOut: PAnsiChar;
   n, i: i32;
+  c: u8;
 begin
   pVal := argv^;
   z := Pu8(sqlite3_value_blob(Psqlite3_value(pVal)));
@@ -65020,8 +61879,10 @@ begin
   zOut := sqlite3_malloc(n * 2 + 1);
   if zOut = nil then begin sqlite3_result_error_nomem(pCtx); Exit; end;
   for i := 0 to n - 1 do begin
-    (zOut + i*2)^   := HEX[(z + i)^ shr 4];
-    (zOut + i*2+1)^ := HEX[(z + i)^ and $0F];
+    { func.c:1349-1353. FPC can widen a masked pointer read to two bytes. }
+    c := (z + i)^;
+    (zOut + i*2)^   := HEX[c shr 4];
+    (zOut + i*2+1)^ := HEX[c and $0F];
   end;
   (zOut + n*2)^ := #0;
   sqlite3_result_text(pCtx, zOut, n * 2, SQLITE_TRANSIENT);
@@ -65588,6 +62449,8 @@ var
   z, zOut, p: PAnsiChar;
   zBlob: Pu8;
   n, i, nQuotes: i32;
+  c: u8;
+  literal: AnsiString;
 begin
   pVal := argv^;
   case sqlite3_value_type(Psqlite3_value(pVal)) of
@@ -65602,14 +62465,10 @@ begin
         sqlite3_free(zOut);
       end;
     SQLITE_REAL: begin
-        { C: sqlite3_str_appendf(pStr, "%!0.17g", ...) — altform2,
-          17-precision round-trip, via sqlite3RenderNumF. }
-        zOut := sqlite3_malloc(32);
-        if zOut = nil then begin sqlite3_result_error_nomem(pCtx); Exit; end;
-        n := sqlite3RenderNumF(sqlite3_value_double(Psqlite3_value(pVal)),
-                               17, True, zOut, 32);
-        sqlite3_result_text(pCtx, zOut, n, SQLITE_TRANSIENT);
-        sqlite3_free(zOut);
+        { func.c:1100..1105. The 0 flag renders infinity as the SQL
+          literal ±9.0e+999. The 17 digits preserve finite values. }
+        literal := sqlite3FormatStr('%!0.17g', [sqlite3_value_double(Psqlite3_value(pVal))]);
+        sqlite3_result_text(pCtx, PAnsiChar(literal), i32(Length(literal)), SQLITE_TRANSIENT);
       end;
     SQLITE_NULL:
       sqlite3_result_text(pCtx, 'NULL', 4, SQLITE_STATIC);
@@ -65622,8 +62481,10 @@ begin
         p^ := 'X'; Inc(p);
         p^ := ''''; Inc(p);
         for i := 0 to n - 1 do begin
-          p^ := HEX2[(zBlob + i)^ shr 4];   Inc(p);
-          p^ := HEX2[(zBlob + i)^ and $0F]; Inc(p);
+          { func.c:1120-1123. As in hexFunc, load just one byte. }
+          c := (zBlob + i)^;
+          p^ := HEX2[c shr 4];   Inc(p);
+          p^ := HEX2[c and $0F]; Inc(p);
         end;
         p^ := ''''; Inc(p); p^ := #0;
         sqlite3_result_text(pCtx, zOut, p - zOut, SQLITE_TRANSIENT);
@@ -67106,14 +63967,16 @@ begin
   fd.zName     := nm;
 end;
 begin
-  MakeAgg(aBuiltinAgg[0], 0, AGG_ENC or SQLITE_FUNC_COUNT, @countStep, @countFinal, 'count', @countInverse);
-  MakeAgg(aBuiltinAgg[1], 1, AGG_ENC or SQLITE_FUNC_COUNT, @countStep, @countFinal, 'count', @countInverse);
+  MakeAgg(aBuiltinAgg[0], 0, AGG_ENC or SQLITE_FUNC_COUNT or SQLITE_FUNC_ANYORDER,
+          @countStep, @countFinal, 'count', @countInverse);
+  MakeAgg(aBuiltinAgg[1], 1, AGG_ENC or SQLITE_FUNC_ANYORDER,
+          @countStep, @countFinal, 'count', @countInverse);
   MakeAgg(aBuiltinAgg[2], 1, AGG_ENC, @sumStep,  @sumFinal,   'sum',   @sumInverse);
   MakeAgg(aBuiltinAgg[3], 1, AGG_ENC, @sumStep,  @totalFinal, 'total', @sumInverse);
   MakeAgg(aBuiltinAgg[4], 1, AGG_ENC, @sumStep,  @avgFinal,   'avg',   @sumInverse);
-  MakeAgg(aBuiltinAgg[5], 1, AGG_ENC or SQLITE_FUNC_MINMAX or SQLITE_FUNC_NEEDCOLL,
+  MakeAgg(aBuiltinAgg[5], 1, AGG_ENC or SQLITE_FUNC_MINMAX or SQLITE_FUNC_NEEDCOLL or SQLITE_FUNC_ANYORDER,
           @minStep, @minMaxFinal, 'min', nil, @minMaxValue);
-  MakeAgg(aBuiltinAgg[6], 1, AGG_ENC or SQLITE_FUNC_MINMAX or SQLITE_FUNC_NEEDCOLL,
+  MakeAgg(aBuiltinAgg[6], 1, AGG_ENC or SQLITE_FUNC_MINMAX or SQLITE_FUNC_NEEDCOLL or SQLITE_FUNC_ANYORDER,
           @maxStep, @minMaxFinal, 'max', nil, @minMaxValue);
   MakeAgg(aBuiltinAgg[7], 1, AGG_ENC, @groupConcatStep, @groupConcatFinal, 'group_concat',
           @groupConcatInverse, @groupConcatValue);
@@ -68429,8 +65292,7 @@ end;
   removes each entry from pSchema^.fkeyHash.  Operates via documented byte
   offsets into the opaque PFKey blob (PFKey = Pointer in this port; layout
   follows the C struct verbatim).  Skips the hash unlink when
-  db^.pnBytesFreed is non-nil (sqlite3LeaveMutexAndCloseZombie tear-down
-  path — the schema hash is being torn down too).  Faithful 1:1 of the C. }
+  db^.pnBytesFreed is non-nil (SQLITE_DBSTATUS_SCHEMA_USED). }
 procedure sqlite3FkDelete(db: PTsqlite3; pTab: PTable2);
 const
   FKEY_PNEXTFROM_OFFSET = 8;
@@ -71862,7 +68724,7 @@ begin
     pItemFlat := @SrcListItems(p^.pSrc)[0];
     if sqlite3SrcItemAttachSubquery(pParse, pItemFlat, pSub, 0) <> 0 then
     begin
-      pItemFlat^.fg.fgBits3 := pItemFlat^.fg.fgBits3 or u8($02); { isCorrelated }
+      pItemFlat^.fg.fgBits := pItemFlat^.fg.fgBits or SRCITEM_FG_IS_CORRELATED;
       sqlite3SrcListAssignCursors(pParse, p^.pSrc);
       pSub^.selFlags := pSub^.selFlags or SF_Expanded or SF_OrderByReqd;
       pTab2 := sqlite3ResultSetOfSelect(pParse, pSub, AnsiChar(SQLITE_AFF_NONE));
@@ -74259,7 +71121,7 @@ var
   pOpRef:      PVdbeOp;
   pCoroSrc:    PSrcItem;       { 9.4.divbug.78 }
   addrCoroYield: i32;
-  rCoroBase, rCoroRec, iCoro: i32;
+  rCoroBase, iCoro: i32;
   savedAddrExplain: i32;
   pSig:        PSubrtnSig;     { expr.c:3604 — reuse signature }
 begin
@@ -74272,7 +71134,6 @@ begin
   pCoroSrc := nil;
   addrCoroYield := 0;
   rCoroBase := 0;
-  rCoroRec := 0;
   iCoro := 0;
 
   { Wrap in a Once-gated subroutine when neither EP_VarSelect nor a CHECK
@@ -74401,7 +71262,10 @@ begin
         the OP_OpenEphemeral above, mirroring the C 3.53 layout
         addrs 17..26 for `WHERE c IN (VALUES(x),(y),...)`. }
       rcSelect := -1;
-      if (pSel^.pSrc <> nil) and (pSel^.pSrc^.nSrc = 1) then
+      { insert.c:724..729 — the wrapper may be only the last arm of a
+        UNION ALL. Let sqlite3Select compile the entire chain in that case. }
+      if (pSel^.pPrior = nil) and (pSel^.pSrc <> nil)
+         and (pSel^.pSrc^.nSrc = 1) then
       begin
         pCoroSrc := SrcListItems(pSel^.pSrc);
         if ((pCoroSrc^.fg.fgBits and SRCITEM_FG_VIA_COROUTINE) <> 0)
@@ -74426,15 +71290,7 @@ begin
             sqlite3VdbeAddOp2(v, OP_Copy,
               pCoroSrc^.u4.pSubq^.regResult + iCoro,
               rCoroBase + iCoro);
-          rCoroRec := sqlite3GetTempReg(pParse);
-          sqlite3VdbeAddOp4(v, OP_MakeRecord, rCoroBase, nVal, rCoroRec,
-            destSet.zAffSdst, nVal);
-          sqlite3VdbeAddOp4Int(v, OP_IdxInsert, iTab, rCoroRec,
-            rCoroBase, nVal);
-          if destSet.iSDParm2 <> 0 then
-            sqlite3VdbeAddOp4Int(v, OP_FilterAdd, destSet.iSDParm2, 0,
-              rCoroBase, nVal);
-          sqlite3ReleaseTempReg(pParse, rCoroRec);
+          EmitSetRow(pParse, @destSet, rCoroBase, nVal);
           sqlite3VdbeAddOp2(v, OP_Goto, 0, addrCoroYield);
           sqlite3VdbeJumpHere(v, addrCoroYield);
           rcSelect := 0;
@@ -76693,9 +73549,6 @@ end;
 {$ENDIF}
 
 initialization
-  { filter1-2.2/2.3 — sentinel-default the resolver NC_AllowAgg|NC_AllowWin
-    tracker (sqlite3ResolveSelectNames sets it before each top-level walk). }
-  gNcAllowAggWin := NC_AllowAgg or NC_AllowWin;
   { Wire the schema-cleanup hooks declared by passqlite3vdbe.  The opcode
     handlers there (OP_DropTable, OP_DropIndex, OP_DropTrigger, OP_Destroy
     autovacuum follow-on) call through these to reach the real ports

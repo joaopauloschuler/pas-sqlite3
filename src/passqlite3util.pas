@@ -1265,7 +1265,10 @@ after_integer:
       mState := mState or 1;
       repeat
         if s < (High(u64) - 9) div 10 then begin
-          s := s * 10 + u32(z^) - u32(Ord('0'));
+          { As in the integer loop, decode the byte before adding to s.
+            FPC can widen an inline u32(z^) to a read past the NUL. }
+          v := u32(z^) - u32(Ord('0'));
+          s := s * 10 + v;
           Dec(d);
         end else
           mState := 11;

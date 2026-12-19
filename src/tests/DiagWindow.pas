@@ -50,6 +50,10 @@ const
   GroupSeed = 'CREATE TABLE t(a,b);' +
               'INSERT INTO t VALUES (1,10),(1,10),(2,10),(3,20);';
 
+  LimitSeed = 'CREATE TABLE q(y);' +
+              'INSERT INTO q VALUES(4),(3),(2),(-9223372036854775808);';
+  LimitedRows = 'SELECT row_number() OVER () FROM q WHERE abs(y)>0 LIMIT 2';
+
   ConcatSeed = 'CREATE TABLE t(x,s);' +
                'INSERT INTO t VALUES (NULL,''~''),('''',''+''),(''a'',''-''),' +
                '('''',''<>''),(''b'',''=''),('''',''''),('''',NULL),' +
@@ -206,6 +210,19 @@ begin
     'SELECT a, row_number() OVER (ORDER BY a) FROM t LIMIT 2 OFFSET 1');
   ProbeRows('window outer distinct', Seed2,
     'SELECT DISTINCT sum(val) OVER (PARTITION BY grp) FROM g');
+
+  // 9.4.8.f.3.x. row_number() can yield twice before abs() overflows.
+  // A full partition or an outer sort still has to read the fourth row.
+  ProbeRows('window stops before overflow', LimitSeed, LimitedRows);
+  ProbeRows('window partition still reaches overflow', LimitSeed,
+    'SELECT lead(y) OVER () FROM q WHERE abs(y)>0 LIMIT 2');
+  ProbeRows('window sort still reaches overflow', LimitSeed,
+    'SELECT row_number() OVER () FROM q WHERE abs(y)>0 ORDER BY y LIMIT 2');
+  ProbeRows('window insert and audit', LimitSeed +
+    'CREATE TABLE saved(v); CREATE TABLE audit(v);' +
+    'CREATE TRIGGER tr AFTER INSERT ON saved BEGIN INSERT INTO audit VALUES(new.v); END;' +
+    'INSERT INTO saved ' + LimitedRows + ';',
+    'SELECT rowid,v FROM saved UNION ALL SELECT rowid,v FROM audit');
 
   WriteLn('Total divergences: ', diverged);
   if diverged = 0 then Halt(0) else Halt(1);

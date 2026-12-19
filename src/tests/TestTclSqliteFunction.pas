@@ -22,7 +22,8 @@ program TestTclSqliteFunction;
        db1 eval {select tcl_det(7)} -> "49"  (just confirms the
        flag parser accepts -deterministic; we don't probe the
        function-flags bitmask explicitly).
-    7. db1 close.  Halt(0).
+    7. Check test_auxdata lifetimes, test_error messages and test_frombind masks.
+    8. db1 close.  Halt(0).
 }
 
 {$mode objfpc}{$H+}
@@ -125,6 +126,43 @@ begin
   if rc <> TCL_OK then Die('register tcl_det rc=' + IntToStr(rc) + ' err=' + sRes);
   Writeln('PASS: db1 function tcl_det -deterministic registered');
   ExpectOk('db1 eval {select tcl_det(7)}', '49', 'tcl_det(7)');
+
+  { func.test 13. Different opcodes have independent argument masks.
+    Executing the cached statement again starts with empty caches. }
+  ExpectOk('db1 eval {CREATE TABLE q(x); INSERT INTO q VALUES(7),(9)}',
+    '', 'auxdata fixture');
+  ExpectOk('set v one; set query {SELECT test_auxdata($v,x),test_auxdata(x,2) FROM q}; ' +
+    'db1 eval $query', '{0 0} {0 0} {1 0} {0 1}', 'two auxdata masks');
+  ExpectOk('set v two; db1 eval $query', '{0 0} {0 0} {1 0} {0 1}',
+    'auxdata after rebinding cached statement');
+  ExpectOk('db1 eval "SELECT substr(test_auxdata([join [lrepeat 33 1] ,]),-5) FROM q"',
+    '{0 0 0} {1 1 0}', 'keep constant bit 31 and discard argument index 32');
+  ExpectOk('db1 eval {SELECT typeof(test_auxdata()),hex(test_auxdata(1,NULL,x)) FROM q}',
+    'null 3020000030 null 3120000030', 'empty and NULL auxdata arguments');
+  ExpectOk('load_static_extension db1 regexp; ' +
+    'db1 eval {SELECT regexp(x,''7'') FROM q}', '1 0', 'regexp with changing pattern');
+
+  { func.test 15.1–4. A NULL message formats as empty text. }
+  ExpectOk('list [catch {db1 eval {SELECT test_error(NULL)}} msg] $msg [db1 errorcode]',
+    '1 {} 1', 'NULL error message');
+  ExpectOk('list [catch {db1 eval {SELECT test_error('''')}} msg] $msg [db1 errorcode]',
+    '1 {} 1', 'empty error message');
+  { vdbeapi.c:684–697. A supplied code fills in a NULL message only. }
+  ExpectOk('list [catch {db1 eval {SELECT test_error(NULL,12)}} msg] $msg [db1 errorcode]',
+    '1 {unknown operation} 12', 'default message for SQLITE_NOTFOUND');
+  ExpectOk('list [catch {db1 eval {SELECT test_error('''',12)}} msg] $msg [db1 errorcode]',
+    '1 {} 12', 'empty message with SQLITE_NOTFOUND');
+  ExpectOk('list [catch {db1 eval {SELECT test_error(''bad %s'',12)}} msg] $msg [db1 errorcode]',
+    '1 {bad %s} 12', 'literal error message and custom error code');
+
+  { func.test 32. A direct parameter counts even when unbound or NULL.
+    Only the first 63 argument positions can contribute to the mask. }
+  ExpectOk('db1 eval {SELECT test_frombind()}', '0', 'no arguments');
+  ExpectOk('set v 123; set txt abc; db1 eval {' +
+    'SELECT test_frombind(1,$v,$v+2,($v),?+2,$txt||$txt,NULL,?)}',
+    '138', 'direct parameters and expressions');
+  ExpectOk('db1 eval "SELECT test_frombind([join [lrepeat 64 ?] ,])"',
+    '9223372036854775807', '63-bit mask');
 
   sRes := EvalGet('db1 close', rc);
   if rc <> TCL_OK then Die('db1 close rc=' + IntToStr(rc) + ' err=' + sRes);

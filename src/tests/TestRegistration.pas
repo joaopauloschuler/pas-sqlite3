@@ -148,6 +148,280 @@ begin
   sqlite3_finalize(stmt);
 end;
 
+var
+  auxDeleted: AnsiString;
+
+procedure AuxDestroy(p: Pointer); cdecl;
+begin
+  auxDeleted := auxDeleted + PAnsiChar(p)^;
+end;
+
+{ Argument 0 is constant, argument 1 varies by row. A negative key is
+  shared by both calls in the statement, as used by stmtrand and JSON. }
+procedure AuxProbe(ctx: Psqlite3_context; argc: i32; argv: PPMem); cdecl;
+var
+  hits: i32;
+begin
+  hits := 0;
+  if sqlite3_get_auxdata(ctx, 0) <> nil then hits := hits or 1;
+  if sqlite3_get_auxdata(ctx, 1) <> nil then hits := hits or 2;
+  if sqlite3_get_auxdata(ctx, -10) <> nil then hits := hits or 4
+  else sqlite3_set_auxdata(ctx, -10, PAnsiChar('S'), @AuxDestroy);
+  sqlite3_set_auxdata(ctx, 1, PAnsiChar('D'), @AuxDestroy);
+  sqlite3_set_auxdata(ctx, 0, PAnsiChar('C'), @AuxDestroy);
+  if sqlite3_value_int(argv[0]) < 0 then
+    sqlite3_result_error(ctx, 'aux error', -1)
+  else
+    sqlite3_result_int(ctx, hits);
+end;
+
+procedure TestAuxData(db: PTsqlite3);
+const
+  sql = 'WITH q(x) AS (VALUES(7),(9)) SELECT aux_probe(?1,x),aux_probe(2,x) FROM q';
+var
+  stmt: PVdbe;
+  rc: i32;
+
+  procedure CheckRow(first, second: i32; const deleted: AnsiString);
+  begin
+    ExpectEq(sqlite3_step(stmt), SQLITE_ROW, 'auxdata row');
+    ExpectEq(sqlite3_column_int(stmt, 0), first, 'first opcode cache hits');
+    ExpectEq(sqlite3_column_int(stmt, 1), second, 'second opcode cache hits');
+    Expect(auxDeleted = deleted, 'destructors before row returned: ' + deleted);
+    auxDeleted := '';
+  end;
+
+begin
+  ExpectEq(sqlite3_create_function(db, 'aux_probe', 2, SQLITE_UTF8, nil,
+    @AuxProbe, nil, nil), SQLITE_OK, 'register auxdata probe');
+  rc := sqlite3_prepare_v2(db, sql, -1, @stmt, nil);
+  ExpectEq(rc, SQLITE_OK, 'prepare auxdata probe');
+  if rc <> SQLITE_OK then Exit;
+  auxDeleted := '';
+  ExpectEq(sqlite3_bind_int(stmt, 1, 1), SQLITE_OK, 'bind constant');
+  CheckRow(0, 4, 'DD');
+  CheckRow(5, 5, 'CDCD');  { Each replacement destroys the old constant. }
+  ExpectEq(sqlite3_step(stmt), SQLITE_DONE, 'finish auxdata probe');
+  Expect(auxDeleted = 'CCS', 'halt frees both constants and the shared value');
+  ExpectEq(sqlite3_reset(stmt), SQLITE_OK, 'reset after DONE');
+  auxDeleted := '';
+  CheckRow(0, 4, 'DD');
+  ExpectEq(sqlite3_reset(stmt), SQLITE_OK, 'reset at ROW');
+  Expect(auxDeleted = 'CCS', 'early reset releases remaining auxdata');
+  auxDeleted := '';
+  ExpectEq(sqlite3_bind_int(stmt, 1, -1), SQLITE_OK, 'bind error case');
+  ExpectEq(sqlite3_step(stmt), SQLITE_ERROR, 'auxdata callback error');
+  Expect(AnsiString(sqlite3_errmsg(db)) = 'aux error', 'preserve callback error');
+  Expect(auxDeleted = 'DCS', 'discard dynamic argument before error halt');
+  ExpectEq(sqlite3_reset(stmt), SQLITE_ERROR, 'reset after callback error');
+  ExpectEq(sqlite3_finalize(stmt), SQLITE_OK, 'finalize auxdata probe');
+  Expect(auxDeleted = 'DCS', 'reset and finalize do not repeat destructors');
+end;
+
+{ Record result (upper case), auxdata (lower case) and binding (B)
+  destructors separately. The two triggers use distinct tags so an
+  aborted subprogram cannot leak one frame and release another twice. }
+procedure HaltProbe(ctx: Psqlite3_context; argc: i32; argv: PPMem); cdecl;
+begin
+  if sqlite3_value_int(argv[0]) = 1 then begin
+    sqlite3_set_auxdata(ctx, 0, PAnsiChar('o'), @AuxDestroy);
+    sqlite3_result_text(ctx, 'O', -1, @AuxDestroy);
+  end else begin
+    sqlite3_set_auxdata(ctx, 0, PAnsiChar('i'), @AuxDestroy);
+    sqlite3_result_text(ctx, 'I', -1, @AuxDestroy);
+  end;
+end;
+
+procedure TestHaltDestructors(db: PTsqlite3);
+var
+  stmt: PVdbe;
+  rc: i32;
+begin
+  ExpectEq(sqlite3_create_function(db, 'halt_probe', 1, SQLITE_UTF8, nil,
+    @HaltProbe, nil, nil), SQLITE_OK, 'register halt probe');
+  rc := sqlite3_prepare_v2(db, 'SELECT halt_probe(1), ?1', -1, @stmt, nil);
+  ExpectEq(rc, SQLITE_OK, 'prepare halt probe');
+  if rc <> SQLITE_OK then Exit;
+  auxDeleted := '';
+  ExpectEq(sqlite3_bind_text(stmt, 1, 'B', -1, @AuxDestroy), SQLITE_OK, 'bind text');
+  ExpectEq(sqlite3_step(stmt), SQLITE_ROW, 'halt probe row');
+  Expect(sqlite3_stmt_status(stmt, SQLITE_STMTSTATUS_MEMUSED, 1) > 0,
+    'measure statement at ROW');
+  Expect((auxDeleted = '') and (AnsiString(sqlite3_column_text(stmt, 0)) = 'O'),
+    'measurement preserves live results');
+  ExpectEq(sqlite3_step(stmt), SQLITE_DONE, 'finish halt probe');
+  Expect(auxDeleted = 'Oo', 'DONE releases result then auxdata');
+  ExpectEq(sqlite3_reset(stmt), SQLITE_OK, 'reset halted probe');
+  ExpectEq(sqlite3Reprepare(stmt), SQLITE_OK, 'reprepare with binding');
+  ExpectEq(sqlite3_step(stmt), SQLITE_ROW, 'reprepared probe row');
+  Expect((auxDeleted = 'Oo') and (AnsiString(sqlite3_column_text(stmt, 1)) = 'B'),
+    'binding survives reset and reprepare');
+  ExpectEq(sqlite3_reset(stmt), SQLITE_OK, 'reset live probe');
+  Expect(auxDeleted = 'OoOo', 'reset at ROW releases only runtime values');
+  ExpectEq(sqlite3_finalize(stmt), SQLITE_OK, 'finalize halt probe');
+  Expect(auxDeleted = 'OoOoB', 'finalize releases binding once');
+
+  ExpectEq(sqlite3_exec(db,
+    'CREATE TABLE halt_a(x); CREATE TABLE halt_b(x);' +
+    'CREATE TRIGGER halt_t AFTER INSERT ON halt_a BEGIN ' +
+      'SELECT halt_probe(1); INSERT INTO halt_b VALUES(new.x); END;' +
+    'CREATE TRIGGER halt_u AFTER INSERT ON halt_b BEGIN ' +
+      'SELECT halt_probe(2); SELECT RAISE(ABORT,''stopped'') WHERE new.x<0; END;',
+    nil, nil, nil), SQLITE_OK, 'create nested triggers');
+  rc := sqlite3_prepare_v2(db, 'INSERT INTO halt_a VALUES(?1)', -1, @stmt, nil);
+  ExpectEq(rc, SQLITE_OK, 'prepare nested triggers');
+  if rc <> SQLITE_OK then Exit;
+  auxDeleted := '';
+  ExpectEq(sqlite3_bind_int(stmt, 1, -1), SQLITE_OK, 'bind abort case');
+  ExpectEq(sqlite3_step(stmt), SQLITE_CONSTRAINT, 'abort in inner trigger');
+  Expect(AnsiString(sqlite3_errmsg(db)) = 'stopped', 'trigger message survives halt');
+  { Abort restores the main program directly. The outer auxdata is
+    still saved in the inner frame until its registers are released. }
+  Expect(auxDeleted = 'iOIo', 'abort releases both frames and saved auxdata');
+  Expect((stmt^.pFrame = nil) and (stmt^.nFrame = 0) and (stmt^.pDelFrame = nil),
+    'abort restores main program and drains pending frames');
+  ExpectEq(sqlite3_reset(stmt), SQLITE_CONSTRAINT, 'reset after nested abort');
+  ExpectEq(sqlite3_bind_int(stmt, 1, 1), SQLITE_OK, 'bind success case');
+  ExpectEq(sqlite3_step(stmt), SQLITE_DONE, 'reuse after nested abort');
+  Expect(auxDeleted = 'iOIoioOI', 'normal trigger returns release auxdata before results');
+  ExpectEq(sqlite3_finalize(stmt), SQLITE_OK, 'finalize nested triggers');
+  Expect(auxDeleted = 'iOIoioOI', 'finalize does not repeat frame destructors');
+end;
+
+procedure TestLikelihood(db: PTsqlite3);
+const
+  badProbability = 'second argument to likelihood() must be a constant between 0.0 and 1.0';
+var
+  stmt: Pointer;
+  rc: i32;
+
+  procedure CheckError(const sql, expected: AnsiString; offset: i32);
+  begin
+    rc := sqlite3_prepare_v2(db, PAnsiChar(sql), -1, @stmt, nil);
+    Expect((rc = SQLITE_ERROR) and (AnsiString(sqlite3_errmsg(db)) = expected),
+      sql + ' -> ' + expected);
+    ExpectEq(sqlite3_error_offset(db), offset, sql + ' error offset');
+    sqlite3_finalize(stmt);
+  end;
+
+begin
+  { altertab.test 21.1–2. A failed trial in a compound ORDER BY discards
+    both the function diagnostic and its offset. }
+  CheckError('SELECT likelihood(NULL, (d, (SELECT c)))', badProbability, 7);
+  CheckError('SELECT NULL INTERSECT SELECT NULL ORDER BY likelihood(NULL, (d, (SELECT c)))',
+    '1st ORDER BY term does not match any column in the result set', -1);
+  { resolve.c:1130..1149,1306. Check the original probability before an
+    alias can become a literal. The first argument still gets a lookup. }
+  CheckError('SELECT 0.5 AS p WHERE likelihood(1,p)', badProbability, 22);
+  CheckError('SELECT likelihood(missing, invalid)', 'no such column: missing', 18);
+  CheckError('SELECT likelihood(abs(0), missing)', 'no such column: missing', 26);
+  CheckError('SELECT likelihood((SELECT missing), invalid)', 'no such column: missing', 26);
+  CheckError('SELECT likelihood(1, (SELECT x FROM missing))', 'no such table: missing', -1);
+  CheckError('SELECT likelihood(1, (WITH q(x) AS (SELECT 1) SELECT x FROM q))', badProbability, 7);
+  CheckError('SELECT likelihood((WITH q(x) AS (SELECT 1) SELECT x FROM q), invalid)', badProbability, 7);
+  { select.c:5793..5840,6040..6073 — only referenced CTEs and views
+    expand before a function error can stop the argument walk. }
+  CheckError('SELECT likelihood(1,(WITH v AS (SELECT * FROM absent) SELECT * FROM v))',
+    'no such table: absent', -1);
+  CheckError('SELECT likelihood(1,(WITH v AS (SELECT * FROM absent) SELECT 1))', badProbability, 7);
+  CheckError('WITH v AS (SELECT * FROM absent) SELECT likely(1,(SELECT * FROM v))',
+    'no such table: absent', -1);
+  CheckError('SELECT likelihood(1,(WITH v AS (SELECT 1 FROM v) SELECT * FROM v))',
+    'circular reference: v', -1);
+  CheckError('SELECT likelihood(1,(WITH v(x,y) AS (SELECT 1) SELECT * FROM v))',
+    'table v has 1 values for 2 columns', -1);
+  ExpectEq(sqlite3_exec(db, 'CREATE VIEW bad AS SELECT * FROM absent',
+    nil, nil, nil), SQLITE_OK, 'deferred view fixture');
+  CheckError('SELECT likelihood(1,(SELECT * FROM bad))', 'no such table: main.absent', -1);
+  CheckError('SELECT likely(1, missing)', 'wrong number of arguments to function likely()', 7);
+  CheckError('SELECT likelihood(1, missing, 0)',
+    'wrong number of arguments to function likelihood()', 7);
+  CheckError('SELECT abs(1, missing) OVER ()', 'abs() may not be used as a window function', 7);
+  CheckError('SELECT count(1, missing)', 'wrong number of arguments to function count()', 7);
+
+  ExpectEq(sqlite3_create_function(db, 'likelihood', 2, SQLITE_UTF8, nil,
+    @LastArg, nil, nil), SQLITE_OK, 'override likelihood');
+  CheckError('SELECT likelihood(1, missing)', 'no such column: missing', 21);
+  rc := sqlite3_prepare_v2(db, 'SELECT likelihood(1, 42)', -1, @stmt, nil);
+  if rc = SQLITE_OK then rc := sqlite3_step(stmt);
+  Expect((rc = SQLITE_ROW) and (sqlite3_column_int(stmt, 0) = 42),
+    'user-defined likelihood returns its second argument');
+  sqlite3_finalize(stmt);
+end;
+
+procedure TestBlobFormatting(db: PTsqlite3);
+
+  procedure CheckBlob(const expr, digits, literal: AnsiString);
+  var
+    sql: AnsiString;
+    stmt: Pointer;
+    rc: i32;
+  begin
+    sql := 'SELECT hex(v), quote(v), unistr_quote(v) FROM (SELECT ' + expr + ' AS v)';
+    rc := sqlite3_prepare_v2(db, PAnsiChar(sql), -1, @stmt, nil);
+    if rc = SQLITE_OK then rc := sqlite3_step(stmt);
+    if rc = SQLITE_ROW then begin
+      { Both NULL and the empty blob produce empty text in hex(). }
+      Expect((sqlite3_column_type(stmt, 0) = SQLITE_TEXT) and
+        (AnsiString(sqlite3_column_text(stmt, 0)) = digits), 'hex(' + expr + ')');
+      Expect(AnsiString(sqlite3_column_text(stmt, 1)) = literal, 'quote(' + expr + ')');
+      Expect(AnsiString(sqlite3_column_text(stmt, 2)) = literal, 'unistr_quote(' + expr + ')');
+    end else
+      Expect(False, sql + ' -> ' + AnsiString(sqlite3_errmsg(db)));
+    sqlite3_finalize(stmt);
+  end;
+
+begin
+  CheckBlob('x''008fac''', '008FAC', 'X''008FAC''');
+  CheckBlob('x''''', '', 'X''''');
+  CheckBlob('NULL', '', 'NULL');
+end;
+
+procedure TestQuoteReal(db: PTsqlite3);
+
+  procedure CheckReal(const expr, literal, display: AnsiString);
+  var
+    sql, quoted: AnsiString;
+    stmt: Pointer;
+    rc: i32;
+  begin
+    sql := 'SELECT quote(x), unistr_quote(x), CAST(x AS TEXT) FROM (SELECT ' +
+           expr + ' AS x)';
+    rc := sqlite3_prepare_v2(db, PAnsiChar(sql), -1, @stmt, nil);
+    if rc = SQLITE_OK then rc := sqlite3_step(stmt);
+    if rc <> SQLITE_ROW then begin
+      Expect(False, sql + ' -> ' + AnsiString(sqlite3_errmsg(db)));
+      sqlite3_finalize(stmt);
+      Exit;
+    end;
+    quoted := AnsiString(sqlite3_column_text(stmt, 0));
+    Expect((quoted = literal) and
+      (AnsiString(sqlite3_column_text(stmt, 1)) = literal) and
+      (AnsiString(sqlite3_column_text(stmt, 2)) = display),
+      'quote and unistr_quote of ' + expr + ' -> ' + literal + ', text -> ' + display);
+    sqlite3_finalize(stmt);
+
+    sql := 'SELECT typeof(x) = ''real'' AND x IS (' + expr + ') FROM (SELECT ' +
+           quoted + ' AS x)';
+    rc := sqlite3_prepare_v2(db, PAnsiChar(sql), -1, @stmt, nil);
+    if rc = SQLITE_OK then rc := sqlite3_step(stmt);
+    Expect((rc = SQLITE_ROW) and (sqlite3_column_int(stmt, 0) = 1),
+      'reparse ' + quoted + ' as the real value of ' + expr);
+    sqlite3_finalize(stmt);
+  end;
+
+begin
+  { func.test 16.2. Infinity needs a numeric SQL literal even though
+    ordinary text conversion still displays Inf. }
+  CheckReal('4.2e+859', '9.0e+999', 'Inf');
+  CheckReal('-7.8e+904', '-9.0e+999', '-Inf');
+  CheckReal('1e999+0.0', '9.0e+999', 'Inf');
+  CheckReal('0.0', '0.0', '0.0');
+  CheckReal('-0.0', '0.0', '0.0');
+  CheckReal('5e-324', '4.9406564584124654e-324', '4.9406564584124654e-324');
+  CheckReal('1.7976931348623157e308', '1.7976931348623157e+308', '1.7976931348623157e+308');
+end;
+
 {$ifndef SQLITE_UNTESTABLE}
 procedure TestInternalAffinity(db: PTsqlite3);
 const
@@ -239,6 +513,11 @@ begin
   ExpectEq(rc, SQLITE_MISUSE, 'T3 create_function bad nArg');
 
   TestFunctionArgs(db);
+  TestAuxData(db);
+  TestHaltDestructors(db);
+  TestLikelihood(db);
+  TestBlobFormatting(db);
+  TestQuoteReal(db);
 {$ifndef SQLITE_UNTESTABLE}
   TestInternalAffinity(db);
 {$endif}

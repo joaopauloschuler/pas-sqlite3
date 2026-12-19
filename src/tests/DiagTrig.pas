@@ -19,137 +19,115 @@
   adopts the same public-domain posture.
 }
 {$I ../passqlite3.inc}
-{
-  DiagTrig — runtime probe for AFTER INSERT trigger fire.
-
-  Tasklist 6.23 ("BEFORE / AFTER INSERT triggers") landed the trigger
-  body compiler (codeRowTrigger / codeTriggerProgram / transferParseError)
-  plus parse-time fixes for sqlite3FinishTrigger.  CREATE TRIGGER now
-  parses cleanly and the structural call into sqlite3CodeRowTrigger
-  from sqlite3Insert is wired.
-
-  KNOWN BUG (open): an INSERT that actually fires an AFTER trigger
-  crashes during sqlite3_finalize with `free(): double free detected
-  in tcache 2`.  gdb backtrace shows the parent VDBE's aOp/nOp seen by
-  vdbeFreeOpArray are corrupted (small bogus pointer + huge nOp).
-  Suspect: sub-vdbe / parent-vdbe lifecycle interaction in
-  codeRowTrigger or in nested sqlite3Insert codegen against the
-  sub-Parse.
-
-  This program intentionally exercises the failing path so the bug
-  is visible in the test tree.  Until the bisect lands, running
-  this binary is expected to print the C-reference outcome and
-  abort with the double-free on the Pascal side.
-
-  Build: bash src/tests/build.sh
-  Run:   LD_LIBRARY_PATH=$PWD/src bin/DiagTrig
-}
+{ Compare INSERT trigger results and stored rows with the C library. }
 program DiagTrig;
 
 uses
-  SysUtils,
-  passqlite3types, passqlite3util, passqlite3vdbe,
-  passqlite3main, csqlite3;
+  DiagCommon;
 
-procedure RunPas;
-var
-  db: PTsqlite3;
-  pStmt: PVdbe;
-  rcs: i32;
-begin
-  db := nil;
-  if sqlite3_open(':memory:', @db) <> 0 then begin
-    WriteLn('  open failed'); Exit;
-  end;
-
-  pStmt := nil;
-  sqlite3_prepare_v2(db, 'CREATE TABLE t(a)', -1, @pStmt, nil);
-  if pStmt <> nil then begin
-    while sqlite3_step(pStmt) = SQLITE_ROW do;
-    sqlite3_finalize(pStmt);
-  end;
-  pStmt := nil;
-  sqlite3_prepare_v2(db, 'CREATE TABLE log(n)', -1, @pStmt, nil);
-  if pStmt <> nil then begin
-    while sqlite3_step(pStmt) = SQLITE_ROW do;
-    sqlite3_finalize(pStmt);
-  end;
-
-  pStmt := nil;
-  rcs := sqlite3_prepare_v2(db,
-    'CREATE TRIGGER tr AFTER INSERT ON t BEGIN '
-    + '  INSERT INTO log VALUES(NEW.a); '
-    + 'END',
-    -1, @pStmt, nil);
-  WriteLn('  Pas CREATE TRIGGER prepare rc=', rcs);
-  if pStmt <> nil then begin
-    while sqlite3_step(pStmt) = SQLITE_ROW do;
-    sqlite3_finalize(pStmt);
-  end;
-
-  WriteLn('  Pas about to INSERT — KNOWN-CRASH path:');
-  pStmt := nil;
-  rcs := sqlite3_prepare_v2(db, 'INSERT INTO t VALUES(7)', -1, @pStmt, nil);
-  WriteLn('  Pas INSERT prepare rc=', rcs);
-  if pStmt <> nil then begin
-    rcs := sqlite3_step(pStmt);
-    WriteLn('  Pas INSERT step rc=', rcs);
-    sqlite3_finalize(pStmt);     { ← double-free triggers here today }
-  end;
-
-  pStmt := nil;
-  if (sqlite3_prepare_v2(db, 'SELECT n FROM log', -1, @pStmt, nil) = 0)
-    and (pStmt <> nil) then begin
-    if sqlite3_step(pStmt) = SQLITE_ROW then
-      WriteLn('  Pas log.n = ', sqlite3_column_int(pStmt, 0))
-    else
-      WriteLn('  Pas log empty (trigger did not fire)');
-    sqlite3_finalize(pStmt);
-  end;
-  sqlite3_close(db);
-end;
-
-procedure RunC;
-var
-  db: Pcsq_db;
-  pStmt: Pcsq_stmt;
-  pTail: PChar;
-  pErr: PChar;
-begin
-  db := nil;
-  if csq_open(':memory:', db) <> 0 then Exit;
-  pErr := nil;
-  csq_exec(db, 'CREATE TABLE t(a)', nil, nil, pErr);
-  csq_exec(db, 'CREATE TABLE log(n)', nil, nil, pErr);
-  csq_exec(db,
-    'CREATE TRIGGER tr AFTER INSERT ON t BEGIN '
-    + '  INSERT INTO log VALUES(NEW.a); '
-    + 'END',
-    nil, nil, pErr);
-  csq_exec(db, 'INSERT INTO t VALUES(7)', nil, nil, pErr);
-
-  pStmt := nil; pTail := nil;
-  if (csq_prepare_v2(db, 'SELECT n FROM log', -1, pStmt, pTail) = 0)
-    and (pStmt <> nil) then begin
-    if csq_step(pStmt) = SQLITE_ROW then
-      WriteLn('  C   log.n = ', csq_column_int(pStmt, 0))
-    else
-      WriteLn('  C   log empty');
-    csq_finalize(pStmt);
-  end;
-  csq_close(db);
-end;
+const
+  Audit =
+    'CREATE TABLE log(stage,id,x);' +
+    'CREATE TRIGGER bi BEFORE INSERT ON t BEGIN ' +
+    '  INSERT INTO log VALUES(''before'',new._rowid_,new.x); END;' +
+    'CREATE TRIGGER ai AFTER INSERT ON t BEGIN ' +
+    '  INSERT INTO log VALUES(''after'',new._rowid_,new.x); END;';
+  ReadAudit = 'SELECT stage,id,typeof(id),x,typeof(x) FROM log ORDER BY rowid';
+  Plain = 'CREATE TABLE t(x TEXT);' + Audit;
+  WithKey = 'CREATE TABLE t(id INTEGER PRIMARY KEY,x TEXT);' + Audit;
+  Generated =
+    'CREATE TABLE t(x, v AS (x+1), id INTEGER PRIMARY KEY, s AS (x+id) STORED);' +
+    'CREATE TABLE log(id,v,s); CREATE TRIGGER bi BEFORE INSERT ON t BEGIN ' +
+    '  INSERT INTO log VALUES(new.id,new.v,new.s); END;';
+  InvalidTarget = 'INSERT INTO t(x,v,id) SELECT 2,3,7';
+  InsertView =
+    'CREATE TABLE t(id INTEGER PRIMARY KEY,x TEXT UNIQUE);' +
+    'CREATE VIEW v AS SELECT id,x FROM t;' +
+    'CREATE TRIGGER ins INSTEAD OF INSERT ON v BEGIN ' +
+    '  INSERT INTO t(x,id) SELECT new.x,new.id; END;';
+  ViewReturning = 'INSERT INTO v VALUES(1,2) RETURNING id,x;';
+  ReadSchema = 'SELECT type,name,tbl_name,sql FROM sqlite_schema ORDER BY name';
 
 begin
-  WriteLn('=== DiagTrig: AFTER INSERT trigger fire ===');
-  WriteLn('Expected: log.n = 7 on both sides.');
-  WriteLn('Status:   Pas KNOWN-CRASH on the INSERT finalize.');
-  WriteLn;
-  WriteLn('C reference:');
-  RunC;
-  WriteLn;
-  WriteLn('Pascal:');
-  RunPas;       { may abort here with double-free }
-  WriteLn;
-  WriteLn('If this line printed, the leak is fixed — flip 6.23 [~] to [X].');
+  ProbeRows('AFTER INSERT reads NEW.a',
+    'CREATE TABLE t(a); CREATE TABLE log(n);' +
+    'CREATE TRIGGER tr AFTER INSERT ON t BEGIN INSERT INTO log VALUES(NEW.a); END;' +
+    'INSERT INTO t VALUES(7);', 'SELECT n FROM log');
+
+  { Adapted from ../sqlite3/test/triggerC.test, triggerC-4.1.2..4. }
+  ProbeRows('rowid affinity before and after INSERT', Plain +
+    'INSERT INTO t VALUES(1);' +
+    'INSERT INTO t(rowid,x) VALUES(45,45);' +
+    'INSERT INTO t(rowid,x) VALUES(-42.0,-42.0);', ReadAudit);
+  ProbeRows('explicit, NULL and omitted rowids', Plain +
+    'INSERT INTO t(x,oid) VALUES(''a'',''67''),(''b'',NULL);' +
+    'INSERT INTO t(_rowid_,x) SELECT 32,''c'';' +
+    'INSERT INTO t DEFAULT VALUES;', ReadAudit);
+  ProbeRows('shadowed rowid and INTEGER PRIMARY KEY aliases',
+    'CREATE TABLE t(rowid TEXT,id INTEGER PRIMARY KEY,x);' + Audit +
+    'INSERT INTO t(rowid,x) VALUES(''data'',1);' +
+    'INSERT INTO t(oid,x) VALUES(21,2);' +
+    'INSERT INTO t(x,id) SELECT 3,22;', ReadAudit);
+
+  { total_changes() sees the BEFORE audit write on the second evaluation
+    of a VALUES rowid. SELECT results are materialized before the trigger. }
+  ProbeRows('single VALUES key evaluated on both sides of BEFORE', WithKey +
+    'INSERT INTO t VALUES(total_changes(),1);', ReadAudit);
+  ProbeRows('SELECT keys evaluated once before any trigger', WithKey +
+    'INSERT INTO t SELECT total_changes(),1;' +
+    'INSERT INTO t SELECT total_changes(),2 UNION ALL SELECT total_changes()+1,3;',
+    ReadAudit);
+  { insert.c:953..958. A WITH attached to a single VALUES tuple goes
+    away with the wrapper. A WITH on INSERT or SELECT stays visible. }
+  ProbeRows('WITH scope for rowid subqueries', WithKey +
+    'CREATE TABLE c(n); INSERT INTO c VALUES(7);' +
+    'INSERT INTO t WITH c AS (SELECT 2) VALUES((SELECT * FROM c),1);' +
+    'WITH c AS (SELECT 3) INSERT INTO t VALUES((SELECT * FROM c),2);' +
+    'INSERT INTO t WITH c AS (SELECT 4) SELECT (SELECT * FROM c),3;' +
+    'INSERT INTO t WITH c AS (SELECT 5) VALUES(total_changes(),4);',
+    ReadAudit);
+
+  ProbeRows('RAISE(IGNORE) skips only the matching row', Plain +
+    'CREATE TRIGGER skip BEFORE INSERT ON t WHEN new.rowid=7 BEGIN ' +
+    '  SELECT RAISE(IGNORE); END;',
+    'INSERT INTO t(rowid,x) VALUES(7,1),(8,2) RETURNING rowid,x');
+  ProbeRows('invalid rowid rejected before RAISE(IGNORE)',
+    'CREATE TABLE t(x);' +
+    'CREATE TRIGGER skip BEFORE INSERT ON t BEGIN SELECT RAISE(IGNORE); END;',
+    'INSERT INTO t(rowid,x) VALUES(1.5,1)');
+  { 9.4.8.f.3.ab. The temporary source for RETURNING column names must
+    not keep either implicit or explicit indexes alive after DROP. }
+  ProbeRows('RETURNING on an INSTEAD OF INSERT view', InsertView, ViewReturning);
+  ProbeRows('reuse the automatic index name after view RETURNING',
+    InsertView + ViewReturning +
+    'DROP TRIGGER ins; DROP TABLE t; DROP VIEW v;' +
+    'CREATE TABLE t(x TEXT UNIQUE,id);', ReadSchema);
+  ProbeRows('reuse an explicit index name after rolled back view RETURNING',
+    InsertView + 'CREATE INDEX ix ON t(x); BEGIN;' + ViewReturning +
+    'ROLLBACK; DROP VIEW v; DROP TABLE t;' +
+    'CREATE TABLE t2(y); CREATE INDEX ix ON t2(y);', ReadSchema);
+  ProbeRows('UPSERT on rowid runs BEFORE even for conflict', WithKey +
+    'INSERT INTO t(rowid,x) VALUES(12,1),(12,2) ' +
+    'ON CONFLICT(id) DO UPDATE SET x=excluded.x;', ReadAudit);
+  ProbeRows('positional key after a generated column',
+    'CREATE TABLE t(x, g AS (id+x) STORED, id INTEGER PRIMARY KEY);' +
+    'CREATE TABLE log(id,g); CREATE TRIGGER bi BEFORE INSERT ON t BEGIN ' +
+    '  INSERT INTO log VALUES(new.id,new.g); END;' +
+    'INSERT INTO t VALUES(2,20),(3,NULL);', 'SELECT id,g FROM log ORDER BY rowid');
+  { insert.c:1088..1095. Reject generated columns before compiling
+    the source or running any trigger. Check the error and both tables. }
+  ProbeRows('reject VIRTUAL INSERT target', Generated, InvalidTarget);
+  ProbeRows('reject STORED INSERT target', Generated,
+    'INSERT INTO t(x,s,id) VALUES(2,3,7)');
+  ProbeRows('rejected INSERT leaves target and audit empty', Generated +
+    InvalidTarget, 'SELECT (SELECT count(*) FROM t),(SELECT count(*) FROM log)');
+  ProbeRows('compute both generated columns for BEFORE and INSERT', Generated +
+    'INSERT INTO t(x,id) SELECT 2,7;',
+    'SELECT t.id,t.v,t.s,log.id,log.v,log.s FROM t,log');
+  ProbeRows('WITHOUT ROWID key keeps text affinity',
+    'CREATE TABLE t(id TEXT PRIMARY KEY,x) WITHOUT ROWID;' +
+    'CREATE TABLE log(id,x); CREATE TRIGGER bi BEFORE INSERT ON t BEGIN ' +
+    '  INSERT INTO log VALUES(new.id,new.x); END;' +
+    'INSERT INTO t VALUES(''abc'',1),(2,3);', 'SELECT id,typeof(id),x FROM log ORDER BY rowid');
+  Halt(DiagExitCode);
 end.

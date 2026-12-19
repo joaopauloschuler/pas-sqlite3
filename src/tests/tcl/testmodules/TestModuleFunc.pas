@@ -9,6 +9,7 @@
     * randstr               — randStr            (test_func.c:40)
     * test_destructor       — test_destructor     (test_func.c:91)
     * test_destructor_count — test_destructor_count (test_func.c:139)
+    * test_auxdata          — test_auxdata        (test_func.c:184)
     * test_error            — test_error          (test_func.c:212)
     * test_counter          — counterFunc         (test_func.c:233)
     * test_isolation        — test_isolation      (test_func.c:268)
@@ -17,6 +18,7 @@
     * test_extract          — test_extract        (test_func.c:441)
     * test_decode           — test_decode         (test_func.c:489)
     * test_zeroblob         — test_zeroblob       (test_func.c:566)
+    * test_frombind         — test_frombind       (test_func.c:636)
     * hex_to_utf16be        — testHexToUtf16be    (test_func.c:350)
     * hex_to_utf16le        — testHexToUtf16le    (test_func.c:404)
   Aggregate:
@@ -34,8 +36,8 @@
   sqlite3VdbeSerialTypeLen + sqlite3GetVarint, all exported from the
   engine (passqlite3vdbe / passqlite3util).
 
-  Not ported: test_destructor16, test_auxdata, test_frombind,
-  install_fts3_rank_function.  test_getsubtype/test_setsubtype ported
+  Not ported: test_destructor16, install_fts3_rank_function.
+  test_getsubtype/test_setsubtype ported
   (task 6.40.8).
   Md5_Register is registered as an auto-extension elsewhere is N/A here.
 
@@ -175,6 +177,41 @@ begin
   sqlite3_aggregate_context(context, 2048);
   sqlite3_result_text(context, sqlite3_errmsg(PTsqlite3(db)), -1,
     SQLITE_TRANSIENT);
+end;
+
+{ test_func.c:184–215. Report cache hits, then replace each non-NULL
+  argument's cached copy. NULL arguments leave zero bytes in the result. }
+procedure test_auxdata(context: Psqlite3_context; argc: cint;
+  argv: PPsqlite3_value); cdecl;
+var
+  zRet, z, zAux: PAnsiChar;
+  i, n: cint;
+begin
+  zRet := testContextMalloc(context, 2 * argc);
+  if zRet = nil then Exit;
+  FillChar(zRet^, 2 * argc, 0);
+  for i := 0 to argc - 1 do
+  begin
+    z := sqlite3_value_text(argv[i]);
+    if z = nil then Continue;
+    zAux := sqlite3_get_auxdata(context, i);
+    if zAux <> nil then
+    begin
+      zRet[2*i] := '1';
+      Assert(StrComp(zAux, z) = 0);
+    end
+    else
+      zRet[2*i] := '0';
+    n := StrLen(z) + 1;
+    zAux := testContextMalloc(context, n);
+    if zAux <> nil then
+    begin
+      Move(z^, zAux^, n);
+      sqlite3_set_auxdata(context, i, zAux, @testFreeXDel);
+    end;
+    zRet[2*i+1] := ' ';
+  end;
+  sqlite3_result_text(context, zRet, 2 * argc - 1, @testFreeXDel);
 end;
 
 { test_func.c:212 test_error — return arg[0] as the error message; if a
@@ -518,6 +555,22 @@ begin
   sqlite3_result_int(context, cint(sqlite3_value_subtype(pArg[0])));
 end;
 
+{ test_func.c:636–648 test_frombind — one bit per parameter among
+  the first 63 arguments. }
+procedure test_frombind(context: Psqlite3_context; argc: cint;
+  argv: PPsqlite3_value); cdecl;
+var
+  mask: Int64;
+  i: cint;
+begin
+  mask := 0;
+  if argc > 63 then argc := 63;
+  for i := 0 to argc - 1 do
+    if sqlite3_value_frombind(argv[i]) <> 0 then
+      mask := mask or (Int64(1) shl i);
+  sqlite3_result_int64(context, mask);
+end;
+
 { test_func.c:649 test_setsubtype — return the value V with its subtype
   changed to T. }
 procedure test_setsubtype(context: Psqlite3_context; argc: cint;
@@ -546,7 +599,7 @@ type
 function registerTestFunctions(db: PTsqlite3; pzErrMsg: PPAnsiChar;
   pThunk: Pointer): cint; cdecl;
 const
-  aFuncs: array[0..14] of TTestFuncDef = (
+  aFuncs: array[0..16] of TTestFuncDef = (
     (zName: 'randstr';               nArg: 2;
        eTextRep: SQLITE_UTF8; xFunc: @randStr),
     (zName: 'hex_to_utf16be';         nArg: 1;
@@ -557,6 +610,8 @@ const
        eTextRep: SQLITE_UTF8; xFunc: @test_destructor),
     (zName: 'test_destructor_count';  nArg: 0;
        eTextRep: SQLITE_UTF8; xFunc: @test_destructor_count),
+    (zName: 'test_auxdata';           nArg: -1;
+       eTextRep: SQLITE_UTF8; xFunc: @test_auxdata),
     (zName: 'test_error';             nArg: 1;
        eTextRep: SQLITE_UTF8; xFunc: @test_error),
     (zName: 'test_error';             nArg: 2;
@@ -577,7 +632,9 @@ const
        eTextRep: SQLITE_UTF8; xFunc: @test_getsubtype),
     (zName: 'test_setsubtype';         nArg: 2;
        eTextRep: SQLITE_UTF8 or SQLITE_RESULT_SUBTYPE;
-       xFunc: @test_setsubtype)
+       xFunc: @test_setsubtype),
+    (zName: 'test_frombind';           nArg: -1;
+       eTextRep: SQLITE_UTF8; xFunc: @test_frombind)
   );
 var
   i: cint;

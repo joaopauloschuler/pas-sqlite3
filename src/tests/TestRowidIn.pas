@@ -49,6 +49,38 @@ var
   db: PTsqlite3;
   failures: i32 = 0;
 
+{ select.c:1384..1405. Each direct producer adds its rows to the
+  filter. A sorter leaves the IN index as the only membership test. }
+procedure CheckSetFilter(const rhs: AnsiString; expectedAdds: i32);
+var
+  stmt: PVdbe;
+  sql: AnsiString;
+  i, adds, probes: i32;
+begin
+  sql := 'SELECT x FROM q WHERE x IN (' + rhs + ')';
+  stmt := nil;
+  if sqlite3_prepare_v2(db, PAnsiChar(sql), -1, @stmt, nil) <> SQLITE_OK then
+  begin
+    WriteLn('FAIL  prepare ', sql);
+    Inc(failures);
+    Exit;
+  end;
+  adds := 0;
+  probes := 0;
+  for i := 0 to stmt^.nOp - 1 do
+    case sqlite3VdbeGetOp(stmt, i)^.opcode of
+      OP_FilterAdd: Inc(adds);
+      OP_Filter: Inc(probes);
+    end;
+  sqlite3_finalize(stmt);
+  if (adds = expectedAdds) and (probes = Ord(expectedAdds > 0)) then
+    WriteLn('PASS  IN filter for ', rhs)
+  else begin
+    WriteLn('FAIL  ', sql, ' FilterAdd=', adds, ' Filter=', probes);
+    Inc(failures);
+  end;
+end;
+
 { XFail — known-broken probe.  Surfaces the divergence each run but does
   NOT fail the gate; flips to a hard FAIL the day Pas catches up to C
   (the unexpected-PASS becomes a signal to remove the XFail wrapper). }
@@ -141,6 +173,51 @@ begin
   RcExpect(db,'a IN (SELECT b*10 FROM t) (general column)',
          'SELECT a FROM t WHERE a IN (SELECT b*10 FROM t)',
          '10,20,30', failures);
+
+  { insert.c:679..755 — a scalar subquery starts a UNION ALL chain.
+    A later pair of constants can still start a VALUES coroutine. Both
+    arms must reach the same IN index and Bloom filter (select.c:1394..1405). }
+  RcRunDdl(db,'CREATE TABLE q(g PRIMARY KEY,x)');
+  RcRunDdl(db,'INSERT INTO q VALUES(1,2),(2,5),(3,3)');
+  CheckSetFilter('SELECT b FROM t ORDER BY b', 0);
+  CheckSetFilter('SELECT b FROM t ORDER BY rowid', 1);
+  CheckSetFilter('SELECT row_number() OVER () FROM t ORDER BY 1', 0);
+  CheckSetFilter('SELECT row_number() OVER () FROM t ORDER BY 1 LIMIT 2', 0);
+  CheckSetFilter('SELECT 1 UNION ALL SELECT row_number() OVER ()+1', 2);
+  RcRunDdl(db,'CREATE TABLE saved(v)');
+  RcRunDdl(db,'CREATE TABLE audit(v)');
+  RcRunDdl(db,'CREATE TRIGGER ins AFTER INSERT ON saved BEGIN ' +
+              'INSERT INTO audit VALUES(new.v); END');
+  RcRunDdl(db,'CREATE TRIGGER del AFTER DELETE ON q BEGIN ' +
+              'INSERT INTO audit VALUES(old.x); END');
+  RcRunDdl(db,'INSERT INTO saved SELECT x FROM q ' +
+              'WHERE x IN (VALUES((SELECT 2)),(1),(3))');
+  RcExpect(db,'IN reads both the scalar and coroutine arms',
+         'SELECT v FROM saved ORDER BY rowid', '2,3', failures);
+  RcExpect(db,'INSERT trigger observes each match once',
+         'SELECT v FROM audit ORDER BY rowid', '2,3', failures);
+  RcExpect(db,'IN reads both constant rows after a scalar',
+         'SELECT x FROM q WHERE x IN (VALUES((SELECT 2)),(5),(3)) ORDER BY rowid',
+         '2,5,3', failures);
+  RcExpect(db,'NOT IN excludes the scalar and coroutine matches',
+         'SELECT x FROM q WHERE x NOT IN (VALUES((SELECT 2)),(1),(3))',
+         '5', failures);
+  RcExpect(db,'IN reads the scalar after a VALUES coroutine',
+         'SELECT x FROM q WHERE x IN (VALUES(5),(3),((SELECT 2))) ORDER BY rowid',
+         '2,5,3', failures);
+  RcExpect(db,'IN reads a standalone VALUES coroutine',
+         'SELECT x FROM q WHERE x IN (VALUES(2),(1),(3)) ORDER BY rowid',
+         '2,3', failures);
+  db^.dbOptFlags := SQLITE_BloomFilter;
+  RcExpect(db,'IN reads both arms with Bloom filtering disabled',
+         'SELECT x FROM q WHERE x IN (VALUES((SELECT 2)),(1),(3)) ORDER BY rowid',
+         '2,3', failures);
+  db^.dbOptFlags := 0;
+  RcRunDdl(db,'DELETE FROM q WHERE (g,x) IN (VALUES(1,(SELECT 2)),(2,1),(3,3))');
+  RcExpect(db,'row-value IN deletes only the matching pairs',
+         'SELECT x FROM q ORDER BY rowid', '5', failures);
+  RcExpect(db,'INSERT and DELETE triggers observe the same matches',
+         'SELECT v FROM audit ORDER BY rowid', '2,3,2,3', failures);
 
   sqlite3_close(db);
 

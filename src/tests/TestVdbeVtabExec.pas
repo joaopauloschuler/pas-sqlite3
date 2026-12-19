@@ -812,14 +812,21 @@ begin
   v := CreateMinVdbe(@db, 4);
   sqlite3VdbeAddOp2(v, OP_Init, 0, 1);
   sqlite3VdbeAddOp4(v, OP_VCheck, 0, 2, 0, PAnsiChar(pTabBlob), P4_TABLEREF);
+  sqlite3VdbeAddOp2(v, OP_ResultRow, 2, 1);
   sqlite3VdbeAddOp2(v, OP_Halt, 0, 0);
   v^.eVdbeState := VDBE_RUN_STATE;
   rc := sqlite3VdbeExec(v);
+  ExpectEq(rc, SQLITE_ROW, 'T12b rc=ROW');
+  if rc = SQLITE_ROW then begin
+    Check('T12b reg2 is text', (v^.aMem[2].flags and MEM_Str) <> 0);
+    Check('T12b reg2 = error string',
+          StrComp(v^.aMem[2].z, PAnsiChar('corruption detected')) = 0);
+    rc := sqlite3VdbeExec(v);
+  end;
   ExpectEq(rc, SQLITE_DONE, 'T12b rc=DONE');
   ExpectEq(gIntegrityCount, 1, 'T12b xIntegrity fired');
-  Check('T12b reg2 is text', (v^.aMem[2].flags and MEM_Str) <> 0);
-  Check('T12b reg2 = error string',
-        StrComp(v^.aMem[2].z, PAnsiChar('corruption detected')) = 0);
+  Check('T12b output released',
+    (v^.aMem[2].flags = MEM_Undefined) and (v^.aMem[2].szMalloc = 0));
   sqlite3VdbeDelete(v);
 
   { ----- (c) error rc: xIntegrity returns nonzero → abort ----- }

@@ -73,6 +73,26 @@ begin
   if pStmt <> nil then sqlite3_finalize(pStmt);
 end;
 
+{ The shell reads the column count before the first sqlite3_step.
+  OP_ResultRow can hide incorrect metadata by resetting that count. }
+procedure ExpectColumnCount(const label_, sql: AnsiString; want: i32);
+var
+  pStmt: PVdbe;
+  rcs, got: i32;
+begin
+  pStmt := nil;
+  rcs := sqlite3_prepare_v2(db, PAnsiChar(sql), -1, @pStmt, nil);
+  got := sqlite3_column_count(pStmt);
+  if (rcs = SQLITE_OK) and (got = want) then
+    WriteLn('PASS  ', label_, ' -> ', got)
+  else begin
+    WriteLn('FAIL  ', label_, ' (prepare rc=', rcs, ', want=', want, ', got=', got, ')');
+    WriteLn('      sql:  ', sql);
+    Inc(failures);
+  end;
+  if pStmt <> nil then sqlite3_finalize(pStmt);
+end;
+
 begin
   if sqlite3_open(':memory:', @db) <> SQLITE_OK then begin
     WriteLn('open failed');
@@ -398,6 +418,393 @@ begin
            'SELECT sum(val) FILTER(WHERE max(val)>0) OVER () FROM g', '100', failures);
   RjExpect(db, 'T82 window argument retains the correlated aggregate',
            'SELECT sum((SELECT sum(g.val) FROM dst)) OVER () FROM g', '133', failures);
+
+  { resolve.c:39..46,91,1330..1352 — copying an alias to another
+    SELECT increases the depth of direct aggregates only. The walker
+    skips aggregates inside a scalar subquery in the copied expression. }
+  RjRunDdl(db, 'DELETE FROM saved');
+  RjRunDdl(db, 'CREATE TABLE audit(v)');
+  RjRunDdl(db, 'CREATE TRIGGER tr AFTER INSERT ON saved BEGIN ' +
+               'INSERT INTO audit VALUES(new.v); END');
+  ExpectError('T83 copied scalar sum has no accumulator at its new depth',
+              'INSERT INTO saved SELECT (SELECT sum(g.val) FROM dst) AS s ' +
+              'FROM g HAVING (SELECT s)>0', 'misuse of aggregate: sum()');
+  ExpectError('T84 a deeper reference preserves the original max depth',
+              'SELECT (SELECT max(g.val) FROM dst)+1 AS m FROM g GROUP BY grp ' +
+              'HAVING (SELECT (SELECT m FROM dst))>0', 'misuse of aggregate: max()');
+  RjRunDdl(db, 'INSERT INTO saved SELECT (SELECT sum(g.val) FROM dst) AS s ' +
+               'FROM g GROUP BY grp HAVING (SELECT s FROM dst)>0');
+  RjExpect(db, 'T85 rejected inserts leave both tables empty',
+           'SELECT (SELECT count(*) FROM saved), (SELECT count(*) FROM audit)',
+           '0|0', failures);
+  RjRunDdl(db, 'INSERT INTO saved SELECT count(*) AS n FROM g ' +
+               'HAVING (SELECT n FROM dst)=5');
+  RjExpect(db, 'T86 direct count alias reads the outer count and fires the trigger',
+           'SELECT saved.v,audit.v FROM saved,audit', '5|5', failures);
+  RjExpect(db, 'T87 inner column shadows the outer alias',
+           'SELECT (SELECT sum(g.val) FROM dst) AS v FROM g ' +
+           'HAVING (SELECT v FROM dst ORDER BY v)=3', '133', failures);
+  RjExpect(db, 'T88 direct FILTER aggregate alias is visible in an inner WHERE',
+           'SELECT sum(val) FILTER(WHERE grp=''a'') AS s FROM g ' +
+           'HAVING EXISTS(SELECT 1 FROM dst WHERE v=s)', '3', failures);
+  RjExpect(db, 'T89 a direct alias already refers to an enclosing SELECT',
+           'SELECT (SELECT sum(g.val) AS s FROM dst GROUP BY v ' +
+           'HAVING (SELECT s)>2) FROM g', '133', failures);
+  ExpectError('T90 the outer sum does not qualify the inner HAVING',
+              'SELECT (SELECT sum(g.val) AS s FROM dst HAVING (SELECT s)>2) FROM g',
+              'HAVING clause on a non-aggregate query');
+
+  { resolve.c:674..683,1292..1334 — aggregate arguments, ORDER BY and
+    FILTER all use the alias owner's NC_AllowAgg and NC_AllowWin. }
+  RjRunDdl(db, 'DELETE FROM saved');
+  RjRunDdl(db, 'DELETE FROM audit');
+  ExpectError('T91 an aggregate FILTER cannot read an aggregate alias',
+              'INSERT INTO saved SELECT count(*) AS s FROM g ' +
+              'ORDER BY sum(val) FILTER(WHERE s=2)', 'misuse of aliased aggregate s');
+  ExpectError('T92 short-circuiting WHERE cannot hide an invalid FILTER',
+              'INSERT INTO saved SELECT count(*) AS s FROM g ' +
+              'WHERE 1 OR sum(val) FILTER(WHERE s=2)', 'misuse of aliased aggregate s');
+  RjRunDdl(db, 'INSERT INTO saved SELECT max(val) FILTER(WHERE grp=''a'') AS s ' +
+               'FROM g WHERE 1 OR sum(s)');
+  RjExpect(db, 'T93 invalid aggregate arguments cannot insert or fire a trigger',
+           'SELECT (SELECT count(*) FROM saved), (SELECT count(*) FROM audit)',
+           '0|0', failures);
+  ExpectError('T94 aggregate ORDER BY has the same alias restrictions',
+              'SELECT count(*) AS s FROM g ORDER BY sum(val ORDER BY s)',
+              'misuse of aliased aggregate s');
+  ExpectError('T95 alias owner remains inside an aggregate across a subquery',
+              'SELECT (SELECT sum(g.val) FROM dst) AS s FROM g HAVING sum((SELECT s))',
+              'misuse of aliased aggregate s');
+  ExpectError('T96 invalid aggregate still resolves its argument',
+              'SELECT sum(sum(val)) OVER () AS s FROM g WHERE (SELECT 1 WHERE sum(s))',
+              'misuse of aliased window function s');
+  ExpectError('T97 invalid aggregate skips its FILTER',
+              'SELECT sum(sum(val)) OVER () AS s FROM g ' +
+              'WHERE (SELECT 1 WHERE sum(val) FILTER(WHERE s=2))',
+              'misuse of aggregate function sum()');
+  RjExpect(db, 'T98 a window FILTER can read an aggregate alias',
+           'SELECT count(*) AS s FROM g ORDER BY sum(val) FILTER(WHERE s>0) OVER ()',
+           '5', failures);
+
+  ExpectError('T99 aggregate ORDER BY rejects a window alias containing a sum',
+              'INSERT INTO saved SELECT sum(sum(val)) OVER () AS s FROM g ' +
+              'GROUP BY grp ORDER BY sum(val ORDER BY s)',
+              'misuse of aliased aggregate s');
+
+  { resolve.c:1797..1824 — test for a result position before expanding
+    names. A constant alias groups every input row together. }
+  RjRunDdl(db, 'INSERT INTO saved SELECT val FROM ' +
+               '(SELECT 2 AS k,val FROM g GROUP BY k)');
+  RjExpect(db, 'T100 a constant alias produces one insert and one trigger call',
+           'SELECT (SELECT count(*) FROM saved), (SELECT count(*) FROM audit)',
+           '1|1', failures);
+  RjExpect(db, 'T101 an alias can exceed the number of result columns',
+           'SELECT 99 AS k,count(*) FROM g GROUP BY k', '99|5', failures);
+  RjExpect(db, 'T102 positions still identify the second result column',
+           'SELECT 2 AS k,grp,count(*) FROM g GROUP BY 2 ORDER BY 2 DESC',
+           '2|c|1;2|b|2;2|a|2', failures);
+  RjExpect(db, 'T103 a constant in an ORDER BY expression leaves the next key decisive',
+           'SELECT 2 AS k,grp,count(*) FROM g GROUP BY grp ORDER BY +k DESC,grp',
+           '2|a|2;2|b|2;2|c|1', failures);
+  ExpectError('T104 a literal GROUP BY position is range checked',
+              'SELECT 99 AS k FROM g GROUP BY 99',
+              '1st GROUP BY term out of range - should be between 1 and 1');
+
+  { 9.4.divbug.17.e — FILTER and OVER share EP_WinFunc. An aggregate
+    with just FILTER can still sort the rows that pass its predicate. }
+  RjExpect(db, 'T105 ordered sum filters the input rows',
+           'SELECT sum(1 ORDER BY val) FILTER(WHERE val=2) FROM g',
+           '1', failures);
+  RjExpect(db, 'T106 filtered ordered aggregates with no matching rows',
+           'SELECT sum(val ORDER BY grp) FILTER(WHERE 0), ' +
+           'count(val ORDER BY grp) FILTER(WHERE 0) FROM g',
+           'NULL|0', failures);
+  RjExpect(db, 'T107 DISTINCT removes repeated keys after filtering',
+           'SELECT group_concat(DISTINCT grp ORDER BY grp DESC) ' +
+           'FILTER(WHERE val<100) FROM g', 'b,a', failures);
+  RjExpect(db, 'T108 HAVING subquery reads the ordered aggregate alias',
+           'SELECT sum(val ORDER BY val) FILTER(WHERE val<20) AS s ' +
+           'FROM g HAVING (SELECT s)=13', '13', failures);
+  RjRunDdl(db, 'DELETE FROM saved');
+  RjRunDdl(db, 'DELETE FROM audit');
+  RjRunDdl(db, 'INSERT INTO saved SELECT group_concat(val,'':'' ORDER BY val DESC) ' +
+               'FILTER(WHERE val<>10) AS s FROM g GROUP BY grp ' +
+               'HAVING s IS NOT NULL ORDER BY grp');
+  RjExpect(db, 'T109 grouped insert and trigger preserve the ordered values',
+           'SELECT saved.v,audit.v FROM saved JOIN audit USING(v) ORDER BY saved.rowid',
+           '2:1|2:1;20|20;100|100', failures);
+  ExpectError('T110 scalar FILTER takes precedence over ORDER BY',
+              'INSERT INTO saved SELECT abs(val ORDER BY grp) FILTER(WHERE val>1) FROM g',
+              'FILTER may not be used with non-aggregate abs()');
+  ExpectError('T111 scalar ORDER BY identifies the function',
+              'SELECT abs(val ORDER BY grp) FROM g',
+              'ORDER BY may not be used with non-aggregate abs()');
+  ExpectError('T112 an ordered aggregate cannot use FILTER with OVER',
+              'INSERT INTO saved SELECT sum(val ORDER BY grp) ' +
+              'FILTER(WHERE val>1) OVER () FROM g',
+              'ORDER BY may not be used with non-aggregate sum()');
+  ExpectError('T113 named window reports the original function name',
+              'SELECT sUm(val ORDER BY grp) OVER w FROM g WINDOW w AS ()',
+              'ORDER BY may not be used with non-aggregate sUm()');
+  ExpectError('T114 ordered FILTER rejects an aggregate alias',
+              'INSERT INTO saved SELECT count(*) AS s FROM g ' +
+              'ORDER BY sum(val ORDER BY grp) FILTER(WHERE s>1)',
+              'misuse of aliased aggregate s');
+  ExpectError('T115 quoted window function name is literal',
+              'SELECT "x%sf"(val ORDER BY grp) OVER () FROM g',
+              'ORDER BY may not be used with non-aggregate x%sf()');
+  ExpectError('T116 VALUES rejects a scalar with FILTER and ORDER BY',
+              'INSERT INTO saved VALUES(abs(1 ORDER BY 1) FILTER(WHERE 1))',
+              'FILTER may not be used with non-aggregate abs()');
+  ExpectError('T117 UPDATE cannot use an ordered aggregate directly',
+              'UPDATE g SET val=sum(val ORDER BY grp) FILTER(WHERE val>1)',
+              'misuse of aggregate function sum()');
+  ExpectError('T118 DELETE validates a short-circuited scalar call',
+              'DELETE FROM g WHERE 1 OR abs(val ORDER BY grp) FILTER(WHERE val>1)',
+              'FILTER may not be used with non-aggregate abs()');
+  RjExpect(db, 'T119 invalid calls leave both tables unchanged',
+           'SELECT (SELECT count(*) FROM saved), (SELECT count(*) FROM audit)',
+           '3|3', failures);
+  RjExpect(db, 'T120 skipped rows never evaluate the sort key',
+           'SELECT sum(val ORDER BY CASE WHEN val=10 THEN abs(-9223372036854775808) END) ' +
+           'FILTER(WHERE val<>10) FROM g', '123', failures);
+
+  { select.c:2853..2885 — a multi-row VALUES emits each result list
+    without allocating accumulators for its aggregate expressions. }
+  RjRunDdl(db, 'DELETE FROM saved');
+  RjRunDdl(db, 'DELETE FROM audit');
+  ExpectError('T121 first VALUES row has no accumulator',
+              'INSERT INTO saved VALUES(sum(1 ORDER BY 1) FILTER(WHERE 1)),(7)',
+              'misuse of aggregate: sum()');
+  ExpectError('T122 second VALUES row has no accumulator',
+              'INSERT INTO saved VALUES(7),(count(1 ORDER BY 1) FILTER(WHERE 1))',
+              'misuse of aggregate: count()');
+  ExpectError('T123 unused branch in a VALUES expression still compiles',
+              'INSERT INTO saved VALUES(CASE WHEN 0 THEN ' +
+              'group_concat(1 ORDER BY 1) FILTER(WHERE 1) ELSE 9 END),(7)',
+              'misuse of aggregate: group_concat()');
+  ExpectError('T124 WITH keeps all three rows in the VALUES loop',
+              'INSERT INTO saved WITH a AS (SELECT 1) ' +
+              'VALUES(7),(8),(sum(1 ORDER BY 1) FILTER(WHERE 1))',
+              'misuse of aggregate: sum()');
+  ExpectError('T125 VALUES in FROM also has no accumulator',
+              'INSERT INTO saved SELECT * FROM ' +
+              '(VALUES(sum(1 ORDER BY 1) FILTER(WHERE 1)),(7))',
+              'misuse of aggregate: sum()');
+  RjExpect(db, 'T126 invalid VALUES writes never fire the trigger',
+           'SELECT (SELECT count(*) FROM saved), (SELECT count(*) FROM audit)',
+           '0|0', failures);
+  { insert.c:690..699 — a nonconstant row added to a coroutine starts
+    a regular UNION ALL arm. A scalar SELECT also has its own accumulator. }
+  RjRunDdl(db, 'INSERT INTO saved VALUES(7),(8),(sum(1 ORDER BY 1) FILTER(WHERE 1))');
+  RjRunDdl(db, 'INSERT INTO saved VALUES((SELECT sum(2 ORDER BY 1) FILTER(WHERE 1))),(3)');
+  RjRunDdl(db, 'INSERT INTO saved SELECT sum(4 ORDER BY 1) FILTER(WHERE 1) ' +
+               'UNION ALL SELECT 5');
+  RjExpect(db, 'T127 coroutine fallback, scalar subquery and explicit UNION ALL',
+           'SELECT v FROM saved ORDER BY rowid', '7;8;1;2;3;4;5', failures);
+  RjExpect(db, 'T128 trigger observes each accepted row',
+           'SELECT v FROM audit ORDER BY rowid', '7;8;1;2;3;4;5', failures);
+  RjExpect(db, 'T129 scalar VALUES compiles only the first row',
+           'SELECT (VALUES(9),(sum(1 ORDER BY 1) FILTER(WHERE 1)))', '9', failures);
+  RjExpect(db, 'T130 EXISTS skips VALUES expressions',
+           'SELECT EXISTS(VALUES(sum(1 ORDER BY 1) FILTER(WHERE 1)),(7))', '1', failures);
+  RjExpect(db, 'T131 a window in the first row requires regular compound processing',
+           'SELECT * FROM (VALUES(max(2) OVER ()),(sum(1 ORDER BY 1) FILTER(WHERE 1)))',
+           '2;1', failures);
+  RjExpect(db, 'T132 a window in the last row also affects the first row',
+           'SELECT * FROM (VALUES(sum(1 ORDER BY 1) FILTER(WHERE 1)),(max(2) OVER ()))',
+           '1;2', failures);
+
+  { 9.4.divbug.97.f — insert.c:953..958,1139..1156. Each no-FROM
+    SELECT must retain its windows until the SELECT is resolved. }
+  RjRunDdl(db, 'DELETE FROM saved');
+  RjRunDdl(db, 'DELETE FROM audit');
+  RjExpect(db, 'T133 single window SELECT without FROM',
+           'INSERT INTO dst SELECT max(6) OVER () RETURNING v', '6', failures);
+  RjExpect(db, 'T134 inline window in the first arm',
+           'INSERT INTO saved SELECT max(1) OVER () UNION ALL SELECT 2 RETURNING v',
+           '1;2', failures);
+  RjExpect(db, 'T135 named window inside a scalar call in the middle arm',
+           'INSERT INTO saved SELECT 3 UNION ALL SELECT abs(max(-4) OVER w) ' +
+           'WINDOW w AS (ORDER BY 1) UNION ALL SELECT 5 RETURNING v',
+           '3;4;5', failures);
+  RjExpect(db, 'T136 each arm evaluates its own window',
+           'INSERT INTO saved SELECT count(*) FILTER(WHERE 0) OVER () UNION ALL ' +
+           'SELECT row_number() OVER w WINDOW w AS () RETURNING v', '0;1', failures);
+  RjRunDdl(db, 'CREATE TABLE pair_insert(a,b)');
+  RjExpect(db, 'T137 window follows a scalar subquery in a later column',
+           'INSERT INTO pair_insert(b,a) SELECT (SELECT 7),2 + row_number() OVER () ' +
+           'RETURNING a,b', '3|7', failures);
+  ExpectError('T138 missing window in the last arm prevents the whole insert',
+              'INSERT INTO saved SELECT 8 UNION ALL SELECT max(9) OVER missing',
+              'no such window: missing');
+  ExpectError('T139 single-row VALUES still rejects a window',
+              'INSERT INTO saved VALUES(max(8) OVER ())',
+              'misuse of window function max()');
+  RjRunDdl(db, 'INSERT INTO saved VALUES(7),(max(8) OVER ())');
+  RjExpect(db, 'T140 accepted SELECT and multi-row VALUES writes reach the table',
+           'SELECT v FROM saved ORDER BY rowid', '1;2;3;4;5;0;1;7;8', failures);
+  RjExpect(db, 'T141 trigger observes exactly the accepted rows in order',
+           'SELECT v FROM audit ORDER BY rowid', '1;2;3;4;5;0;1;7;8', failures);
+
+  { A VALUES coroutine supplies rows to its immediate SELECT.  The
+    aggregate must read that SELECT's result, including any expressions
+    and the order in which the source delivers the rows. }
+  RjRunDdl(db, 'DELETE FROM saved');
+  RjRunDdl(db, 'DELETE FROM audit');
+  RjExpect(db, 'T142 GROUP BY reads the projected VALUES expression',
+           'INSERT INTO saved SELECT sum(a) FROM ' +
+           '(SELECT column1*10 AS a FROM (VALUES(2),(3),(5))) ' +
+           'GROUP BY a ORDER BY 1 RETURNING v', '20;30;50', failures);
+  RjExpect(db, 'T143 trigger sees the projected groups',
+           'SELECT v FROM audit ORDER BY rowid', '20;30;50', failures);
+  RjExpect(db, 'T144 GROUP BY reads the selected column',
+           'SELECT sum(a) FROM (SELECT column2 AS a FROM (VALUES(2,7),(3,7),(5,9))) ' +
+           'GROUP BY a ORDER BY 1', '9;14', failures);
+  RjExpect(db, 'T145 ungrouped aggregate reads the projected expression',
+           'SELECT sum(a) FROM (SELECT abs(column1) AS a FROM (VALUES(-2),(-3),(-5)))',
+           '10', failures);
+  RjExpect(db, 'T146 preserve the input order within a group',
+           'SELECT group_concat(a) FROM (SELECT column1 AS a FROM ' +
+           '(VALUES(2),(3),(5)) ORDER BY 1 DESC LIMIT 3) GROUP BY a%2 ORDER BY 1',
+           '2;5,3', failures);
+  RjExpect(db, 'T147 GROUP BY reads window results',
+           'SELECT sum(a) FROM (SELECT row_number() OVER (ORDER BY column1 DESC) AS a ' +
+           'FROM (VALUES(2),(3),(5))) GROUP BY a ORDER BY 1', '1;2;3', failures);
+  RjExpect(db, 'T148 false WHERE rejects projected VALUES before grouping',
+           'SELECT sum(a) FROM (SELECT column1*10 AS a FROM (VALUES(2),(3),(5))) ' +
+           'WHERE 0 GROUP BY a', '', failures);
+  RjExpect(db, 'T149 false WHERE rejects bare VALUES before grouping',
+           'SELECT sum(column1) FROM (VALUES(2),(3),(5)) WHERE 0 GROUP BY column1',
+           '', failures);
+  RjExpect(db, 'T150 WHERE filters bare VALUES before grouping',
+           'SELECT sum(column1) FROM (VALUES(2),(3),(5)) WHERE column1>2 GROUP BY column1',
+           '3;5', failures);
+  db^.dbOptFlags := u32(not SQLITE_QueryFlattener);
+  RjExpect(db, 'T151 materialised VALUES projection respects the outer WHERE',
+           'SELECT sum(a) FROM (SELECT column1*10 AS a FROM (VALUES(2),(3),(5))) ' +
+           'WHERE a>20 GROUP BY a ORDER BY 1', '30;50', failures);
+  db^.dbOptFlags := 0;
+
+  { widetab1-110 checks the plan. Exercise the flattened LEFT JOIN with
+    matching, duplicate and null-extended rows and a filtered-out key. }
+  RjRunDdl(db, 'CREATE TABLE ga(pd,bn,vb,bc,cn)');
+  RjRunDdl(db, 'CREATE INDEX ga1 ON ga(pd,bn,vb,bc,cn)');
+  RjRunDdl(db, 'CREATE TABLE gb(bg,bn,iv)');
+  RjRunDdl(db, 'CREATE INDEX gb1 ON gb(bn,iv,bg)');
+  RjRunDdl(db, 'INSERT INTO ga VALUES(3,2,1,100,1),(4,1,NULL,200,NULL),' +
+           '(5,1,0,100,3),(3,3,1,300,4),(20,2,NULL,500,5)');
+  RjRunDdl(db, 'INSERT INTO gb VALUES(10,2,1),(10,1,1),(20,1,0),(30,1,0)');
+  RjExpect(db, 'T152 GROUP BY uses the projected key of a flattened LEFT JOIN',
+           'SELECT dc,count(cn) FROM (SELECT coalesce(gb.bg,ga.bc) AS dc,cn ' +
+           'FROM ga LEFT JOIN gb ON ga.bn=gb.bn AND ' +
+           'CASE WHEN ga.vb IS NOT NULL THEN 1 ELSE 0 END=gb.iv ' +
+           'WHERE pd BETWEEN 0 AND 10) GROUP BY dc ORDER BY dc',
+           '10|2;20|0;30|0;300|1', failures);
+
+  { 9.4.8.f.3.o — A window in the nonrecursive term feeds the same
+    queue as the recursive SELECT. Check both queue orders with
+    UNION ALL and UNION, including the rows seen by the trigger. }
+  RjRunDdl(db, 'DELETE FROM saved');
+  RjRunDdl(db, 'DELETE FROM audit');
+  RjExpect(db, 'T153 a window seeds the recursive FIFO without emitting rows',
+           'INSERT INTO saved WITH RECURSIVE a(v) AS (' +
+           'SELECT row_number() OVER () UNION ALL SELECT v+1 FROM a WHERE v<3) ' +
+           'SELECT v FROM a ORDER BY v', '', failures);
+  RjExpect(db, 'T154 the window seed and its descendants reach the table',
+           'SELECT v FROM saved ORDER BY rowid', '1;2;3', failures);
+  RjExpect(db, 'T155 UNION ALL preserves both matching VALUES seeds',
+           'INSERT INTO saved WITH RECURSIVE a(v) AS (' +
+           'VALUES(1),(row_number() OVER ()) UNION ALL SELECT v+1 FROM a WHERE v<2) ' +
+           'SELECT v FROM a ORDER BY v RETURNING v,rowid',
+           '1|4;1|5;2|6;2|7', failures);
+  RjExpect(db, 'T156 UNION checks the window seed against the recursive rows',
+           'INSERT INTO saved WITH RECURSIVE a(v) AS (' +
+           'SELECT 2 UNION ALL SELECT row_number() OVER () ' +
+           'UNION SELECT v+1 FROM a WHERE v<3) SELECT v FROM a ORDER BY v RETURNING v',
+           '1;2;3', failures);
+  RjExpect(db, 'T157 ordered recursion prioritizes the highest window result',
+           'INSERT INTO pair_insert WITH RECURSIVE q(k,v) AS (' +
+           'SELECT column1,row_number() OVER (ORDER BY column1) FROM (VALUES(''B''),(''A'')) ' +
+           'UNION ALL SELECT k,v+1 FROM q WHERE v<3 ORDER BY 2 DESC) ' +
+           'SELECT k,v FROM q RETURNING a,b', 'B|2;B|3;A|1;A|2;A|3', failures);
+  RjExpect(db, 'T158 ordered UNION discards duplicate rows with the same rank',
+           'INSERT INTO pair_insert WITH RECURSIVE q(k,v) AS (' +
+           'SELECT column1,rank() OVER (ORDER BY 1) FROM (VALUES(''B''),(''A''),(''B'')) ' +
+           'UNION SELECT k,v+1 FROM q WHERE v<3 ORDER BY 2,1) ' +
+           'SELECT k,v FROM q RETURNING a,b', 'A|1;B|1;A|2;B|2;A|3;B|3', failures);
+  ExpectError('T159 the recursive term still rejects windows',
+              'INSERT INTO saved WITH RECURSIVE a(v) AS (' +
+              'SELECT 1 UNION SELECT row_number() OVER () FROM a) SELECT v FROM a',
+              'cannot use window functions in recursive queries');
+  RjExpect(db, 'T160 the trigger sees each accepted recursive row once',
+           'SELECT v FROM audit ORDER BY rowid', '1;2;3;1;1;2;2;1;2;3', failures);
+
+  { Neither the window nor the aggregate subquery introduced by the
+    rewrite should set the INSERT's output column count. }
+  ExpectColumnCount('T161 a window seed adds no result columns to INSERT',
+           'INSERT INTO dst WITH RECURSIVE a(v) AS (' +
+           'SELECT row_number() OVER () UNION ALL SELECT v+1 FROM a WHERE v<3) ' +
+           'SELECT v FROM a', 0);
+  ExpectColumnCount('T162 aggregate window input preserves both RETURNING columns',
+           'INSERT INTO dst WITH RECURSIVE a(v) AS (' +
+           'SELECT row_number() OVER () + min(val) FROM g ' +
+           'UNION ALL SELECT v+1 FROM a WHERE v<3) SELECT v FROM a RETURNING v,rowid', 2);
+  ExpectColumnCount('T163 grouped window input preserves both RETURNING columns',
+           'INSERT INTO dst WITH RECURSIVE a(v) AS (' +
+           'SELECT row_number() OVER () FROM g GROUP BY grp ' +
+           'UNION SELECT v+1 FROM a WHERE v<4) SELECT v FROM a RETURNING v,rowid', 2);
+
+  { 9.4.8.f.3.j — the outer ORDER BY sorts results after aggregation.
+    A join can also make the inner sort a candidate for omission. }
+  RjExpect(db, 'T164 preserve input order for group_concat',
+           'SELECT group_concat(a) FROM (SELECT val AS a FROM g ' +
+           'WHERE grp=''a'' ORDER BY a DESC) ORDER BY 1', '2,1', failures);
+  RjExpect(db, 'T165 a filtered aggregate among min, max and count needs ordered input',
+           'SELECT min(a),group_concat(a) FILTER(WHERE a>=2) AS seq,max(a),count(*) ' +
+           'FROM (SELECT val AS a FROM g ORDER BY val DESC) ORDER BY seq',
+           '1|100,20,10,2|100|5', failures);
+  RjExpect(db, 'T166 aggregate ORDER BY changes only its own inputs',
+           'SELECT group_concat(a ORDER BY a),json_group_array(a) ' +
+           'FROM (SELECT val AS a FROM g ORDER BY val DESC) ORDER BY 1',
+           '1,2,10,20,100|[100,20,10,2,1]', failures);
+  RjExpect(db, 'T167 the outer SELECT owns the correlated aggregate',
+           'SELECT (SELECT group_concat(a)) AS seq FROM ' +
+           '(SELECT val AS a FROM g ORDER BY val DESC) ORDER BY seq',
+           '100,20,10,2,1', failures);
+  RjExpect(db, 'T168 preserve input order through a join without outer ORDER BY',
+           'SELECT group_concat(a) FROM (SELECT val AS a FROM g ORDER BY val DESC) ' +
+           'CROSS JOIN (SELECT 1)', '100,20,10,2,1', failures);
+  { An unnecessary sort would evaluate abs() and raise integer overflow.
+    The independent subquery owns its own order-sensitive aggregate. }
+  RjExpect(db, 'T169 both forms of count, min and max can omit the input sort',
+           'SELECT count(*),count(a),min(a),max(a),(SELECT group_concat(val) FROM g) ' +
+           'FROM (SELECT val AS a FROM g ORDER BY abs(-9223372036854775808)) ORDER BY 1',
+           '5|5|1|100|1,2,10,20,100', failures);
+  RjExpect(db, 'T170 ordered summation avoids intermediate integer overflow',
+           'SELECT sum(a) FROM (SELECT column1 AS a FROM ' +
+           '(VALUES(9223372036854775807),(1),(-1)) ORDER BY 1) ORDER BY 1',
+           '9223372036854775807', failures);
+  RjExpect(db, 'T171 the window sees ordered rows before the result sort',
+           'SELECT a,group_concat(a) OVER () FROM (SELECT val AS a FROM g ' +
+           'WHERE grp=''a'' ORDER BY a DESC) ORDER BY a', '1|2,1;2|2,1', failures);
+  RjExpect(db, 'T172 aggregate input order survives the window rewrite',
+           'SELECT group_concat(a),row_number() OVER () FROM (SELECT val AS a FROM g ' +
+           'WHERE grp=''a'' ORDER BY a DESC) ORDER BY 1', '2,1|1', failures);
+  RjRunDdl(db, 'DELETE FROM saved');
+  RjRunDdl(db, 'DELETE FROM audit');
+  RjExpect(db, 'T173 string_agg reads sorted VALUES during INSERT',
+           'INSERT INTO saved SELECT string_agg(a,'':'') FROM ' +
+           '(SELECT column1 AS a FROM (VALUES(1),(2)) ORDER BY 1 DESC) ' +
+           'ORDER BY 1 RETURNING v', '2:1', failures);
+  RjExpect(db, 'T174 grouped INSERT preserves order within JSON arrays',
+           'INSERT INTO saved SELECT json_group_array(a) FROM ' +
+           '(SELECT grp,val AS a FROM g ORDER BY val DESC) ' +
+           'GROUP BY grp ORDER BY grp RETURNING v', '[2,1];[20,10];[100]', failures);
+  RjExpect(db, 'T175 table stores the ordered aggregate results',
+           'SELECT v FROM saved ORDER BY rowid', '2:1;[2,1];[20,10];[100]', failures);
+  RjExpect(db, 'T176 trigger sees the ordered aggregate results',
+           'SELECT v FROM audit ORDER BY rowid', '2:1;[2,1];[20,10];[100]', failures);
 
   sqlite3_close(db);
 

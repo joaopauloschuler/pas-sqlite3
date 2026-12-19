@@ -6,7 +6,7 @@ program DiagPubApi;
     sqlite3_changes / _changes64 / _total_changes / _total_changes64
     sqlite3_last_insert_rowid / _set_last_insert_rowid
     sqlite3_get_autocommit / _db_readonly
-    sqlite3_errcode / _extended_errcode / _extended_result_codes
+    sqlite3_errstr / _errcode / _extended_errcode / _extended_result_codes
     sqlite3_interrupt / _is_interrupted
     sqlite3_sleep, _release_memory, _memory_highwater, _msize, _system_errno
 }
@@ -24,12 +24,15 @@ uses
   passqlite3parser,
   passqlite3vtab,
   passqlite3main,
+  TestRowJoinCommon,
   csqlite3;
 
 var
   pass: i32 = 0;
   fail: i32 = 0;
   progressCalls: i32 = 0;
+  schemaAuthCalls: i32 = 0;
+  stmtDestructors: i32 = 0;
   pA, pB, got: Pointer;
   destrFires: i32 = 0;
 
@@ -60,6 +63,273 @@ begin
   end else begin
     Inc(fail); Writeln('  FAIL ', name);
   end;
+end;
+
+{ main.c:1648–1707. Only the exact ROW, DONE and ABORT_ROLLBACK
+  values bypass the primary result code lookup. }
+procedure ErrorStringTest;
+var
+  code: i32;
+
+  procedure CompareCode(rc: i32);
+  begin
+{$IFDEF SQLITE_DISABLE_LFS}
+    { The linked C library is built independently with large file support. }
+    if (rc and $FF) = SQLITE_NOLFS then begin
+      Check('errstr(NOLFS) with SQLITE_DISABLE_LFS',
+            AnsiString(sqlite3_errstr(rc)) = 'large file support is disabled');
+      Exit;
+    end;
+{$ENDIF}
+    Check('errstr(' + IntToStr(rc) + ') matches C',
+          AnsiString(sqlite3_errstr(rc)) = AnsiString(csq_errstr(rc)));
+  end;
+
+begin
+  for code := SQLITE_OK to SQLITE_WARNING do
+    CompareCode(code);
+  CompareCode(SQLITE_WARNING + 1);
+  CompareCode(SQLITE_ABORT_ROLLBACK);
+  CompareCode(SQLITE_ROW);
+  CompareCode(SQLITE_DONE);
+  CompareCode(SQLITE_IOERR_READ);
+  CompareCode(SQLITE_NOTFOUND or $100);
+  CompareCode(SQLITE_ROW or $100);
+  CompareCode(SQLITE_DONE or $100);
+  CompareCode(-1);
+end;
+
+{ During INSERT ... RETURNING the temp trigger hash also contains the
+  parser's embedded Returning.retTrig (trigger.c:640). }
+function SchemaAuthCb(p: Pointer; code: i32; a1,a2,a3,a4: PAnsiChar): i32; cdecl;
+var
+  cur, hi: i32;
+begin
+  Inc(schemaAuthCalls);
+  cur := -1; hi := -1;
+  if (sqlite3_db_status(PTsqlite3(p), SQLITE_DBSTATUS_SCHEMA_USED, @cur, @hi, 0) = SQLITE_OK)
+     and (cur > 0) and (hi = 0) then
+    Result := SQLITE_OK
+  else
+    Result := SQLITE_DENY;
+end;
+
+{ Extend the schema cases in ../sqlite3/test/dbstatus.test with repeated
+  reads and fresh prepares. The allocator's byte totals differ between
+  builds, but measuring the same schema twice must give the same total. }
+procedure SchemaStatusTest;
+var
+  conn: PTsqlite3;
+  cur, hi, i: i32;
+  cur64, hi64: i64;
+begin
+  Check('schema status open', sqlite3_open(':memory:', @conn) = SQLITE_OK);
+  if conn = nil then Exit;
+  Check('schema status setup', sqlite3_exec(conn,
+    'PRAGMA foreign_keys=ON;' +
+    'CREATE TABLE q(g PRIMARY KEY,x INTEGER DEFAULT 10 CHECK(x>0));' +
+    'CREATE INDEX by_x ON q(x);' +
+    'CREATE TABLE child(g REFERENCES q ON DELETE CASCADE);' +
+    'CREATE TRIGGER ai AFTER INSERT ON q BEGIN INSERT INTO child SELECT new.g; END;' +
+    'CREATE VIEW v AS SELECT g,x FROM q;' +
+    'INSERT INTO q VALUES(1,2),(2,5),(3,3); DELETE FROM q WHERE g=2;',
+    nil, nil, nil) = SQLITE_OK);
+  for i := 1 to 3 do begin
+    cur := -1; hi := -1;
+    Check('SCHEMA_USED counts live schema',
+          (sqlite3_db_status(conn, SQLITE_DBSTATUS_SCHEMA_USED, @cur, @hi, 0) = SQLITE_OK)
+          and (cur > 0) and (hi = 0));
+    cur64 := -1; hi64 := -1;
+    Check('SCHEMA_USED stable across reset and status64',
+          (sqlite3_db_status64(conn, SQLITE_DBSTATUS_SCHEMA_USED, @cur64, @hi64, 1) = SQLITE_OK)
+          and (cur64 = cur) and (hi64 = 0));
+    Check('view after SCHEMA_USED ' + IntToStr(i),
+          RjCollectRows(conn, 'SELECT g,x FROM v ORDER BY g') = '1|2;3|3');
+  end;
+  { Adapt default-2.1 and view-1.11 from ../sqlite3/test. The literal
+    reduces to a token-only Expr and x is the last column of the view. }
+  Check('default span after SCHEMA_USED',
+        RjCollectRows(conn, 'PRAGMA table_info(q)') =
+        '0|g||0|NULL|1;1|x|INTEGER|0|10|0');
+  Check('view inherits type but no default',
+        RjCollectRows(conn, 'PRAGMA table_info(v)') =
+        '0|g|BLOB|0|NULL|0;1|x|INTEGER|0|NULL|0');
+  Check('REINDEX still finds by_x',
+        sqlite3_exec(conn, 'REINDEX by_x', nil, nil, nil) = SQLITE_OK);
+  Check('install schema status authorizer',
+        sqlite3_set_authorizer(conn, @SchemaAuthCb, conn) = SQLITE_OK);
+  Check('RETURNING and default after SCHEMA_USED',
+        RjCollectRows(conn, 'INSERT INTO q(g) VALUES(5) RETURNING g,x') = '5|10');
+  sqlite3_set_authorizer(conn, nil, nil);
+  Check('authorizer read schema status', schemaAuthCalls > 0);
+  Check('delete after SCHEMA_USED',
+        sqlite3_exec(conn, 'DELETE FROM q WHERE g=1', nil, nil, nil) = SQLITE_OK);
+  Check('trigger and cached cascade after SCHEMA_USED',
+        RjCollectRows(conn, 'SELECT g FROM child ORDER BY g') = '3;5');
+  Check('measure and drop by_x',
+        (sqlite3_db_status(conn, SQLITE_DBSTATUS_SCHEMA_USED, @cur, @hi, 0) = SQLITE_OK)
+        and (sqlite3_exec(conn, 'DROP INDEX by_x', nil, nil, nil) = SQLITE_OK));
+  Check('SCHEMA_USED decreases after DROP INDEX',
+        (sqlite3_db_status64(conn, SQLITE_DBSTATUS_SCHEMA_USED, @cur64, @hi64, 0) = SQLITE_OK)
+        and (cur64 > 0) and (cur64 < cur));
+  Check('integrity after SCHEMA_USED', RjCollectRows(conn, 'PRAGMA integrity_check') = 'ok');
+  Check('schema status close', sqlite3_close(conn) = SQLITE_OK);
+end;
+
+procedure StatementDestructor(p: Pointer); cdecl;
+begin
+  Inc(stmtDestructors);
+end;
+
+procedure LiveValue(ctx: Psqlite3_context; argc: i32; argv: PPMem); cdecl;
+begin
+  sqlite3_set_auxdata(ctx, 0, @stmtDestructors, @StatementDestructor);
+  sqlite3_result_text(ctx, 'live', -1, @StatementDestructor);
+end;
+
+procedure TriggerMemory(ctx: Psqlite3_context; argc: i32; argv: PPMem); cdecl;
+var
+  cur, hi: i32;
+begin
+  if sqlite3_db_status(sqlite3_context_db_handle(ctx), SQLITE_DBSTATUS_STMT_USED,
+                       @cur, @hi, 0) = SQLITE_OK then
+    sqlite3_result_int(ctx, cur);
+end;
+
+{ vdbe.c:1556,8955,8991. Rebinding the scalar arm must clear the old
+  filter bits. The IN index alone would still give the right rows. }
+procedure BloomStatusTest(conn: PTsqlite3; ref: Pcsq_db);
+const
+  sql = 'WITH q(x) AS (VALUES(2),(5),(3),(NULL)) ' +
+        'SELECT group_concat(x),quote(x''00FF''),typeof(x'''') FROM q ' +
+        'WHERE x IN (VALUES((SELECT ?1)),(1),(3))';
+  keys: array[0..2] of i32 = (2, 5, 4);
+var
+  stmt: PVdbe;
+  oracle: Pcsq_stmt;
+  tail: PAnsiChar;
+  key, col, hits, misses, oldLimit, oldRefLimit: i32;
+begin
+  stmt := nil;
+  oracle := nil;
+  Check('prepare Bloom filter', sqlite3_prepare_v2(conn, sql, -1, @stmt, nil) = SQLITE_OK);
+  Check('prepare C Bloom filter', csq_prepare_v2(ref, sql, -1, oracle, tail) = SQLITE_OK);
+  { The internal 10000-byte filter is independent of the SQL value limit. }
+  oldLimit := sqlite3_limit(conn, SQLITE_LIMIT_LENGTH, 1000);
+  oldRefLimit := csq_limit(ref, SQLITE_LIMIT_LENGTH, 1000);
+  if (stmt <> nil) and (oracle <> nil) then
+    for key in keys do begin
+      Check('bind filter key ' + IntToStr(key),
+            (sqlite3_bind_int(stmt, 1, key) = SQLITE_OK)
+            and (csq_bind_int(oracle, 1, key) = SQLITE_OK));
+      Check('filter result row', (sqlite3_step(stmt) = SQLITE_ROW)
+            and (csq_step(oracle) = SQLITE_ROW));
+      for col := 0 to 2 do
+        Check('filter result column ' + IntToStr(col),
+              AnsiString(sqlite3_column_text(stmt, col)) = csq_column_text(oracle, col));
+      Check('filter done', (sqlite3_step(stmt) = SQLITE_DONE)
+            and (csq_step(oracle) = SQLITE_DONE));
+      hits := csq_stmt_status(oracle, SQLITE_STMTSTATUS_FILTER_HIT, 1);
+      misses := csq_stmt_status(oracle, SQLITE_STMTSTATUS_FILTER_MISS, 1);
+      Check('FILTER_HIT for ' + IntToStr(key), (hits > 0) and
+            (sqlite3_stmt_status(stmt, SQLITE_STMTSTATUS_FILTER_HIT, 1) = hits));
+      Check('FILTER_MISS for ' + IntToStr(key), (misses > 0) and
+            (sqlite3_stmt_status(stmt, SQLITE_STMTSTATUS_FILTER_MISS, 1) = misses));
+      Check('reset filter', (sqlite3_reset(stmt) = SQLITE_OK)
+            and (csq_reset(oracle) = SQLITE_OK));
+    end;
+  sqlite3_limit(conn, SQLITE_LIMIT_LENGTH, oldLimit);
+  csq_limit(ref, SQLITE_LIMIT_LENGTH, oldRefLimit);
+  Check('finalize filter', sqlite3_finalize(stmt) = SQLITE_OK);
+  Check('finalize C filter', csq_finalize(oracle) = SQLITE_OK);
+end;
+
+{ Extend ../sqlite3/test/dbstatus.test cases 3 and 5.4 with suspended VMs.
+  Allocator sizes differ, so compare stability, ownership and rows with C. }
+procedure StatementStatusTest;
+const
+  sql = 'WITH q(x) AS (VALUES(2),(5),(3)) ' +
+        'SELECT :prefix||x AS value FROM q ORDER BY x';
+var
+  conn: PTsqlite3;
+  ref: Pcsq_db;
+  stmt, other: PVdbe;
+  oracle: Pcsq_stmt;
+  tail: PAnsiChar;
+  beforeBind, bytes, refBytes, otherBytes, cur, hi, i: i32;
+begin
+  Check('statement status open', sqlite3_open(':memory:', @conn) = SQLITE_OK);
+  Check('statement status C open', csq_open(':memory:', ref) = SQLITE_OK);
+  BloomStatusTest(conn, ref);
+  Check('register live_value', sqlite3_create_function(conn, 'live_value', 1,
+        SQLITE_UTF8, nil, @LiveValue, nil, nil) = SQLITE_OK);
+  Check('prepare suspended VM', sqlite3_prepare_v2(conn,
+        'SELECT live_value(:tag)', -1, @other, nil) = SQLITE_OK);
+  Check('bind with destructor',
+        sqlite3_bind_text(other, 1, 'tag', -1, @StatementDestructor) = SQLITE_OK);
+  Check('suspend with live result and auxdata', sqlite3_step(other) = SQLITE_ROW);
+  otherBytes := sqlite3_stmt_status(other, SQLITE_STMTSTATUS_MEMUSED, 0);
+
+  Check('prepare sorted query', sqlite3_prepare_v2(conn, sql, -1, @stmt, nil) = SQLITE_OK);
+  Check('prepare C query', csq_prepare_v2(ref, sql, -1, oracle, tail) = SQLITE_OK);
+  beforeBind := sqlite3_stmt_status(stmt, SQLITE_STMTSTATUS_MEMUSED, 0);
+  Check('bind transient prefix', sqlite3_bind_text(stmt, 1, 'test', -1,
+        SQLITE_TRANSIENT) = SQLITE_OK);
+  Check('bind C prefix', csq_bind_text(oracle, 1, 'test', -1, Pointer(-1)) = SQLITE_OK);
+  bytes := sqlite3_stmt_status(stmt, SQLITE_STMTSTATUS_MEMUSED, 1);
+  refBytes := csq_stmt_status(oracle, SQLITE_STMTSTATUS_MEMUSED, 1);
+  Check('MEMUSED includes transient binding', (beforeBind > 0) and (bytes > beforeBind));
+  for i := 1 to 3 do begin
+    cur := -1; hi := -1;
+    Check('STMT_USED sums both VMs',
+          (sqlite3_db_status(conn, SQLITE_DBSTATUS_STMT_USED, @cur, @hi, 1) = SQLITE_OK)
+          and (cur = bytes + otherBytes) and (hi = 0) and (otherBytes > 0));
+    Check('MEMUSED stable across steps',
+          (sqlite3_stmt_status(stmt, SQLITE_STMTSTATUS_MEMUSED, 0) = bytes)
+          and (csq_stmt_status(oracle, SQLITE_STMTSTATUS_MEMUSED, 0) = refBytes));
+    Check('names survive measurement',
+          (AnsiString(sqlite3_bind_parameter_name(stmt, 1)) = csq_bind_parameter_name(oracle, 1))
+          and (AnsiString(sqlite3_column_name(stmt, 0)) = csq_column_name(oracle, 0)));
+    Check('step after measurement ' + IntToStr(i),
+          (csq_step(oracle) = SQLITE_ROW) and (sqlite3_step(stmt) = SQLITE_ROW)
+          and (AnsiString(sqlite3_column_text(stmt, 0)) = csq_column_text(oracle, 0)));
+    if i = 2 then
+      Check('reset with binding', (sqlite3_reset(stmt) = SQLITE_OK)
+            and (csq_reset(oracle) = SQLITE_OK));
+  end;
+  Check('finalize sorted query', sqlite3_finalize(stmt) = SQLITE_OK);
+  Check('finalize C query', csq_finalize(oracle) = SQLITE_OK);
+  Check('statement status C close', csq_close(ref) = SQLITE_OK);
+  Check('only suspended VM remains',
+        (sqlite3_db_status(conn, SQLITE_DBSTATUS_STMT_USED, @cur, @hi, 0) = SQLITE_OK)
+        and (cur = otherBytes) and (sqlite3_next_stmt(conn, nil) = other));
+  Check('measurement preserves result and callbacks',
+        (stmtDestructors = 0) and (AnsiString(sqlite3_column_text(other, 0)) = 'live'));
+  Check('finalize releases binding, result and auxdata once each',
+        (sqlite3_finalize(other) = SQLITE_OK) and (stmtDestructors = 3));
+
+  Check('register trigger memory', sqlite3_create_function(conn, 'stmt_memory', 0,
+        SQLITE_UTF8, nil, @TriggerMemory, nil, nil) = SQLITE_OK);
+  Check('create trigger', sqlite3_exec(conn,
+        'CREATE TABLE t(x); CREATE TABLE log(n, msg);' +
+        'CREATE TRIGGER ai AFTER INSERT ON t BEGIN ' +
+        'INSERT INTO log VALUES(stmt_memory(), upper(new.x)||''!''); END;',
+        nil, nil, nil) = SQLITE_OK);
+  Check('prepare triggered INSERT', sqlite3_prepare_v2(conn,
+        'INSERT INTO t VALUES(''ok'')', -1, @stmt, nil) = SQLITE_OK);
+  bytes := sqlite3_stmt_status(stmt, SQLITE_STMTSTATUS_MEMUSED, 0);
+  for i := 1 to 2 do begin
+    Check('execute measured trigger', sqlite3_step(stmt) = SQLITE_DONE);
+    Check('reset measured trigger', sqlite3_reset(stmt) = SQLITE_OK);
+  end;
+  Check('finalize trigger', sqlite3_finalize(stmt) = SQLITE_OK);
+  Check('trigger counts parent and its own program once',
+        RjCollectRows(conn, 'SELECT n,msg FROM log') =
+        IntToStr(bytes) + '|OK!;' + IntToStr(bytes) + '|OK!');
+  Check('STMT_USED after finalize',
+        (sqlite3_db_status(conn, SQLITE_DBSTATUS_STMT_USED, @cur, @hi, 0) = SQLITE_OK)
+        and (cur = 0));
+  Check('statement status close', sqlite3_close(conn) = SQLITE_OK);
 end;
 
 procedure HeapLimitsTest;
@@ -231,6 +501,7 @@ begin
   Check('sourceid non-nil',
         sqlite3_sourceid <> nil);
   Check('threadsafe = 1', sqlite3_threadsafe = 1);
+  ErrorStringTest;
   { Compile-option enquiry — compare options shared with the linked
     C library, including the main.c:5178 identifier-boundary check. }
   Check('compileoption_used("sqlite_default_cache_size=-2000") matches C',
@@ -847,6 +1118,9 @@ begin
   rc := sqlite3_close(db);
   Check('close', rc = SQLITE_OK);
   Check('clientdata destrs fired on close', destrFires = 3);
+
+  SchemaStatusTest;
+  StatementStatusTest;
 
   { sqlite3_open16 — UTF-16NATIVE filename. }
   Open16Test;
