@@ -6106,8 +6106,16 @@ begin
   Result := sqlite3_value_text16(columnMem(pStmt, i));
 end;
 
-{ --- vdbeUnbind helper (vdbeapi.c:1654) --- }
+{ vdbeapi.c:1660..1671,1734..1737. The nonzero sqlite3Error path
+  clears stale error text even when the new code has no custom message. }
+procedure vdbeBindError(db: PTsqlite3; rc: i32);
+begin
+  db^.errCode := rc;
+  if db^.pErr <> nil then sqlite3ValueSetNull(Psqlite3_value(db^.pErr));
+  sqlite3SystemError(db, rc);
+end;
 
+{ vdbeapi.c:1654 — vdbeUnbind. }
 function vdbeUnbind55(p: PVdbe; i: u32): i32;
 var
   pVar: PMem;
@@ -6116,19 +6124,11 @@ begin
   if p = nil then begin Result := SQLITE_MISUSE; Exit; end;
   db := p^.db;
   if p^.eVdbeState <> VDBE_READY_STATE then begin
-    { vdbeapi.c:1660-1666 — set the connection error to SQLITE_MISUSE so
-      sqlite3_errmsg reports the standard text. }
-    db^.errCode := SQLITE_MISUSE;
-    if db^.pErr <> nil then sqlite3ValueSetNull(Psqlite3_value(db^.pErr));
-    sqlite3SystemError(db, SQLITE_MISUSE);
+    vdbeBindError(db, SQLITE_MISUSE);
     Result := SQLITE_MISUSE; Exit;
   end;
   if i >= u32(p^.nVar) then begin
-    { vdbeapi.c:1667-1671 — sqlite3Error(p->db, SQLITE_RANGE) so the
-      connection error message becomes "column index out of range". }
-    db^.errCode := SQLITE_RANGE;
-    if db^.pErr <> nil then sqlite3ValueSetNull(Psqlite3_value(db^.pErr));
-    sqlite3SystemError(db, SQLITE_RANGE);
+    vdbeBindError(db, SQLITE_RANGE);
     Result := SQLITE_RANGE; Exit;
   end;
   pVar := p^.aVar + i;
@@ -6185,139 +6185,72 @@ begin
   Result := vdbeUnbind55(pStmt, u32(i - 1));
 end;
 
+{ vdbeapi.c:1696..1744. All text and blob bindings share the same
+  ownership rules and report setter errors on the connection. }
+function bindText(pStmt: PVdbe; i: i32; zData: Pointer;
+                  nData: i64; xDel: TxDelProc; enc: u8): i32;
+var
+  pVar: PMem;
+  db: PTsqlite3;
+begin
+  Result := vdbeUnbind55(pStmt, u32(i - 1));
+  if Result <> SQLITE_OK then begin
+    if (xDel <> SQLITE_STATIC) and (xDel <> SQLITE_TRANSIENT) then
+      xDel(zData);
+    Exit;
+  end;
+  if zData = nil then Exit;
+
+  db := pStmt^.db;
+  pVar := pStmt^.aVar + (i - 1);
+  if enc in [SQLITE_UTF8, SQLITE_UTF8_ZT] then begin
+    Result := sqlite3VdbeMemSetText(pVar, zData, nData, xDel);
+    if enc = SQLITE_UTF8_ZT then pVar^.flags := pVar^.flags or MEM_Term;
+  end else begin
+    Result := sqlite3VdbeMemSetStr(pVar, zData, nData, enc, xDel);
+    if enc = 0 then pVar^.enc := db^.enc;
+  end;
+  if (Result = SQLITE_OK) and (enc <> 0) then
+    Result := sqlite3VdbeChangeEncoding(pVar, db^.enc);
+  if Result <> SQLITE_OK then begin
+    vdbeBindError(db, Result);
+    Result := sqlite3ApiExit(db, Result);
+  end;
+end;
+
 function sqlite3_bind_text(pStmt: PVdbe; i: i32; zData: PAnsiChar;
                            nData: i32; xDel: TxDelProc): i32;
-var
-  rc: i32;
-  pVar: PMem;
 begin
-  rc := vdbeUnbind55(pStmt, u32(i - 1));
-  if rc <> SQLITE_OK then begin
-    if (xDel <> SQLITE_STATIC) and (xDel <> SQLITE_TRANSIENT) and
-       (xDel <> nil) and (zData <> nil) then
-      xDel(zData);
-    Result := rc; Exit;
-  end;
-  if zData <> nil then begin
-    pVar := pStmt^.aVar + (i - 1);
-    rc := sqlite3VdbeMemSetText(pVar, zData, nData, xDel);
-    if rc = SQLITE_OK then
-      rc := sqlite3VdbeChangeEncoding(pVar, PTsqlite3(pStmt^.db)^.enc);
-  end;
-  Result := rc;
+  Result := bindText(pStmt, i, zData, nData, xDel, SQLITE_UTF8);
 end;
 
 function sqlite3_bind_blob(pStmt: PVdbe; i: i32; zData: Pointer;
                            nData: i32; xDel: TxDelProc): i32;
-var
-  rc: i32;
-  pVar: PMem;
 begin
-  rc := vdbeUnbind55(pStmt, u32(i - 1));
-  if rc <> SQLITE_OK then begin
-    if (xDel <> SQLITE_STATIC) and (xDel <> SQLITE_TRANSIENT) and
-       (xDel <> nil) and (zData <> nil) then
-      xDel(zData);
-    Result := rc; Exit;
-  end;
-  if zData <> nil then begin
-    pVar := pStmt^.aVar + (i - 1);
-    rc := sqlite3VdbeMemSetStr(pVar, zData, nData, 0, xDel);
-  end;
-  Result := rc;
+  Result := bindText(pStmt, i, zData, nData, xDel, 0);
 end;
 
-{ vdbeapi.c:1761 — sqlite3_bind_blob64.
-  i64-length blob bind.  C body asserts xDel<>SQLITE_DYNAMIC then
-  delegates to bindText with encoding=0 (BLOB).  Pascal port inlines
-  the bindText body since no shared helper exists; sqlite3VdbeMemSetStr
-  already accepts i64 nData and enforces SQLITE_LIMIT_LENGTH. }
 function sqlite3_bind_blob64(pStmt: PVdbe; i: i32; zData: Pointer;
                              nData: u64; xDel: TxDelProc): i32;
-var
-  rc: i32;
-  pVar: PMem;
 begin
-  rc := vdbeUnbind55(pStmt, u32(i - 1));
-  if rc <> SQLITE_OK then begin
-    if (xDel <> SQLITE_STATIC) and (xDel <> SQLITE_TRANSIENT) and
-       (xDel <> nil) and (zData <> nil) then
-      xDel(zData);
-    Result := rc; Exit;
-  end;
-  if zData <> nil then begin
-    pVar := pStmt^.aVar + (i - 1);
-    rc := sqlite3VdbeMemSetStr(pVar, zData, i64(nData), 0, xDel);
-  end;
-  Result := rc;
+  Result := bindText(pStmt, i, zData, i64(nData), xDel, 0);
 end;
 
-{ vdbeapi.c:1834 — sqlite3_bind_text64.
-  i64-length text bind with explicit encoding.  Mirrors the C body:
-  for non-UTF8 encodings, SQLITE_UTF16 is mapped to SQLITE_UTF16NATIVE
-  and nData is masked to even (drops trailing half-codeunit). }
 function sqlite3_bind_text64(pStmt: PVdbe; i: i32; zData: PAnsiChar;
                              nData: u64; xDel: TxDelProc; enc: u8): i32;
-var
-  rc: i32;
-  pVar: PMem;
-  effEnc: u8;
-  effLen: i64;
 begin
-  effEnc := enc;
-  effLen := i64(nData);
-  if effEnc <> SQLITE_UTF8 then begin
-    if effEnc = SQLITE_UTF16 then effEnc := SQLITE_UTF16NATIVE;
-    effLen := effLen and (not i64(1));
+  if not (enc in [SQLITE_UTF8, SQLITE_UTF8_ZT]) then begin
+    if enc = SQLITE_UTF16 then enc := SQLITE_UTF16NATIVE;
+    nData := nData and not u64(1);
   end;
-  rc := vdbeUnbind55(pStmt, u32(i - 1));
-  if rc <> SQLITE_OK then begin
-    if (xDel <> SQLITE_STATIC) and (xDel <> SQLITE_TRANSIENT) and
-       (xDel <> nil) and (zData <> nil) then
-      xDel(zData);
-    Result := rc; Exit;
-  end;
-  if zData <> nil then begin
-    pVar := pStmt^.aVar + (i - 1);
-    if effEnc = SQLITE_UTF8 then begin
-      rc := sqlite3VdbeMemSetText(pVar, zData, effLen, xDel);
-      if rc = SQLITE_OK then
-        rc := sqlite3VdbeChangeEncoding(pVar, PTsqlite3(pStmt^.db)^.enc);
-    end else begin
-      rc := sqlite3VdbeMemSetStr(pVar, zData, effLen, effEnc, xDel);
-      if rc = SQLITE_OK then
-        rc := sqlite3VdbeChangeEncoding(pVar, PTsqlite3(pStmt^.db)^.enc);
-    end;
-  end;
-  Result := rc;
+  Result := bindText(pStmt, i, zData, i64(nData), xDel, enc);
 end;
 
-{ vdbeapi.c:1850 — sqlite3_bind_text16.
-  UTF-16 text bind.  C body delegates to bindText with
-  SQLITE_UTF16NATIVE encoding and length masked to even. }
 function sqlite3_bind_text16(pStmt: PVdbe; i: i32; zData: Pointer;
                              n: i32; xDel: TxDelProc): i32;
-var
-  rc: i32;
-  pVar: PMem;
-  effLen: i64;
 begin
-  effLen := i64(n) and (not i64(1));
-  rc := vdbeUnbind55(pStmt, u32(i - 1));
-  if rc <> SQLITE_OK then begin
-    if (xDel <> SQLITE_STATIC) and (xDel <> SQLITE_TRANSIENT) and
-       (xDel <> nil) and (zData <> nil) then
-      xDel(zData);
-    Result := rc; Exit;
-  end;
-  if zData <> nil then begin
-    pVar := pStmt^.aVar + (i - 1);
-    rc := sqlite3VdbeMemSetStr(pVar, PAnsiChar(zData), effLen,
-                               SQLITE_UTF16NATIVE, xDel);
-    if rc = SQLITE_OK then
-      rc := sqlite3VdbeChangeEncoding(pVar, PTsqlite3(pStmt^.db)^.enc);
-  end;
-  Result := rc;
+  Result := bindText(pStmt, i, zData, i64(n) and not i64(1), xDel,
+                     SQLITE_UTF16NATIVE);
 end;
 
 { vdbeapi.c:1894 — sqlite3_bind_zeroblob.
@@ -6373,19 +6306,12 @@ end;
 function sqlite3_bind_value(pStmt: PVdbe; i: i32;
                             pValue: Psqlite3_value): i32;
 begin
-  { vdbeapi.c:1383 — bind by value MUST honour the value's own text encoding
-    (pValue->enc), not assume UTF-8.  The C TEXT arm calls
-    bindText(...,pValue->enc); our sqlite3_bind_text64 is that bindText.  The
-    previous port routed through sqlite3_bind_text (UTF-8 only), so a UTF-16
-    sqlite3_value bound into e.g. an FTS3 content-insert statement in a
-    PRAGMA encoding=utf-16 db was treated as UTF-8 and truncated at the first
-    embedded NUL byte (fts3snippet utf16 / fts4umlaut). }
+  { vdbeapi.c:1882..1885. Preserve the value's own text encoding. }
   case sqlite3_value_type(pValue) of
     SQLITE_INTEGER: Result := sqlite3_bind_int64(pStmt, i, pValue^.u.i);
     SQLITE_FLOAT:   Result := sqlite3_bind_double(pStmt, i, pValue^.u.r);
-    SQLITE_TEXT:    Result := sqlite3_bind_text64(pStmt, i,
-                                pValue^.z, u64(pValue^.n), SQLITE_TRANSIENT,
-                                pValue^.enc);
+    SQLITE_TEXT:    Result := bindText(pStmt, i, pValue^.z, pValue^.n,
+                                SQLITE_TRANSIENT, pValue^.enc);
     SQLITE_BLOB:    Result := sqlite3_bind_blob(pStmt, i,
                                 pValue^.z, pValue^.n, SQLITE_TRANSIENT);
     else            Result := sqlite3_bind_null(pStmt, i);

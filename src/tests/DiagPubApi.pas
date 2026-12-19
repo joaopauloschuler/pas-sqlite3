@@ -232,6 +232,65 @@ var
     csq_finalize(oracle);
   end;
 
+  { vdbeapi.c:1696..1744. A failed bind clears the parameter, updates
+    the connection error and releases the rejected value immediately. }
+  procedure BindLength;
+  const
+    sql = 'SELECT typeof(?1),length(?1)';
+  var
+    stmt: PVdbe;
+    oracle: Pcsq_stmt;
+    tail: PAnsiChar;
+    data: AnsiString;
+    z: PAnsiChar;
+    before, rc, refRc: i32;
+
+    procedure CompareBind(const title: AnsiString; rc, refRc: i32);
+    begin
+      Check(title + ' connection error', (rc = refRc)
+            and (sqlite3_errcode(conn) = csq_errcode(ref))
+            and (AnsiString(sqlite3_errmsg(conn)) = csq_errmsg(ref)));
+      Check(title + ' parameter', (sqlite3_step(stmt) = SQLITE_ROW)
+            and (csq_step(oracle) = SQLITE_ROW)
+            and (AnsiString(sqlite3_column_text(stmt, 0)) = csq_column_text(oracle, 0))
+            and (sqlite3_column_int(stmt, 1) = csq_column_int(oracle, 1)));
+      sqlite3_reset(stmt);
+      csq_reset(oracle);
+    end;
+
+  begin
+    data := StringOfChar('x', limit + 1);
+    z := PAnsiChar(data);
+    rc := sqlite3_prepare_v2(conn, sql, -1, @stmt, nil);
+    refRc := csq_prepare_v2(ref, sql, -1, oracle, tail);
+    Check('prepare bind length', (rc = SQLITE_OK) and (refRc = SQLITE_OK));
+    if (stmt = nil) or (oracle = nil) then begin
+      sqlite3_finalize(stmt);
+      csq_finalize(oracle);
+      Exit;
+    end;
+    CompareBind('text at limit',
+      sqlite3_bind_text(stmt, 1, z, limit, SQLITE_TRANSIENT),
+      csq_bind_text(oracle, 1, z, limit, Pointer(-1)));
+    before := destrFires;
+    rc := sqlite3_bind_text(stmt, 1, z, -1, @ClientDataDestrCb);
+    Check('oversized text released during bind', destrFires = before + 1);
+    refRc := csq_bind_text(oracle, 1, z, -1, @ClientDataDestrCb);
+    CompareBind('oversized text', rc, refRc);
+    CompareBind('oversized blob64',
+      sqlite3_bind_blob64(stmt, 1, z, limit + 1, SQLITE_TRANSIENT),
+      csq_bind_blob64(oracle, 1, z, limit + 1, Pointer(-1)));
+    CompareBind('oversized zero-terminated UTF-8',
+      sqlite3_bind_text64(stmt, 1, z, limit + 1, SQLITE_STATIC, SQLITE_UTF8_ZT),
+      csq_bind_text64(oracle, 1, z, limit + 1, nil, SQLITE_UTF8_ZT));
+    CompareBind('short text after bind errors',
+      sqlite3_bind_text64(stmt, 1, 'abc', 3, SQLITE_STATIC, SQLITE_UTF8_ZT),
+      csq_bind_text64(oracle, 1, 'abc', 3, nil, SQLITE_UTF8_ZT));
+    sqlite3_finalize(stmt);
+    csq_finalize(oracle);
+    Check('oversized text released exactly once per engine', destrFires = before + 2);
+  end;
+
 begin
   name := StringOfChar('n', limit);
   expr := 'typeof(x''' + StringOfChar('F', limit + 2) + ''')';
@@ -254,6 +313,7 @@ begin
   Probe('RETURNING name too long', 'INSERT INTO len VALUES(1,2) RETURNING ' + expr);
   Probe('row count after failed RETURNING', 'SELECT count(*) FROM len');
   Probe('short RETURNING alias', 'INSERT INTO len VALUES(1,2) RETURNING ' + expr + ' AS n');
+  BindLength;
   sqlite3_limit(conn, SQLITE_LIMIT_LENGTH, oldLimit);
   csq_limit(ref, SQLITE_LIMIT_LENGTH, oldRefLimit);
 end;
