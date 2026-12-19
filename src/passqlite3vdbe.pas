@@ -10307,13 +10307,15 @@ begin
 
     { ────── OP_Blob ────── (vdbe.c:1556) }
     OP_Blob: begin
+      Assert(pOp^.p1 <= SQLITE_MAX_LENGTH);
       pOut := out2Prerelease(v, pOp);
-      nByte := pOp^.p1;
-      if nByte > SQLITE_MAX_LENGTH then goto too_big;
-      sqlite3VdbeMemSetStr(pOut, pOp^.p4.z, nByte, 0, SQLITE_TRANSIENT);
+      if pOp^.p4.z = nil then begin
+        { OP_FilterAdd needs a writable, zero-filled bit array. }
+        sqlite3VdbeMemSetZeroBlob(pOut, pOp^.p1);
+        if sqlite3VdbeMemExpandBlob(pOut) <> SQLITE_OK then goto no_mem;
+      end else
+        sqlite3VdbeMemSetStr(pOut, pOp^.p4.z, pOp^.p1, 0, SQLITE_STATIC);
       pOut^.enc := enc;
-      rc := sqlite3VdbeMemTooBig(pOut);
-      if rc <> SQLITE_OK then goto abort_due_to_error;
       UpdateMaxBlobsize(pOut);   { vdbe.c:1566 }
     end;
 

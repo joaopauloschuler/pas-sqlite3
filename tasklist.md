@@ -302,6 +302,10 @@ Windows-only entry points (`sqlite3_win32_*`) and pure typedefs are excluded.
   - [X] `strftime` appends literal runs as in date.c:1430–1436,1569.
     `DiagPubApi` checks the length boundary and `sqllimits1.test` passes
     3116/3116, including 5.20–21.
+  - [ ] Propagate SQLITE_TOOBIG to the parser for long result column
+    names (vdbeaux.c:2891–2911, vdbemem.c:1400–1409). After `.limit length 30`,
+    C rejects `SELECT typeof(x'00000000000000000000');` at prepare time.
+    Pascal returns `blob`. Adding `AS b` makes both return `blob`.
   - [ ] Align default allocator size reporting. The linked C library and
     shell use `ROUND8` and store the allocation size (mem1.c:129–150,178–186,232).
     Pascal uses `malloc_usable_size`. At a LENGTH limit of 96, aggregating
@@ -694,6 +698,7 @@ regressions without human triage.
       - [X] **9.4.8.f.3.t** Grouped queries that still need ORDER BY read referenced results from the sort key (select.c:1210–1285,1817–1823,8151–8188,8624–8664,8736). With tap returning its call count, `SELECT DISTINCT tap(1) AS a WHERE tap(1) ORDER BY 1 LIMIT 1 OFFSET 0` returns 3 and INSERT and its trigger store 3. All 576 no-FROM probes and 4,032 grouped query and write probes match C. TestLimitOffset passes 119/119, TestGroupOrder 176/176 and TestExplainParity 1026/1026.
       - [X] **9.4.8.f.3.u** SRT_Set keeps ORDER BY through the DISTINCT to GROUP BY rewrite even without LIMIT (select.c:7625–7643,8151–8188 and sqliteInt.h:3733–3744). With the same tap, `SELECT 2 IN (SELECT DISTINCT tap(1) AS k ORDER BY k)` returns 1 after two calls. Direct inserts into the IN index also populate any Bloom filter. A sorter clears the filter register, including for window results (select.c:1384–1405,1837–1843,3191–3206). All 1,640 grouping probes, 1,380 IN and NOT IN query and write probes and 42 filter instruction and plan checks match C. TestLimitOffset passes 129/129, TestRowidIn 30/30 and TestExplainParity 1026/1026.
         - Window results share the GROUP BY sorter and read referenced columns from the ORDER BY keys (select.c:1210–1285,1817–1823,8304–8331). For two rows in q, `SELECT 2 IN (SELECT tap(row_number() OVER ()) AS k FROM q ORDER BY tap(3),k)` returns 1 after four calls. All 4,320 window query and write probes and 792 recursive checks match C. TestLimitOffset passes 134/134.
+      - [X] **9.4.8.f.3.v** OP_Blob expands a zero-filled buffer for nil P4 and borrows literal bytes otherwise (vdbe.c:1556–1567). DiagPubApi compares rows and FILTER_HIT/MISS with C after rebinding a mixed VALUES subquery under a 1000-byte length limit. The shell reports 1/3 bypasses for VALUES, SELECT and window inputs. All 1,328 mixed-affinity probes and 37 upstream Tcl files pass, including bloom1.test 21/21. DiagPubApi passes 403/403 and TestExplainParity 1026/1026.
     - [ ] **9.4.8.f.4** sweep shard 4/5 — rows 139–184
       - [ ] **9.4.8.f.4.a** `subquery.test` passes 80/81, including all 13 affinity checks in 11.*. Case 10.2 still differs in EXPLAIN QUERY PLAN. Pascal scans v2 then searches t1 using x12. C searches t1 using x11 then v2 using an automatic covering index.
       - [X] **9.4.8.f.4.b** Compound SELECTs preserve compatible column affinities. `sqlite3ExprDataType` now accounts for column and subquery affinities, CASE results, concatenation and numeric operators (expr.c:97–165, select.c:2377–2398). For example, the integer 1 still equals '01' after a UNION with a REAL column. All 372 focused UNION affinity probes match C. TestGroupOrder passes 49/49 and TestExplainParity 1026/1026.

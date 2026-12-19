@@ -196,6 +196,54 @@ begin
     sqlite3_result_int(ctx, cur);
 end;
 
+{ vdbe.c:1556,8955,8991. Rebinding the scalar arm must clear the old
+  filter bits. The IN index alone would still give the right rows. }
+procedure BloomStatusTest(conn: PTsqlite3; ref: Pcsq_db);
+const
+  sql = 'WITH q(x) AS (VALUES(2),(5),(3),(NULL)) ' +
+        'SELECT group_concat(x),quote(x''00FF''),typeof(x'''') FROM q ' +
+        'WHERE x IN (VALUES((SELECT ?1)),(1),(3))';
+  keys: array[0..2] of i32 = (2, 5, 4);
+var
+  stmt: PVdbe;
+  oracle: Pcsq_stmt;
+  tail: PAnsiChar;
+  key, col, hits, misses, oldLimit, oldRefLimit: i32;
+begin
+  stmt := nil;
+  oracle := nil;
+  Check('prepare Bloom filter', sqlite3_prepare_v2(conn, sql, -1, @stmt, nil) = SQLITE_OK);
+  Check('prepare C Bloom filter', csq_prepare_v2(ref, sql, -1, oracle, tail) = SQLITE_OK);
+  { The internal 10000-byte filter is independent of the SQL value limit. }
+  oldLimit := sqlite3_limit(conn, SQLITE_LIMIT_LENGTH, 1000);
+  oldRefLimit := csq_limit(ref, SQLITE_LIMIT_LENGTH, 1000);
+  if (stmt <> nil) and (oracle <> nil) then
+    for key in keys do begin
+      Check('bind filter key ' + IntToStr(key),
+            (sqlite3_bind_int(stmt, 1, key) = SQLITE_OK)
+            and (csq_bind_int(oracle, 1, key) = SQLITE_OK));
+      Check('filter result row', (sqlite3_step(stmt) = SQLITE_ROW)
+            and (csq_step(oracle) = SQLITE_ROW));
+      for col := 0 to 2 do
+        Check('filter result column ' + IntToStr(col),
+              AnsiString(sqlite3_column_text(stmt, col)) = csq_column_text(oracle, col));
+      Check('filter done', (sqlite3_step(stmt) = SQLITE_DONE)
+            and (csq_step(oracle) = SQLITE_DONE));
+      hits := csq_stmt_status(oracle, SQLITE_STMTSTATUS_FILTER_HIT, 1);
+      misses := csq_stmt_status(oracle, SQLITE_STMTSTATUS_FILTER_MISS, 1);
+      Check('FILTER_HIT for ' + IntToStr(key), (hits > 0) and
+            (sqlite3_stmt_status(stmt, SQLITE_STMTSTATUS_FILTER_HIT, 1) = hits));
+      Check('FILTER_MISS for ' + IntToStr(key), (misses > 0) and
+            (sqlite3_stmt_status(stmt, SQLITE_STMTSTATUS_FILTER_MISS, 1) = misses));
+      Check('reset filter', (sqlite3_reset(stmt) = SQLITE_OK)
+            and (csq_reset(oracle) = SQLITE_OK));
+    end;
+  sqlite3_limit(conn, SQLITE_LIMIT_LENGTH, oldLimit);
+  csq_limit(ref, SQLITE_LIMIT_LENGTH, oldRefLimit);
+  Check('finalize filter', sqlite3_finalize(stmt) = SQLITE_OK);
+  Check('finalize C filter', csq_finalize(oracle) = SQLITE_OK);
+end;
+
 { Extend ../sqlite3/test/dbstatus.test cases 3 and 5.4 with suspended VMs.
   Allocator sizes differ, so compare stability, ownership and rows with C. }
 procedure StatementStatusTest;
@@ -212,6 +260,7 @@ var
 begin
   Check('statement status open', sqlite3_open(':memory:', @conn) = SQLITE_OK);
   Check('statement status C open', csq_open(':memory:', ref) = SQLITE_OK);
+  BloomStatusTest(conn, ref);
   Check('register live_value', sqlite3_create_function(conn, 'live_value', 1,
         SQLITE_UTF8, nil, @LiveValue, nil, nil) = SQLITE_OK);
   Check('prepare suspended VM', sqlite3_prepare_v2(conn,
