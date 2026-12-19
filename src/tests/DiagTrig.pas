@@ -40,6 +40,13 @@ const
     'CREATE TABLE log(id,v,s); CREATE TRIGGER bi BEFORE INSERT ON t BEGIN ' +
     '  INSERT INTO log VALUES(new.id,new.v,new.s); END;';
   InvalidTarget = 'INSERT INTO t(x,v,id) SELECT 2,3,7';
+  InsertView =
+    'CREATE TABLE t(id INTEGER PRIMARY KEY,x TEXT UNIQUE);' +
+    'CREATE VIEW v AS SELECT id,x FROM t;' +
+    'CREATE TRIGGER ins INSTEAD OF INSERT ON v BEGIN ' +
+    '  INSERT INTO t(x,id) SELECT new.x,new.id; END;';
+  ViewReturning = 'INSERT INTO v VALUES(1,2) RETURNING id,x;';
+  ReadSchema = 'SELECT type,name,tbl_name,sql FROM sqlite_schema ORDER BY name';
 
 begin
   ProbeRows('AFTER INSERT reads NEW.a',
@@ -88,6 +95,17 @@ begin
     'CREATE TABLE t(x);' +
     'CREATE TRIGGER skip BEFORE INSERT ON t BEGIN SELECT RAISE(IGNORE); END;',
     'INSERT INTO t(rowid,x) VALUES(1.5,1)');
+  { 9.4.8.f.3.ab. The temporary source for RETURNING column names must
+    not keep either implicit or explicit indexes alive after DROP. }
+  ProbeRows('RETURNING on an INSTEAD OF INSERT view', InsertView, ViewReturning);
+  ProbeRows('reuse the automatic index name after view RETURNING',
+    InsertView + ViewReturning +
+    'DROP TRIGGER ins; DROP TABLE t; DROP VIEW v;' +
+    'CREATE TABLE t(x TEXT UNIQUE,id);', ReadSchema);
+  ProbeRows('reuse an explicit index name after rolled back view RETURNING',
+    InsertView + 'CREATE INDEX ix ON t(x); BEGIN;' + ViewReturning +
+    'ROLLBACK; DROP VIEW v; DROP TABLE t;' +
+    'CREATE TABLE t2(y); CREATE INDEX ix ON t2(y);', ReadSchema);
   ProbeRows('UPSERT on rowid runs BEFORE even for conflict', WithKey +
     'INSERT INTO t(rowid,x) VALUES(12,1),(12,2) ' +
     'ON CONFLICT(id) DO UPDATE SET x=excluded.x;', ReadAudit);

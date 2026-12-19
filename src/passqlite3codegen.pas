@@ -31961,7 +31961,13 @@ begin
           Exit;
         { fg.notCte = bit 2 of fgBits2. }
         pItem^.fg.fgBits2 := pItem^.fg.fgBits2 or $04;
-      end;
+      end
+      else
+        { select.c:6005 — skip already bound sources. In particular,
+          codeReturningTrigger (trigger.c:1050..1064) borrows the target
+          for column names in a stack SrcList. Attaching a view subquery
+          here would leave its base tables referenced after DROP. }
+        Continue;
       if pItem^.iCursor < 0 then
       begin
         pItem^.iCursor := pParse^.nTab;
