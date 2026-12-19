@@ -237,7 +237,7 @@ end;
 { -------------------------------------------------------------------------- }
 
 const
-  N_CORPUS = 34;
+  N_CORPUS = 37;
 
 var
   CORPUS: array[0..N_CORPUS - 1] of TCorpusRow;
@@ -306,6 +306,15 @@ begin
     the INSTEAD OF trigger and the RETURNING cursor (select.c:6005). }
   Add(i, 'view INSERT', 'INSERT INTO v VALUES(1,2);'); Inc(i);
   Add(i, 'view INSERT RETURNING', 'INSERT INTO v VALUES(1,2) RETURNING id,x;'); Inc(i);
+
+  { select.c:789..865,1718..1761. The nullable key p supplies the
+    prefix. Check both kinds of sorter and both KeyInfo operands. }
+  Add(i, 'block sort', 'SELECT p,q FROM u INDEXED BY sqlite_autoindex_u_1 ' +
+      'ORDER BY p,q DESC NULLS FIRST;'); Inc(i);
+  Add(i, 'block sort with OFFSET', 'SELECT p,abs(q) FROM u INDEXED BY sqlite_autoindex_u_1 ' +
+      'ORDER BY p,q LIMIT 1 OFFSET 2;'); Inc(i);
+  Add(i, 'block sort INSERT', 'INSERT INTO s(x,y) SELECT p,abs(q) FROM u ' +
+      'INDEXED BY sqlite_autoindex_u_1 ORDER BY p,q LIMIT 1;'); Inc(i);
 
   { ----- EXCLUDED — known 7.4b follow-up codegen gaps -----
     These rows produce identical (op, p1, p2, p3, p5) but diverge on p4

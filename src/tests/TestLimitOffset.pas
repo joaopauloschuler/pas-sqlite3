@@ -568,6 +568,39 @@ begin
   RjExpect(db, 'trigger sees both inserts', 'SELECT v FROM audit ORDER BY rowid',
     '1;1', failures);
 
+  { select.c:789..865,1718..1761. The first row of the next block
+    exposes the boundary. LIMIT must stop before the third block. }
+  RcRunDdl(db, 'CREATE TABLE blocks(k INT,v)');
+  RcRunDdl(db, 'INSERT INTO blocks VALUES(2,202),(4,-9223372036854775808),(3,303),(2,201)');
+  RcRunDdl(db, 'CREATE INDEX bk ON blocks(k)');
+  RcRunDdl(db, 'DELETE FROM saved');
+  RcRunDdl(db, 'DELETE FROM audit');
+  RjExpect(db, 'index prefix stops the INSERT before overflow',
+    'INSERT INTO saved SELECT abs(v) FROM blocks INDEXED BY bk ORDER BY k,v LIMIT 1',
+    '', failures);
+  RjExpect(db, 'ordered subquery supplies the window partition prefix',
+    'INSERT INTO saved SELECT sum(abs(v)) OVER (PARTITION BY k ORDER BY v) ' +
+    'FROM (SELECT k,v FROM blocks NOT INDEXED ORDER BY k) LIMIT 1', '', failures);
+  RjExpect(db, 'both block sorts insert the first value',
+    'SELECT v FROM saved ORDER BY rowid', '201;201', failures);
+  RjExpect(db, 'the trigger sees both sorted values',
+    'SELECT v FROM audit ORDER BY rowid', '201;201', failures);
+  ExpectCalls('the boundary row is evaluated before the OFFSET result',
+    'SELECT call_number(v),k,v FROM blocks INDEXED BY bk ORDER BY k,v LIMIT 1 OFFSET 1',
+    '1|2|202', 3);
+  RjExpect(db, 'sorted DISTINCT set stops before overflow',
+    'SELECT 201 IN (SELECT DISTINCT abs(v) FROM blocks INDEXED BY bk ORDER BY k,v LIMIT 1)',
+    '1', failures);
+  RjExpect(db, 'the boundary expression itself may still fail',
+    'SELECT abs(v) FROM blocks INDEXED BY bk ORDER BY k,v LIMIT 1 OFFSET 2',
+    '<step-failed rc=' + IntToStr(SQLITE_ERROR) + '>', failures);
+  RcRunDdl(db, 'CREATE TABLE names(k TEXT COLLATE NOCASE,v)');
+  RcRunDdl(db, 'INSERT INTO names VALUES(''A'',2),(''a'',1),(''B'',4),(''b'',3),(NULL,5),(''0'',7)');
+  RcRunDdl(db, 'CREATE INDEX nk ON names(k)');
+  ExpectCalls('collated prefix groups aliases but preserves their spelling',
+    'SELECT k AS x,v AS y,call_number(v) FROM names INDEXED BY nk ' +
+    'ORDER BY x DESC NULLS LAST,y DESC LIMIT 2 OFFSET 1', 'b|3|1;A|2|4', 5);
+
   sqlite3_close(db);
 
   if failures = 0 then begin

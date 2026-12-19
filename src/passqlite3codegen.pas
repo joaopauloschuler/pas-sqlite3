@@ -17586,7 +17586,9 @@ end;
 
 function sqlite3WhereIsOrdered(pWInfo: PWhereInfo): i32;
 begin
+  { where.c:75. A negative value denotes unknown ordering. }
   Result := pWInfo^.nOBSat;
+  if Result < 0 then Result := 0;
 end;
 
 function sqlite3WhereIsSorted(pWInfo: PWhereInfo): i32;
@@ -34545,6 +34547,8 @@ var
   addrSortLoop: i32;
   addrSortBrk:  i32;
   addrSortContinue: i32;
+  labelBkOut:   i32;            { subroutine that outputs one sorted block }
+  regReturn:    i32;            { return address for labelBkOut }
   labelOBLopt:  i32;            { select.c SortCtx.labelOBLopt — jump target
                                   for the Top-N IdxLE when the sorter is full
                                   and the planner delivers rows in ORDER BY
@@ -34714,6 +34718,8 @@ var
   function OpenOrderBySorter(needed: Boolean): i32;
   begin
     nOBSat := 0;
+    labelBkOut := 0;
+    regReturn := 0;
     labelOBLopt := 0;
     if not needed then Exit(-1);
     sortNKey := p^.pOrderBy^.nExpr;
@@ -34773,15 +34779,15 @@ var
     begin
       ecelFlags := ecelFlags or SQLITE_ECEL_REF or SQLITE_ECEL_OMITREF;
       pOBItm := ExprListItems(p^.pOrderBy);
-      { This sorter stores the full key even for a partially ordered
-        scan. Repeated references to a single result omit it only once. }
-      for i := 0 to sortNKey - 1 do
+      { A satisfied prefix is absent from the sort record. Only the
+        remaining keys may substitute for result columns. }
+      for i := nOBSat to sortNKey - 1 do
       begin
         jOBC := pOBItm[i].u.x.iOrderByCol;
         if (jOBC > 0) and (jOBC <= nResultCol) then
         begin
           if items[jOBC-1].u.x.iOrderByCol = 0 then Dec(nSortData);
-          items[jOBC-1].u.x.iOrderByCol := u16(i + 1);
+          items[jOBC-1].u.x.iOrderByCol := u16(i + 1 - nOBSat);
         end;
       end;
       if nSortData < nResultCol then regOrig := 0;
@@ -34794,13 +34800,29 @@ var
       sqlite3ExprCodeExprList(pParse, pEList, pDest^.iSdst, 0, ecelFlags);
   end;
 
-  { select.c:730..870. Form the key before testing the LIMIT cutoff
-    and loading any deferred result expressions. }
+  { select.c:703..724. Load any deferred results and pack only the
+    unsatisfied ORDER BY keys, optional sequence and result payload. }
+  function makeSorterRecord(regBase, nBase: i32): i32;
+  begin
+    Inc(pParse^.nMem);
+    Result := pParse^.nMem;
+    if deferSortRow then
+      sqlite3ExprCodeExprList(pParse, pEList, pDest^.iSdst, 0, ecelFlags);
+    sqlite3VdbeAddOp3(v, OP_MakeRecord, regBase + nOBSat, nBase - nOBSat,
+                      Result);
+  end;
+
+  { pushOntoSorter (select.c:730..870). }
   procedure pushOntoSorter;
   var
-    iLimitTopN, iSkipTopN: i32;
+    iLimitTopN, iSkipTopN, regPrevKey, addrFirst, addrJmp: i32;
+    pOp: PVdbeOp;
+    pKI: PKeyInfo2;
   begin
     nSortField := sortNKey + bSeqExtra + nSortData;
+    regSortRec := 0;
+    if p^.iOffset <> 0 then iLimitTopN := p^.iOffset + 1
+                        else iLimitTopN := p^.iLimit;
     if nPrefixReg <> 0 then
       regSortBase := pDest^.iSdst - nPrefixReg
     else
@@ -34815,36 +34837,60 @@ var
       sqlite3ExprCodeMove(pParse, pDest^.iSdst,
                           regSortBase + sortNKey + bSeqExtra, nSortData);
 
-    { For a partially ordered scan C forms the record before the
-      block boundary check (select.c:789). Otherwise evaluate the
-      deferred columns only if the row enters the top N. }
-    if deferSortRow and (nOBSat > 0) then
-      sqlite3ExprCodeExprList(pParse, pEList, pDest^.iSdst, 0, ecelFlags);
-    iSkipTopN := 0;
-    if (bUseSorter = 0) and (p^.iLimit <> 0) then
+    if nOBSat > 0 then
     begin
-      if p^.iOffset <> 0 then iLimitTopN := p^.iOffset + 1
-                          else iLimitTopN := p^.iLimit;
+      { The first row of the next block must survive the output of the
+        previous block, which reuses the result registers. }
+      regSortRec := makeSorterRecord(regSortBase, nSortField);
+      regPrevKey := pParse^.nMem + 1;
+      Inc(pParse^.nMem, nOBSat);
+      if bSeqExtra <> 0 then
+        addrFirst := sqlite3VdbeAddOp1(v, OP_IfNot, regSortBase + sortNKey)
+      else
+        addrFirst := sqlite3VdbeAddOp1(v, OP_SequenceTest, iSorterCsr);
+      sqlite3VdbeAddOp3(v, OP_Compare, regPrevKey, regSortBase, nOBSat);
+
+      { Move the original KeyInfo to Compare, which only tests equality.
+        The sorter needs a fresh KeyInfo for the suffix and its flags. }
+      pOp := sqlite3VdbeGetOp(v, addrSorter);
+      if pParse^.db^.mallocFailed <> 0 then Exit;
+      pOp^.p2 := nSortField - nOBSat;
+      pKI := PKeyInfo2(pOp^.p4.pKeyInfo);
+      FillChar(pKI^.aSortFlags^, pKI^.nKeyField, 0);
+      sqlite3VdbeChangeP4(v, -1, PAnsiChar(pKI), P4_KEYINFO);
+      pOp^.p4.pKeyInfo := sqlite3KeyInfoFromExprList(pParse, p^.pOrderBy,
+                           nOBSat, pKI^.nAllField - pKI^.nKeyField - 1);
+      addrJmp := sqlite3VdbeCurrentAddr(v);
+      sqlite3VdbeAddOp3(v, OP_Jump, addrJmp + 1, 0, addrJmp + 1);
+      labelBkOut := sqlite3VdbeMakeLabel(pParse);
+      Inc(pParse^.nMem); regReturn := pParse^.nMem;
+      sqlite3VdbeAddOp2(v, OP_Gosub, regReturn, labelBkOut);
+      sqlite3VdbeAddOp1(v, OP_ResetSorter, iSorterCsr);
+      if iLimitTopN <> 0 then
+        sqlite3VdbeAddOp2(v, OP_IfNot, iLimitTopN, addrSortBrk);
+      sqlite3VdbeJumpHere(v, addrFirst);
+      sqlite3ExprCodeMove(pParse, regSortBase, regPrevKey, nOBSat);
+      sqlite3VdbeJumpHere(v, addrJmp);
+    end;
+
+    iSkipTopN := 0;
+    if iLimitTopN <> 0 then
+    begin
       sqlite3VdbeAddOp2(v, OP_IfNotZero, iLimitTopN,
                         sqlite3VdbeCurrentAddr(v) + 4);
       sqlite3VdbeAddOp2(v, OP_Last, iSorterCsr, 0);
-      { Keep the full comparison until block sorting is implemented
-        (9.4.divbug.54, orderby6-1.12..1.14). }
       iSkipTopN := sqlite3VdbeAddOp4Int(v, OP_IdxLE, iSorterCsr, 0,
-                                        regSortBase, sortNKey);
+                                        regSortBase + nOBSat, sortNKey - nOBSat);
       sqlite3VdbeAddOp1(v, OP_Delete, iSorterCsr);
     end;
-    Inc(pParse^.nMem);
-    regSortRec := pParse^.nMem;
-    if deferSortRow and (nOBSat <= 0) then
-      sqlite3ExprCodeExprList(pParse, pEList, pDest^.iSdst, 0, ecelFlags);
-    sqlite3VdbeAddOp3(v, OP_MakeRecord, regSortBase, nSortField, regSortRec);
+    if regSortRec = 0 then
+      regSortRec := makeSorterRecord(regSortBase, nSortField);
     if bUseSorter <> 0 then
       sqlite3VdbeAddOp4Int(v, OP_SorterInsert, iSorterCsr, regSortRec,
-                           regSortBase, nSortField)
+                           regSortBase + nOBSat, nSortField - nOBSat)
     else
       sqlite3VdbeAddOp4Int(v, OP_IdxInsert, iSorterCsr, regSortRec,
-                           regSortBase, nSortField);
+                           regSortBase + nOBSat, nSortField - nOBSat);
     if iSkipTopN > 0 then
     begin
       if labelOBLopt <> 0 then
@@ -34860,7 +34906,7 @@ var
     results share the same compact sorter layout. }
   procedure generateSortTail;
   var
-    i, jj, jOBC, r1, iUF2: i32;
+    i, jj, jOBC, r1, iUF2, addrOnce: i32;
   begin
     i := sqlite3VdbeCurrentAddr(v);
     { select.c:1702..1711 — when the planner already satisfies a leading
@@ -34890,15 +34936,24 @@ var
                                        [sortNKey - nOBSat]),
                         P4_DYNAMIC);
     end;
-    if addrSortBrk = 0 then
-      addrSortBrk := sqlite3VdbeMakeLabel(pParse);
+    if labelBkOut <> 0 then
+    begin
+      { Also output the final block at end of input (select.c:1718). }
+      sqlite3VdbeAddOp2(v, OP_Gosub, regReturn, labelBkOut);
+      sqlite3VdbeGoto(v, addrSortBrk);
+      sqlite3VdbeResolveLabel(v, labelBkOut);
+    end;
     PrepareScalarSortTail;
     if bUseSorter <> 0 then
     begin
       Inc(pParse^.nMem); regSortOut := pParse^.nMem;
       iSortTab := pParse^.nTab; Inc(pParse^.nTab);
+      addrOnce := 0;
+      if labelBkOut <> 0 then
+        addrOnce := sqlite3VdbeAddOp0(v, OP_Once);
       sqlite3VdbeAddOp3(v, OP_OpenPseudo, iSortTab, regSortOut,
-                        sortNKey + 1 + nResultCol);
+                        sortNKey - nOBSat + 1 + nResultCol);
+      if addrOnce <> 0 then sqlite3VdbeJumpHere(v, addrOnce);
       sqlite3VdbeAddOp2(v, OP_SorterSort, iSorterCsr, addrSortBrk);
       addrSortLoop := sqlite3VdbeCurrentAddr(v);
       sqlite3VdbeAddOp3(v, OP_SorterData, iSorterCsr, regSortOut, iSortTab);
@@ -34932,7 +34987,7 @@ var
       addrSortContinue := 0;
     { select.c:1809..1825. Read each key by its 1-based reference and
       consume the compacted payload from right to left. }
-    jj := nSortField - 1;
+    jj := nSortField - nOBSat - 1;
     for i := nResultCol - 1 downto 0 do
     begin
       jOBC := items[i].u.x.iOrderByCol;
@@ -34988,6 +35043,7 @@ var
       sqlite3VdbeAddOp2(v, OP_SorterNext, iSorterCsr, addrSortLoop)
     else
       sqlite3VdbeAddOp2(v, OP_Next, iSorterCsr, addrSortLoop);
+    if regReturn <> 0 then sqlite3VdbeAddOp1(v, OP_Return, regReturn);
     sqlite3VdbeResolveLabel(v, addrSortBrk);
   end;
 
@@ -36892,14 +36948,6 @@ begin
     (mirrors C: HAVING without aggregates is meaningless). }
   if (p^.pHaving <> nil) and ((p^.selFlags and SF_Aggregate) = 0) then
     begin Result := SQLITE_OK; Exit; end;
-  { ORDER BY gate lifted 2026-05-02 — when WhereBegin can satisfy the
-    ORDER BY through an index or rowid scan (pWInfo^.nOBSat == nExpr),
-    no sorter is needed and the existing inner-loop path produces
-    rows in the requested order.  When nOBSat < nExpr we still bail;
-    the sorter / generateSortTail port lands separately.  Closes the
-    four DiagIndexing rows that ride a natural rowid / index ordering
-    (`schema after create idx`, `select range via idx`, `rowid select`,
-    `rowid alias custom`). }
   { SRT_Exists: pLimit is set to LIMIT 1 by sqlite3CodeSubselect — allow it.
     Non-Exists: accept the constant-integer LIMIT shape, optionally with
     an OFFSET expression (any expr; coded via sqlite3ExprCode + MustBeInt).
@@ -38555,6 +38603,14 @@ begin
   iTabTnct := -1;
   addrDistinctEph := -1;
 
+  { select.c:8200..8249. The LIMIT 0 jump skips the sort tail too. }
+  sortNKey := 0;
+  bSort := Ord((p^.pOrderBy <> nil)
+               and (pDest^.eDest in [SRT_Output, SRT_EphemTab, SRT_Table,
+                                      SRT_Coroutine, SRT_Mem, SRT_Set]));
+  addrSorter := OpenOrderBySorter(bSort <> 0);
+  addrSortBrk := sqlite3VdbeMakeLabel(pParse);
+
   { SRT_Exists LIMIT setup — mirrors computeLimitRegisters (select.c:2508).
     sqlite3CodeSubselect always adds LIMIT 1 to the inner SELECT.  Emit
     "OP_Integer 1, iLimitReg" here, before the WHERE loop opens, so that
@@ -38663,43 +38719,7 @@ begin
     end;
   end;
 
-  { Open the sorter before the scan. If the planner supplies the
-    complete order, the open becomes a no-op below. }
-  bSort := 0; iSorterCsr := -1; sortNKey := 0; addrSorter := -1;
-  bUseSorter := 1; bSeqExtra := 0;
-  addrSortBrk := 0;  { 0 = unallocated; valid labels are < 0 }
-  if (p^.pOrderBy <> nil)
-     and (pDest^.eDest in [SRT_Output, SRT_EphemTab, SRT_Table,
-                           SRT_Coroutine, SRT_Mem, SRT_Set]) then
-  begin
-    bSort := 1;
-    { Pre-allocate the post-sort break label so the LIMIT-0 short-circuit
-      Goto can target it (the Goto must skip over the sort-tail body, not
-      land on the WHERE-loop's iBreak which would dispatch into OP_Sort
-      against a sorter cursor that the Goto itself just skipped). }
-    addrSortBrk := sqlite3VdbeMakeLabel(pParse);
-    { Top-N path: when LIMIT is in effect we keep the cursor as a real
-      ephemeral B-tree (CURTYPE_BTREE) so OP_Last/OP_IdxLE/OP_Delete are
-      supported.  Mirrors C select.c:8246..8249 where SorterOpen is only
-      installed when p->iLimit==0. }
-    if p^.pLimit <> nil then begin bUseSorter := 0; bSeqExtra := 1; end;
-    iSorterCsr := pParse^.nTab; Inc(pParse^.nTab);
-    sortNKey := p^.pOrderBy^.nExpr;
-    sortKeyInfo := sqlite3KeyInfoFromExprList(pParse, p^.pOrderBy, 0,
-                                              nResultCol);
-    { OpenEphemeral p2 mirrors C select.c:8211 —
-      pOrderBy->nExpr + 1 + pEList->nExpr.  The +1 reserves the rowid /
-      sequence slot in the sorter row layout; later promoted to
-      OP_SorterOpen by allocSortIndex when there is no LIMIT. }
-    if bUseSorter <> 0 then
-      addrSorter := sqlite3VdbeAddOp4(v, OP_SorterOpen, iSorterCsr,
-                        sortNKey + 1 + nResultCol, 0,
-                        PAnsiChar(sortKeyInfo), P4_KEYINFO)
-    else
-      addrSorter := sqlite3VdbeAddOp4(v, OP_OpenEphemeral, iSorterCsr,
-                        sortNKey + 1 + nResultCol, 0,
-                        PAnsiChar(sortKeyInfo), P4_KEYINFO);
-  end;
+  ConfigureOrderBySorter;
 
   { DISTINCT — open the dedup ephemeral cursor (select.c:8253..8260,
     tag-select-0680).  C emits this AFTER the ORDER BY sorter open
@@ -38781,7 +38801,7 @@ begin
       iTabTnct := -1;
     end;
   end;
-  { select.c:8295..8297 — save the ordered prefix for generateSortTail
+  { select.c:8295..8297 — save the ordered prefix for block sorting
     before sqlite3WhereEnd frees pWInfo. Capture the LIMIT early-out label now
     that the planner has decided its loop order.  When the inner-most loop
     delivers rows in ORDER BY order, a full Top-N sorter can short-circuit
