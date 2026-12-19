@@ -344,6 +344,31 @@ begin
   ExpectCalls('window DISTINCT preserves the complete row',
     'SELECT DISTINCT call_number(row_number() OVER ()) AS k FROM q ORDER BY k,k',
     '1;2;3;4', 4);
+
+  { window.c:2784..2990, select.c:8043..8062,8315..8331. For this
+    frame the input yields one row ahead of the output subroutine. }
+  ExpectCalls('window input and output interleave',
+    'INSERT INTO saved SELECT call_number(row_number() OVER ()) FROM q ' +
+    'WHERE call_number(y)>0 LIMIT 2 RETURNING v', '3;5', 5);
+  RjExpect(db, 'trigger sees the interleaved results',
+    'SELECT v FROM audit ORDER BY rowid DESC LIMIT 2', '5;3', failures);
+  ExpectCalls('EXISTS skips the window result expression',
+    'SELECT EXISTS(SELECT call_number(row_number() OVER ()) FROM q ' +
+    'WHERE call_number(y)>0)', '1', 2);
+  RcRunDdl(db, 'CREATE TRIGGER consume AFTER INSERT ON saved BEGIN ' +
+    'SELECT call_number(row_number() OVER ()) FROM q WHERE call_number(y)>0 LIMIT 2; END');
+  ExpectCalls('trigger SELECT discards values after evaluation',
+    'INSERT INTO saved VALUES(0)', '', 5);
+  RcRunDdl(db, 'DROP TRIGGER consume');
+  db^.dbOptFlags := SQLITE_Coroutines;
+  ExpectCalls('disabled coroutines materialise the window input',
+    'SELECT call_number(row_number() OVER ()) FROM q WHERE call_number(y)>0 LIMIT 2',
+    '5;6', 6);
+  ExpectCalls('LIMIT 0 skips even a materialised window input',
+    'SELECT row_number() OVER () FROM q WHERE call_number(y)>0 ORDER BY y LIMIT 0',
+    '', 0);
+  db^.dbOptFlags := 0;
+
   ExpectCalls('VALUES coroutine supplies the key',
     'SELECT call_number(column1) AS k FROM (VALUES(3),(2),(1),(4)) ORDER BY k DESC LIMIT 2',
     '4;3', 4);
