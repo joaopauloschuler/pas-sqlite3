@@ -281,21 +281,21 @@ cannot be silently ignored.
 
 ### Full SQL corpus differential (`TestSQLCorpus`)
 
-`TestSQLCorpus` harvests SQL string literals embedded in every
-`Diag*.pas` / `Test*.pas` source file (the existing
-differential probes), then runs each statement through both pascal and C oracles in
-isolated workdirs and byte-compares stdout, stderr, rc, and the on-disk
-db blob (with documented non-deterministic bytes masked).
+[`TestSQLCorpus`](src/tests/TestSQLCorpus.pas) extracts SQL scripts from
+selected `Diag*.pas` and `Test*.pas` files. It runs each script against the
+Pascal and C engines in separate working directories and compares the return
+codes, stdout, stderr and database bytes after masking the documented
+header fields.
 
 ```bash
 LD_LIBRARY_PATH=src/ bin/TestSQLCorpus
 ```
 
-The summary line reports `scripts run / ok / diverge`.  Any divergence is
-catalogued in `src/tests/DIVERGENCES.md` (per-file rollup + first 16-byte
-window for db-blob mismatches) so each one is bisectable against the C
-oracle — see Phase 9.1 in `tasklist.md` for the workflow.  Supporting
-artefacts:
+The summary reports how many scripts ran, matched or diverged. For each
+source file with differences, `src/tests/DIVERGENCES.md` records the count,
+the first mismatched channel and an excerpt of the corresponding SQL.
+The console shows up to 16 bytes of each engine's output for that mismatch.
+See Phase 9.1 in [`tasklist.md`](tasklist.md) for the workflow.
 
 - [`src/tests/corpus/MANIFEST.txt`](src/tests/corpus/MANIFEST.txt) — tier-1 / tier-2 source-file inventory
 - [`src/tests/corpus/MASK.md`](src/tests/corpus/MASK.md) — masked db-header byte ranges + C cites
