@@ -719,7 +719,7 @@ tcl-feature	../sqlite3/test/select7.test
 tcl-feature	../sqlite3/test/select8.test
 tcl-feature	../sqlite3/test/select9.test
 tcl-feature	../sqlite3/test/selectA.test
-tcl-internal	../sqlite3/test/selectB.test
+tcl-feature	../sqlite3/test/selectB.test
 tcl-feature	../sqlite3/test/selectC.test
 tcl-internal	../sqlite3/test/selectD.test
 tcl-feature	../sqlite3/test/selectE.test

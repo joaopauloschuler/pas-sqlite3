@@ -40491,8 +40491,8 @@ begin
     read directly from the inner's regResult block instead of through
     a materialised eph cursor.  Mirrors the C bytecode shape (no
     OpenEphemeral / NewRowid / Insert) and avoids the eph-table
-    allocation entirely.  Falls through to piece 3's materialise arm
-    when the inner is correlated. }
+    allocation entirely.  Correlated sources fall through to the
+    materialisation loop below. }
   if (p^.pSrc^.nSrc = 1)
      and ((p^.selFlags and SF_Distinct) = 0)
      and ((pDest^.eDest = SRT_Output) or (pDest^.eDest = SRT_EphemTab)
@@ -40610,18 +40610,8 @@ begin
                             pItem^.u4.pSubq^.addrFillSub);
           if ctOnceAddr <> 0 then sqlite3VdbeJumpHere(v, ctOnceAddr);
         end;
-        { Fall through to the generic sqlite3WhereBegin consumer for the
-          covered destinations (it scans the materialised eph + builds the
-          IN-RHS bloom).  For destinations the generic consumer does not
-          serve, fall back to the single-source materialise/scan arm below
-          (fCoroFallThru stays False). }
-        if (pDest^.eDest = SRT_Output)
-           or (pDest^.eDest = SRT_Mem)
-           or (pDest^.eDest = SRT_Exists)
-           or (pDest^.eDest = SRT_EphemTab)
-           or (pDest^.eDest = SRT_Coroutine)
-           or (pDest^.eDest = SRT_Set) then
-          fCoroFallThru := True;
+        { The shared CTE cursor is ready for sqlite3WhereBegin. }
+        fCoroFallThru := True;
       end
       else
 
@@ -40993,275 +40983,19 @@ begin
     end;
   end;
 
-  { Sub-SELECT materialise arm — Phase 6.13(b) piece 3.
-    Single-source FROM (SELECT ...) shape: open an ephemeral rowid
-    table at the cursor selectExpander assigned, recursively code the
-    inner SELECT into it via SRT_EphemTab (piece 1's disposal arm
-    appends each inner row), then emit a Rewind/Column/ResultRow/Next
-    /Close outer scan over the materialised rows.  Co-routine emission
-    (sqlite3CodeSubquery) lands later and replaces this for the
-    uncorrelated case; the materialise path is the older fallback that
-    always works.  pSTab is non-nil here because piece 2's selectExpander
-    subquery hook already ran sqlite3ExpandSubquery on this item. }
-  if (p^.pSrc^.nSrc = 1)
-     and (not fCoroFallThru)
-     and ((p^.selFlags and SF_Distinct) = 0)
-     and ((pDest^.eDest = SRT_Output) or (pDest^.eDest = SRT_EphemTab)
-          or (pDest^.eDest = SRT_Set)
-          or (pDest^.eDest = SRT_Fifo) or (pDest^.eDest = SRT_DistFifo))
-  then
-  begin
-    pItem := SrcListItems(p^.pSrc);
-    pTab  := pItem^.pSTab;
-    if (pTab <> nil)
-       and ((pItem^.fg.fgBits and SRCITEM_FG_IS_SUBQUERY) <> 0)
-       and ((pItem^.fg.fgBits and SRCITEM_FG_VIA_COROUTINE) = 0)
-       and (pItem^.u4.pSubq <> nil)
-       and (pItem^.u4.pSubq^.pSelect <> nil)
-    then
-    begin
-      v := sqlite3GetVdbe(pParse);
-      if v = nil then begin Result := SQLITE_NOMEM; Exit; end;
-      if pDest^.eDest = SRT_Output then
-        sqlite3GenerateColumnNames(pParse, p);
-
-      if pItem^.iCursor < 0 then
-      begin
-        pItem^.iCursor := pParse^.nTab;
-        Inc(pParse^.nTab);
-      end;
-      iCsr := pItem^.iCursor;
-
-      { Open an ephemeral rowid table sized to the inner result columns.
-        passqlite3vdbe.pas OP_OpenEphemeral rowid arm (Phase 6.13(b) prep)
-        calls sqlite3BtreeCreateTable(BTREE_INTKEY) so NewRowid works. }
-      sqlite3VdbeAddOp2(v, OP_OpenEphemeral, iCsr, pTab^.nCol);
-
-      { Recursively code the inner into the eph table.  iSDParm = iCsr
-        so piece 1's SRT_EphemTab disposal arm appends rows here. }
-      sqlite3SelectDestInit(@innerDest, SRT_EphemTab, iCsr);
-      if sqlite3Select(pParse, pItem^.u4.pSubq^.pSelect, @innerDest) <> SQLITE_OK then
-      begin
-        Result := SQLITE_ERROR; Exit;
-      end;
-
-      { Outer scan — emit one OP_ResultRow per stored row. }
-      pEList     := p^.pEList;
-      nResultCol := pEList^.nExpr;
-      pDest^.nSdst := nResultCol;
-      if pDest^.iSdst = 0 then
-      begin
-        pDest^.iSdst := pParse^.nMem + 1;
-        pParse^.nMem := pParse^.nMem + nResultCol;
-      end;
-
-      { 10.1.bug.94 — outer ORDER BY against a materialised subquery
-        source.  Wrap the per-row body in pushOntoSorter (open sorter
-        cursor before the scan loop, MakeRecord+SorterInsert in place
-        of Insert/ResultRow) and emit a generateSortTail (SorterSort +
-        drain loop) after the Close.  Mirrors the co-routine arm at
-        codegen.pas:25567 and select.c:6800..6890.  Without this, the
-        window-rewrite pSub^.pOrderBy ('a DESC') against a CTE/VALUES
-        source is silently dropped when this materialise arm fires. }
-      bSort := 0;
-      iSorterCsr := -1;
-      sortNKey := 0;
-      if (p^.pOrderBy <> nil) and (p^.pHaving = nil)
-         and (p^.pGroupBy = nil) then
-      begin
-        bSort := 1;
-        iSorterCsr := pParse^.nTab; Inc(pParse^.nTab);
-        sortNKey := p^.pOrderBy^.nExpr;
-        sortKeyInfo := sqlite3KeyInfoFromExprList(pParse, p^.pOrderBy, 0,
-                                                  nResultCol);
-        sqlite3VdbeAddOp4(v, OP_SorterOpen, iSorterCsr,
-                          sortNKey + 1 + nResultCol, 0,
-                          PAnsiChar(sortKeyInfo), P4_KEYINFO);
-      end;
-
-      addrEnd       := sqlite3VdbeMakeLabel(pParse);
-      if (bSort <> 0) and (p^.pLimit <> nil) then
-        computeLimitRegisters(pParse, p, addrEnd);
-      addrTopOfLoop := sqlite3VdbeAddOp2(v, OP_Rewind, iCsr, addrEnd);
-      addrSkip := sqlite3VdbeMakeLabel(pParse);
-
-      { Outer WHERE filter — when present, jump to the OP_Next on
-        false/NULL so the next row is examined.  pWhere references
-        columns of the materialised inner via OP_Column on iCsr — no
-        rewrite needed because the eph table is the actual storage. }
-      if p^.pWhere <> nil then
-        sqlite3ExprIfFalse(pParse, p^.pWhere, addrSkip,
-                           SQLITE_JUMPIFNULL);
-
-      items := ExprListItems(pEList);
-      for i := 0 to nResultCol - 1 do
-      begin
-        r1 := sqlite3ExprCodeTarget(pParse, items[i].pExpr,
-                                    pDest^.iSdst + i);
-        if r1 <> pDest^.iSdst + i then
-          sqlite3VdbeAddOp2(v, OP_Copy, r1, pDest^.iSdst + i);
-      end;
-      if bSort <> 0 then
-      begin
-        { pushOntoSorter — emit ORDER BY keys then SCopy payload after
-          the keys, MakeRecord(keys+payload), SorterInsert. }
-        regSortBase := pParse^.nMem + 1;
-        Inc(pParse^.nMem, sortNKey + nResultCol);
-        for jj := 0 to sortNKey - 1 do
-        begin
-          r1 := sqlite3ExprCodeTarget(pParse,
-                  ExprListItems(p^.pOrderBy)[jj].pExpr,
-                  regSortBase + jj);
-          if r1 <> regSortBase + jj then
-            sqlite3VdbeAddOp2(v, OP_Copy, r1, regSortBase + jj);
-        end;
-        for jj := 0 to nResultCol - 1 do
-          sqlite3VdbeAddOp2(v, OP_SCopy, pDest^.iSdst + jj,
-                            regSortBase + sortNKey + jj);
-        Inc(pParse^.nMem); regSortRec := pParse^.nMem;
-        sqlite3VdbeAddOp3(v, OP_MakeRecord, regSortBase,
-                          sortNKey + nResultCol, regSortRec);
-        sqlite3VdbeAddOp4Int(v, OP_SorterInsert, iSorterCsr, regSortRec,
-                             regSortBase, nResultCol);
-      end
-      else if pDest^.eDest = SRT_EphemTab then
-      begin
-        { Disposal mirrors selectInnerLoop SRT_EphemTab arm
-          (codegen.pas:25128): MakeRecord + NewRowid + Insert(APPEND)
-          into the caller's eph cursor at iSDParm. }
-        r1 := sqlite3GetTempReg(pParse);
-        r2 := sqlite3GetTempReg(pParse);
-        sqlite3VdbeAddOp3(v, OP_MakeRecord, pDest^.iSdst, nResultCol, r1);
-        sqlite3VdbeAddOp2(v, OP_NewRowid, pDest^.iSDParm, r2);
-        sqlite3VdbeAddOp3(v, OP_Insert, pDest^.iSDParm, r1, r2);
-        sqlite3VdbeChangeP5(v, OPFLAG_APPEND);
-        sqlite3ReleaseTempReg(pParse, r2);
-        sqlite3ReleaseTempReg(pParse, r1);
-      end
-      else if pDest^.eDest = SRT_Set then
-      begin
-        { 10.1.48.b — disposal mirrors selectInnerLoop SRT_Set arm
-          (codegen.pas:21417..21428).  IN-RHS Case-1 routes through
-          this materialise arm when the inner FROM-clause subquery
-          is a (recursive) CTE — without this branch we'd fall back
-          to ResultRow and never populate the IN-RHS eph cursor at
-          pDest^.iSDParm.  Bloom-filter side-channel at iSDParm2
-          deferred (not needed for the recoverCacheSchema shape). }
-        r1 := sqlite3GetTempReg(pParse);
-        sqlite3VdbeAddOp4(v, OP_MakeRecord, pDest^.iSdst, nResultCol,
-                          r1, pDest^.zAffSdst, nResultCol);
-        sqlite3VdbeAddOp4Int(v, OP_IdxInsert, pDest^.iSDParm, r1,
-                             pDest^.iSdst, nResultCol);
-        if pDest^.iSDParm2 > 0 then
-          sqlite3VdbeAddOp4Int(v, OP_FilterAdd, pDest^.iSDParm2, 0,
-                               pDest^.iSdst, nResultCol);
-        sqlite3ReleaseTempReg(pParse, r1);
-      end
-      else if (pDest^.eDest = SRT_Fifo) or (pDest^.eDest = SRT_DistFifo) then
-      begin
-        { 10.1.48.c — disposal mirrors selectInnerLoop SRT_Fifo / SRT_DistFifo
-          arm (codegen.pas:21388..21410, select.c:1307..1352).  Fires when a
-          recursive-CTE setup query whose FROM clause is itself a (recursive)
-          CTE routes through this materialise arm — without it, the inner
-          CTE's eph cursor is never opened and OP_Rewind AVs.  Exercised by
-          recoverLostAndFound1Init's `used(page) AS (SELECT r FROM roots ...)`
-          shape. }
-        r1 := sqlite3GetTempReg(pParse);
-        r2 := sqlite3GetTempReg(pParse);
-        sqlite3VdbeAddOp3(v, OP_MakeRecord, pDest^.iSdst, nResultCol, r1);
-        if pDest^.eDest = SRT_DistFifo then
-        begin
-          sqlite3VdbeAddOp4Int(v, OP_Found, pDest^.iSDParm + 1,
-                               sqlite3VdbeCurrentAddr(v) + 4, r1, 0);
-          sqlite3VdbeAddOp4Int(v, OP_IdxInsert, pDest^.iSDParm + 1, r1,
-                               pDest^.iSdst, nResultCol);
-        end;
-        sqlite3VdbeAddOp2(v, OP_NewRowid, pDest^.iSDParm, r2);
-        sqlite3VdbeAddOp3(v, OP_Insert, pDest^.iSDParm, r1, r2);
-        sqlite3VdbeChangeP5(v, OPFLAG_APPEND);
-        sqlite3ReleaseTempReg(pParse, r2);
-        sqlite3ReleaseTempReg(pParse, r1);
-      end
-      else
-        sqlite3VdbeAddOp2(v, OP_ResultRow, pDest^.iSdst, nResultCol);
-
-      sqlite3VdbeResolveLabel(v, addrSkip);
-      sqlite3VdbeAddOp2(v, OP_Next, iCsr, addrTopOfLoop + 1);
-      sqlite3VdbeResolveLabel(v, addrEnd);
-      sqlite3VdbeAddOp1(v, OP_Close, iCsr);
-
-      if bSort <> 0 then
-      begin
-        { generateSortTail — drain sorter; for SRT_EphemTab disposal
-          re-emit MakeRecord + NewRowid + Insert(APPEND); for SRT_Output
-          emit ResultRow.  OFFSET applied post-sort via IfPos; LIMIT via
-          DecrJumpZero after the row.  Mirrors C select.c:2906..2945
-          generateSortTail subset (eDest in {Output, EphemTab}). }
-        Inc(pParse^.nMem); regSortOut := pParse^.nMem;
-        iSortTab := pParse^.nTab; Inc(pParse^.nTab);
-        sqlite3VdbeAddOp3(v, OP_OpenPseudo, iSortTab, regSortOut,
-                          sortNKey + 1 + nResultCol);
-        addrSortBrk := sqlite3VdbeMakeLabel(pParse);
-        sqlite3VdbeAddOp2(v, OP_SorterSort, iSorterCsr, addrSortBrk);
-        addrSortLoop := sqlite3VdbeCurrentAddr(v);
-        sqlite3VdbeAddOp3(v, OP_SorterData, iSorterCsr, regSortOut, iSortTab);
-        if p^.iOffset > 0 then
-        begin
-          addrSortContinue := sqlite3VdbeMakeLabel(pParse);
-          sqlite3VdbeAddOp3(v, OP_IfPos, p^.iOffset, addrSortContinue, 1);
-        end
-        else
-          addrSortContinue := 0;
-        for i := 0 to nResultCol - 1 do
-          sqlite3VdbeAddOp3(v, OP_Column, iSortTab, sortNKey + i,
-                            pDest^.iSdst + i);
-        if pDest^.eDest = SRT_EphemTab then
-        begin
-          r1 := sqlite3GetTempReg(pParse);
-          r2 := sqlite3GetTempReg(pParse);
-          sqlite3VdbeAddOp3(v, OP_MakeRecord, pDest^.iSdst, nResultCol, r1);
-          sqlite3VdbeAddOp2(v, OP_NewRowid, pDest^.iSDParm, r2);
-          sqlite3VdbeAddOp3(v, OP_Insert, pDest^.iSDParm, r1, r2);
-          sqlite3VdbeChangeP5(v, OPFLAG_APPEND);
-          sqlite3ReleaseTempReg(pParse, r2);
-          sqlite3ReleaseTempReg(pParse, r1);
-        end
-        else
-          sqlite3VdbeAddOp2(v, OP_ResultRow, pDest^.iSdst, nResultCol);
-        if p^.iLimit <> 0 then
-          sqlite3VdbeAddOp2(v, OP_DecrJumpZero, p^.iLimit, addrSortBrk);
-        if addrSortContinue <> 0 then
-          sqlite3VdbeResolveLabel(v, addrSortContinue);
-        sqlite3VdbeAddOp2(v, OP_SorterNext, iSorterCsr, addrSortLoop);
-        sqlite3VdbeResolveLabel(v, addrSortBrk);
-      end;
-
-      if pParse^.nErr <> 0 then Result := SQLITE_ERROR
-                          else Result := SQLITE_OK;
-      Exit;
-    end;
-  end;
-
   pTabList := p^.pSrc;
   pItem    := SrcListItems(pTabList);
   pTab     := pItem^.pSTab;
 
-  { 10.1.bug.47 — Multi-source FROM with subquery items: pre-materialise
-    each sub-SELECT into an ephemeral rowid table BEFORE the multi-table
-    scan loop.  WhereBegin's open prologue at codegen.pas:17077 skips
-    re-opening cursors with TF_Ephemeral so the eph populated here is
-    scanned in place.  Mirrors C select.c per-source coroutine/eph fan-out
-    inside sqlite3WhereBegin.  Without this pass, SELECT … FROM (SELECT …) x,
-    (SELECT …) y emits the 3-op stub (Init/Halt/Goto).
-
-    Also runs for nSrc=1 + SF_Distinct: the materialise arm at 25652 and
-    the Sub-SELECT co-routine arm at 25414 are both gated SF_Distinct=0,
-    so DISTINCT-on-CTE / DISTINCT-on-(SELECT …) would otherwise fall
-    through to sqlite3WhereBegin with no opened source cursor, crashing
-    in OP_Rewind on a nil cursor (10.1.bug.93). }
+  { Materialise any remaining FROM subqueries before sqlite3WhereBegin
+    (select.c:8089..8128).  This includes a single source when coroutines
+    are disabled, regardless of the outer destination.  The shared scan
+    below handles OFFSET, LIMIT and row delivery (select.c:1172,1441..1453,
+    1523,8245), including Yield for INSERT ... SELECT.  The coroutine
+    branch above may already have populated a shared CTE cursor. }
   if (pTabList^.nSrc > 1)
-     or ((pTabList^.nSrc = 1)
-         and ((p^.selFlags and SF_Distinct) <> 0)) then
+     or ((pTabList^.nSrc = 1) and not fCoroFallThru
+         and ((pItem^.fg.fgBits and SRCITEM_FG_IS_SUBQUERY) <> 0)) then
   begin
     v := sqlite3GetVdbe(pParse);
     if v <> nil then
@@ -41920,6 +41654,11 @@ begin
   else if pDest^.iSdst + nResultCol > pParse^.nMem then
     pParse^.nMem := pParse^.nMem + nResultCol;
 
+  { select.c:1170..1173 — even EXISTS skips qualifying rows before
+    producing its first result.  Sorted and DISTINCT scans offset later. }
+  if (bSort = 0) and ((p^.selFlags and SF_Distinct) = 0) then
+    codeOffset(v, p^.iOffset, pWInfo^.iContinue);
+
   if isExists then
   begin
     { SRT_Exists inner loop body (selectInnerLoop:1412..1416):
@@ -41933,16 +41672,6 @@ begin
       sqlite3VdbeAddOp2(v, OP_DecrJumpZero, iLimitReg, pWInfo^.iBreak);
   end else begin
     { Non-EXISTS path: emit result columns. iSdst was already allocated above. }
-
-    { OFFSET skip — codeOffset (select.c:881..887): emit IfPos at top of
-      inner loop body so rows below the OFFSET threshold are skipped.
-      Skip when bSort is on — OFFSET applies post-sort in generateSortTail.
-      Mirror select.c:1170..1173: when DISTINCT is requested, the offset is
-      NOT applied here — it must run AFTER the distinct dedup (select.c
-      1299..1301) so duplicate rows do not consume the OFFSET counter. }
-    if (p^.iOffset > 0) and (bSort = 0)
-       and ((p^.selFlags and SF_Distinct) = 0) then
-      sqlite3VdbeAddOp3(v, OP_IfPos, p^.iOffset, pWInfo^.iContinue, 1);
 
     { Inner loop body — one OP_Column per result column (selectInnerLoop:1197).
       For TK_COLUMN / TK_AGG_COLUMN use sqlite3ExprCodeGetColumnOfTable

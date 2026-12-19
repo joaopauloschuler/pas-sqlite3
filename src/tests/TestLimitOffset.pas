@@ -59,6 +59,48 @@ begin
   RcExpect(db,'LIMIT -1',         'SELECT a FROM t LIMIT -1',          '1,2,3,4,5,6,7,8,9,10', failures);
   RcExpect(db,'LIMIT -1 OFFSET 7','SELECT a FROM t LIMIT -1 OFFSET 7', '8,9,10', failures);
 
+  { A nested LIMIT prevents flattening.  Materialising the middle query
+    must stop after the requested number of qualifying rows. }
+  RcExpect(db, 'nested UNION ALL row count',
+    'SELECT count(*) FROM (SELECT * FROM (SELECT 1 UNION ALL SELECT 2 LIMIT 2) LIMIT 1)',
+    '1', failures);
+  RcExpect(db, 'empty materialisation',
+    'SELECT count(*) FROM (SELECT * FROM (SELECT a FROM t LIMIT 3) LIMIT 0)',
+    '0', failures);
+  RcExpect(db, 'filter before OFFSET in a materialised join',
+    'SELECT a FROM (SELECT a FROM (SELECT a FROM t LIMIT 6) WHERE a>2 LIMIT 2 OFFSET 1), (SELECT 1)',
+    '4,5', failures);
+  RcRunDdl(db, 'CREATE TABLE x(a)');
+  RcRunDdl(db, 'INSERT INTO x SELECT a FROM (SELECT * FROM (SELECT a FROM t LIMIT 3) LIMIT 1), (SELECT 1)');
+  RcExpect(db, 'INSERT from a limited join', 'SELECT a FROM x', '1', failures);
+  RcRunDdl(db, 'DELETE FROM x');
+
+  { selectB-5.17/5.18 run with "optimization_control db query-flattener
+    on".  This disables FROM-subquery coroutines.  INSERT still consumes
+    the outer SELECT via Yield and needs an open materialised cursor. }
+  db^.dbOptFlags := not SQLITE_QueryFlattener;
+  RcRunDdl(db, 'INSERT INTO x SELECT * FROM (SELECT 1 UNION ALL SELECT 2 LIMIT 2) LIMIT 1');
+  RcExpect(db, 'INSERT from a materialised UNION ALL', 'SELECT a FROM x', '1', failures);
+  RcRunDdl(db, 'INSERT INTO x SELECT a FROM (SELECT a FROM t LIMIT 5) WHERE a>1 ORDER BY a DESC LIMIT 2 OFFSET 1');
+  RcExpect(db, 'sorted INSERT with OFFSET', 'SELECT a FROM x ORDER BY rowid', '1,4,3', failures);
+  RcExpect(db, 'outer OFFSET after inner OFFSET',
+    'SELECT a FROM (SELECT a FROM t LIMIT 4 OFFSET 1) LIMIT -1 OFFSET 2',
+    '4,5', failures);
+  RcExpect(db, 'OFFSET skips result expression evaluation',
+    'SELECT CASE WHEN a=1 THEN abs(-9223372036854775808) ELSE a END ' +
+    'FROM (SELECT a FROM t LIMIT 2) LIMIT 1 OFFSET 1',
+    '2', failures);
+  RcExpect(db, 'scalar subquery with OFFSET',
+    'SELECT (SELECT a FROM (SELECT a FROM t LIMIT 5) WHERE a>1 LIMIT 2 OFFSET 1)',
+    '3', failures);
+  RcExpect(db, 'EXISTS skips all qualifying rows',
+    'SELECT EXISTS (SELECT a FROM (SELECT a FROM t LIMIT 5) WHERE a>1 LIMIT 1 OFFSET 4)',
+    '0', failures);
+  RcExpect(db, 'sorted IN subquery with OFFSET',
+    'SELECT a FROM t WHERE a IN (SELECT a FROM (SELECT a FROM t LIMIT 5) WHERE a>1 ORDER BY a DESC LIMIT 2 OFFSET 1) ORDER BY a',
+    '3,4', failures);
+  db^.dbOptFlags := 0;
+
   sqlite3_close(db);
 
   if failures = 0 then begin

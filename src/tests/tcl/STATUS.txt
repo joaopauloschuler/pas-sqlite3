@@ -751,7 +751,7 @@ pas-strict	../sqlite3/test/select7.test	-
 pas-strict	../sqlite3/test/select8.test	-
 pas-strict	../sqlite3/test/select9.test	-
 pas-strict	../sqlite3/test/selectA.test	-
-pas-skip	../sqlite3/test/selectB.test	9.4.8.f.3
+pas-strict	../sqlite3/test/selectB.test	-
 pas-strict	../sqlite3/test/selectC.test	-
 pas-skip	../sqlite3/test/selectD.test	9.4.8.f.3
 pas-strict	../sqlite3/test/selectE.test	-

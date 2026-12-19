@@ -119,6 +119,7 @@ compile_test TestWhereSimple
 compile_test TestWhereExpr
 compile_test TestWherePlanner
 compile_test TestSelectBasic
+compile_test TestLimitOffset
 compile_test TestAuthBuiltins
 compile_test TestDMLBasic
 compile_test TestSchemaBasic
