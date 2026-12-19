@@ -260,6 +260,29 @@ begin
   RjExpect(db, 'stored keys', 'SELECT v FROM saved ORDER BY rowid', '4;3;2;1', failures);
   RjExpect(db, 'trigger sees the same keys', 'SELECT v FROM audit ORDER BY rowid',
     '4;3;2;1', failures);
+  { select.c:8151..8188,8624..8664,8736. With no FROM, DISTINCT
+    becomes GROUP BY but leaves a separate ORDER BY. Its key is the
+    returned value, even when the group key is already in a register. }
+  ExpectCalls('DISTINCT sorts the group after WHERE',
+    'SELECT DISTINCT call_number(1) AS k WHERE call_number(1) ORDER BY 1 LIMIT 1 OFFSET 0',
+    '3', 3);
+  ExpectCalls('the sort evaluates both keys in order',
+    'SELECT DISTINCT call_number(1) AS k,call_number(2) AS j ORDER BY k,j DESC',
+    '3|4', 4);
+  ExpectCalls('OFFSET skips the sorted group after evaluating its key',
+    'SELECT (SELECT DISTINCT call_number(1) AS k ORDER BY k LIMIT 1 OFFSET 1)',
+    'NULL', 2);
+  ExpectCalls('INSERT and trigger get the ORDER BY value',
+    'INSERT INTO saved SELECT DISTINCT call_number(1) AS k WHERE call_number(1) ' +
+    'ORDER BY k DESC LIMIT 1 RETURNING v', '3', 3);
+  RjExpect(db, 'trigger stored the sorted group',
+    'SELECT v FROM audit ORDER BY rowid DESC LIMIT 1', '3', failures);
+  ExpectCalls('the group sort already orders table results',
+    'SELECT DISTINCT call_number(y) AS k FROM q ORDER BY k DESC LIMIT 2',
+    '4;3', 4);
+  ExpectCalls('grouped LIMIT defers the payload for rejected groups',
+    'SELECT call_number(y) AS k,call_number(y) FROM q GROUP BY y ORDER BY k LIMIT 1',
+    '1|2', 5);
   ExpectCalls('grouped result supplies the key',
     'SELECT call_number(y) AS k FROM q GROUP BY y ORDER BY k DESC LIMIT 2',
     '4;3', 4);
