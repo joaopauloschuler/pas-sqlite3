@@ -10864,8 +10864,8 @@ var
     A bare `rowid`/`oid`/`_rowid_` that matches no real column in the inner
     scope and whose inner scope has no VisibleRowid source must resolve
     against the nearest outer source that has a VisibleRowid — exactly as
-    lookupName's cntTab tracking climbs pNC->pNext.  These helpers locate
-    such a source and test for its presence. }
+    lookupName's cntTab tracking climbs pNC->pNext. Check visibility
+    before considering a result alias or an enclosing context. }
   function SrcListHasVisibleRowid(pSrc: PSrcList): Boolean;
   var
     base_: PSrcItem;
@@ -10881,24 +10881,6 @@ var
       if pIt^.pSTab = nil then Continue;
       if (pIt^.pSTab^.tabFlags and TF_NoVisibleRowid) = 0 then
       begin Result := True; Exit; end;
-    end;
-  end;
-
-  function FirstVisibleRowidItem(pSrc: PSrcList): PSrcItem;
-  var
-    base_: PSrcItem;
-    pIt:   PSrcItem;
-    j_:    i32;
-  begin
-    Result := nil;
-    if pSrc = nil then Exit;
-    base_ := SrcListItems(pSrc);
-    for j_ := 0 to pSrc^.nSrc - 1 do
-    begin
-      pIt := PSrcItem(PByte(base_) + j_ * SizeOf(TSrcItem));
-      if pIt^.pSTab = nil then Continue;
-      if (pIt^.pSTab^.tabFlags and TF_NoVisibleRowid) = 0 then
-      begin Result := pIt; Exit; end;
     end;
   end;
 
@@ -11144,6 +11126,10 @@ var
         inspects unexpanded items by name so a deeply-nested inner column
         (t4.a under a scalar subquery) is left for the post-expand pass. }
       if BareColMaybeInner(pInnerSrc, pW^.u.zToken) then Exit;
+      { A joined source may have multiple matches or a USING column.
+        Defer to FindBareColumn once the enclosing contexts are available. }
+      if (pOuterSrc^.nSrc <> 1)
+         or ((SrcListItems(pOuterSrc)^.fg.fgBits2 and $40) <> 0) then Exit;
       if ColumnInSrcList(pOuterSrc, pW^.u.zToken, pOutItem, iOutCol) then
       begin
         pW^.op      := TK_COLUMN;
@@ -11237,84 +11223,6 @@ var
       if pRef = pNC then Break;
       pRef := pRef^.pNext;
     end;
-  end;
-
-  { resolve.c:393..700 — continue bare name lookup in the enclosing
-    contexts after exhausting the current SELECT. }
-  function ResolveOuterName(pE: PExpr): Boolean;
-  var
-    pNC: PNameContext;
-    pItem: PExprListItem;
-    pMatch: PSrcItem;
-    iCol, nSub: i32;
-  begin
-    Result := False;
-    pNC := pOuterNC;
-    nSub := 1;
-    while (pNC <> nil) and (pNC^.pWinSelect <> nil) do
-    begin
-      { The pre-pass may have deferred binding until a FROM source
-        such as json_each was expanded. Check columns before aliases. }
-      if ColumnInSrcList(pNC^.pSrcList, pE^.u.zToken, pMatch, iCol) then
-      begin
-        resolveExprAgainstSrcList(pNC, pE);
-        Break;
-      end;
-      if sqlite3IsRowid(pE^.u.zToken) <> 0 then
-      begin
-        pMatch := FirstVisibleRowidItem(pNC^.pSrcList);
-        if pMatch <> nil then
-        begin
-          pE^.op      := TK_COLUMN;
-          pE^.iTable  := pMatch^.iCursor;
-          pE^.iColumn := i16(-1);
-          pE^.y.pTab  := pMatch^.pSTab;
-          pE^.affExpr := AnsiChar(SQLITE_AFF_INTEGER);
-          pMatch^.fg.fgBits2 := pMatch^.fg.fgBits2 or $80;  { rowidUsed }
-          Break;
-        end;
-      end;
-      if (pNC^.ncFlags and NC_UEList) <> 0 then
-      begin
-        iCol := ResolveAsName(pNC^.uNC.pEList, pE);
-        if iCol > 0 then
-        begin
-          pItem := @ExprListItems(pNC^.uNC.pEList)[iCol - 1];
-          if ExprIsOrContainsAggregate(pItem^.pExpr) = 2 then
-          begin
-            sqlite3ErrorMsg(pParse, PAnsiChar('misuse of aliased window function '
-                                            + AnsiString(pItem^.zEName)));
-            Exit(True);
-          end;
-          if sqlite3ExprVectorSize(pItem^.pExpr) <> 1 then
-          begin
-            sqlite3ErrorMsg(pParse, 'row value misused');
-            Exit(True);
-          end;
-          resolveAlias(pParse, pNC^.uNC.pEList, iCol - 1, pE, nSub);
-          Break;
-        end;
-      end;
-      pNC := pNC^.pNext;
-      Inc(nSub);
-    end;
-    if pNC = nil then Exit;
-    if pNC^.pWinSelect = nil then
-    begin
-      if (pNC^.ncFlags and NC_UBaseReg) <> 0 then
-      begin
-        if not resolveReturningColumn(pNC, pE) then Exit;
-      end
-      else
-      begin
-        { A bare reference can reach the UPDATE or DELETE source after
-          all nearer SELECTs have checked their columns and aliases. }
-        resolveExprAgainstSrcList(pNC, pE);
-        if pE^.op = TK_ID then Exit;
-      end;
-    end;
-    RecordReference(pNC);
-    Result := True;
   end;
 
   { with2-10.1 / with3-4.0 / with3-4.2 — pre-bind outer columns in CTE
@@ -12675,7 +12583,6 @@ var
 
   procedure ResolveExpr(pE: PExpr);
   var
-    pSrc:   PSrcList;
     pItem:  PSrcItem;
     base:   PSrcItem;
     pDef_:  PTFuncDef;
@@ -12687,21 +12594,10 @@ var
     bOuterID: Boolean;
     nRefBefore: i32;
     bNestedAgg: Boolean;
-    pMatch: PSrcItem;
-    matchCol: i32;
-    cnt:    i32;
-    cntTab: i32;          { rowid-16.9 — visible-rowid candidate count (resolve.c cntTab) }
-    pRowidMatch: PSrcItem; { rowid-16.9 — chosen visible-rowid source (resolve.c pMatch) }
     pFJMatch: PExprList;  { 9.4.divbug.89.013 — FULL JOIN coalesce gather (resolve.c:297) }
-    matchEffCol: i16;     { stored per-match effective column for extendFJMatch }
     pCompArm: PSelect;   { 9.4.divbug.75 — walks pInner^.pPrior chain }
     zDb: PAnsiChar;        { 9.4.divbug.87.058 — 3-part qualifier `db.tab.col` }
     pDbSchema: Pointer;
-    bWrapBare: Boolean;    { joinH-9.8 — bare ref matched a nested wrapper }
-    bWrapRowid: Boolean;   { joinH-9.8 — that wrapper match was a rowid entry }
-    nWrapRowid: i32;       { joinH-9.2 — rowid candidate count within a wrapper }
-    nWrapMatch: i32;       { joinH-16.x — real (non-rowid) matches in a wrapper }
-    iWrapIdx:   i32;       { joinH-16.x — last matched pEList idx in a wrapper }
     pLookup: PNameContext;
 
     { Call the authorizer with the source list of the matched column. }
@@ -12866,6 +12762,292 @@ var
       Result := True;
     end;
 
+    { resolve.c:341..511,619..638,761..784 — search one SELECT scope.
+      A match or an ambiguity ends lookup in this scope. Only an absent
+      column allows lookup to continue with aliases and outer scopes. }
+    function FindBareColumn(pSrc: PSrcList): Boolean;
+    var
+      pItem, base: PSrcItem;
+      i, iCol: i32;
+      pMatch: PSrcItem;
+      matchCol: i32;
+      cnt:    i32;
+      cntTab: i32;          { rowid-16.9 — visible-rowid candidate count (resolve.c cntTab) }
+      pRowidMatch: PSrcItem; { rowid-16.9 — chosen visible-rowid source (resolve.c pMatch) }
+      matchEffCol: i16;     { stored per-match effective column for extendFJMatch }
+      bWrapBare: Boolean;    { joinH-9.8 — bare ref matched a nested wrapper }
+      bWrapRowid: Boolean;   { joinH-9.8 — that wrapper match was a rowid entry }
+      nWrapRowid: i32;       { joinH-9.2 — rowid candidate count within a wrapper }
+      nWrapMatch: i32;       { joinH-16.x — real (non-rowid) matches in a wrapper }
+      iWrapIdx:   i32;       { joinH-16.x — last matched pEList idx in a wrapper }
+    begin
+      Result := False;
+      if pSrc = nil then Exit;
+      base := SrcListItems(pSrc);
+      cnt := 0;
+      pMatch := nil;
+      matchCol := 0;
+      matchEffCol := 0;
+      pFJMatch := nil;
+      for i := 0 to pSrc^.nSrc - 1 do
+      begin
+        pItem := PSrcItem(PByte(base) + i * SizeOf(TSrcItem));
+        if pItem^.pSTab = nil then Continue;
+        { joinH-9.8 — for an SF_NestedFrom wrapper, a bare ROWID alias must be
+          resolved against the wrapper's pEList (resolve.c:351..417): the
+          implicit ENAME_ROWID entries the wrapper carries are only used when no
+          real column matched, and sqlite3ColumnsFromExprList mangles a 2nd
+          "rowid" synthetic column to "rowid:1", so a plain name lookup would
+          pick the wrong one.  Non-rowid bare names keep the original
+          synthetic-name sqlite3ColumnIndex path (which faithfully handles
+          USING-coalesced duplicate columns — joinC/join9/joinB). }
+        bWrapBare  := False;
+        bWrapRowid := False;
+        if (sqlite3IsRowid(pE^.u.zToken) <> 0)
+           and ((pItem^.fg.fgBits2 and $40) <> 0)
+           and ((pItem^.fg.fgBits and SRCITEM_FG_IS_SUBQUERY) <> 0)
+           and (pItem^.u4.pSubq <> nil)
+           and (PSubquery(pItem^.u4.pSubq)^.pSelect <> nil) then
+        begin
+          if FindWrapperBareIdx(pItem, pE^.u.zToken, iCol, bWrapRowid, nWrapRowid) then
+            bWrapBare := True
+          else
+            iCol := -1;
+          { Defer a rowid-only wrapper match: like C's bRowid, a wrapper rowid
+            is only used when no real column matched anywhere.  Skip it in the
+            main loop; the rowid pseudo-column arm below picks it up. }
+          if bWrapBare and bWrapRowid then iCol := -1;
+        end
+        else
+          iCol := sqlite3ColumnIndex(pItem^.pSTab, pE^.u.zToken);
+        if iCol >= 0 then
+        begin
+          if not AcceptJoinMatch(pItem, pMatch, matchEffCol, pE^.u.zToken, cnt)
+            then Continue;
+          Inc(cnt);
+          pMatch := pItem;
+          matchCol := iCol;
+          { resolve.c:466 — IPK aliases to iColumn=-1. }
+          if pItem^.pSTab^.iPKey = iCol then
+            matchEffCol := i16(-1)
+          else
+            matchEffCol := i16(iCol);
+          { joinH-16.x — resolve.c:367..414 counts EVERY matching pEList entry
+            of an SF_NestedFrom wrapper, not just the first.  Two non-coalesced
+            duplicate columns in the SAME wrapper (e.g. `(x1, x2)` where both
+            have column a, RIGHT JOIN ... USING(a)) are an "ambiguous column
+            name" (the cnt>0 / pMatch==pItem arm at resolve.c:372..385 clears
+            pFJMatch and lets cnt rise above 1).  sqlite3ColumnIndex only sees
+            the first (the duplicate is name-mangled to "a:1"), so count the
+            wrapper's real matches explicitly and add the surplus to cnt. }
+          if (not bWrapRowid)
+             and ((pItem^.fg.fgBits2 and $40) <> 0)  { isNestedFrom }
+             and ((pItem^.fg.fgBits and SRCITEM_FG_IS_SUBQUERY) <> 0)
+             and (pItem^.u4.pSubq <> nil)
+             and (PSubquery(pItem^.u4.pSubq)^.pSelect <> nil) then
+          begin
+            if CountWrapperBareMatches(pItem, pE^.u.zToken, nWrapMatch, iWrapIdx)
+               and (nWrapMatch > 1) then
+            begin
+              if pFJMatch <> nil then
+              begin
+                sqlite3ExprListDelete(pParse^.db, pFJMatch);
+                pFJMatch := nil;
+              end;
+              cnt := cnt + (nWrapMatch - 1);
+            end;
+          end;
+        end;
+      end;
+      if ResolveFullJoin(pMatch, matchEffCol, cnt) then Exit(True);
+      if cnt > 1 then
+      begin
+        sqlite3ErrorMsg(pParse,
+          PAnsiChar('ambiguous column name: ' + AnsiString(pE^.u.zToken)));
+        sqlite3RecordErrorOffsetOfExpr(pParse^.db, pE);
+        pParse^.parseFlags := pParse^.parseFlags or $200; { resolve.c:797 checkSchema }
+        Exit(True);
+      end;
+      if cnt = 1 then
+      begin
+        pE^.op      := TK_COLUMN;
+        pE^.iTable  := pMatch^.iCursor;
+        { 9.4.divbug.30 — port resolve.c:863..887 (sqlite3CreateColumnExpr):
+          alias INTEGER PRIMARY KEY column to iColumn=-1.  Without this,
+          ORDER BY <ipk-name> diverges from C in wherePathSatisfiesOrderBy. }
+        if pMatch^.pSTab^.iPKey = matchCol then
+          pE^.iColumn := i16(-1)
+        else
+          pE^.iColumn := i16(matchCol);
+        pE^.y.pTab  := pMatch^.pSTab;
+        { resolve.c:826..832 — only a real column (iColumn>=0) contributes
+          to colUsed; the rowid/IPK alias (iColumn=-1) sets rowidUsed and
+          must NOT set a colUsed bit, else the index falsely fails the
+          covering-index test (indexedby-11.10).  Use sqlite3ExprColUsed
+          (resolve.c:828) so that a referenced GENERATED column sets bits
+          for every base column it depends on (gencol1-9.20/13.10). }
+        if pE^.iColumn >= 0 then
+          pMatch^.colUsed := pMatch^.colUsed or sqlite3ExprColUsed(pE)
+        else
+          pMatch^.fg.fgBits2 := pMatch^.fg.fgBits2 or $80;  { rowidUsed }
+        if pE^.iColumn = -1 then
+          pE^.affExpr := AnsiChar(SQLITE_AFF_INTEGER);
+        if (pMatch^.fg.jointype and (JT_LEFT or JT_LTORJ)) <> 0 then
+          ExprSetProperty(pE, EP_CanBeNull);  { 87.040 — resolve.c:509 }
+        AuthReadCol(pE, pSrc);  { resolve.c:835..844 lookupname_end }
+        Exit(True);
+      end;
+      { Phase 6.9-bis 11g.2.f sub-progress 10 — rowid pseudo-column.
+        Mirror lookupName at resolve.c:498..505: when no real column
+        matched and the bare identifier is one of {rowid, oid, _rowid_},
+        bind to iColumn=-1 against the first FROM-clause table whose
+        VisibleRowid is true (i.e. HasRowid).  WITHOUT-ROWID tables
+        skip the rewrite, leaving the TK_ID unresolved (matches C, where
+        rowid is hidden on those tables and "no such column: rowid"
+        is the expected error). }
+      if sqlite3IsRowid(pE^.u.zToken) <> 0 then
+      begin
+        { resolve.c:471..503 — every FROM source with a VisibleRowid is a
+          candidate ROWID match.  C tracks the candidate count in cntTab and
+          the chosen source in pMatch (the non-ALLOW_ROWID_IN_VIEW build does
+          `cntTab++; pMatch=pItem;` per qualifying source).  rowid-16.9 — when
+          TWO or more visible-rowid sources are in scope the bare `rowid` is
+          ambiguous: the rowid arm at resolve.c:623..638 sets `cnt=cntTab`,
+          and the standard `cnt>1` tail then raises "ambiguous column name".
+          16.1..16.8 — a single visible-rowid source (the WITHOUT-ROWID /
+          view / subquery siblings carry TF_NoVisibleRowid and do NOT count)
+          gives cntTab==1 → resolves to iColumn=-1.
+          9.4.divbug.90.008 — C uses VisibleRowid (sqliteInt.h:2545) here,
+          not HasRowid: subquery synthetic tables and views carry
+          TF_NoVisibleRowid and must NOT match a bare `rowid` reference,
+          otherwise iColumn=-1 is bound to a cursor whose pEList has no
+          such column and substExpr SIGSEGVs during WHERE pushdown
+          (misc8-3.0). }
+        cntTab := 0;
+        pRowidMatch := nil;
+        matchCol := -1;   { joinH-9.9 — wrapper pEList idx of a rowid match, else -1 }
+        for i := 0 to pSrc^.nSrc - 1 do
+        begin
+          pItem := PSrcItem(PByte(base) + i * SizeOf(TSrcItem));
+          if pItem^.pSTab = nil then Continue;
+          { joinH-9.9/9.10/9.11 — an SF_NestedFrom wrapper is a rowid candidate
+            when one of its leaves has a VisibleRowid (the wrapper carries an
+            implicit ENAME_ROWID pEList entry, added by expandStar).  The
+            wrapper's own synthetic pSTab is TF_NoVisibleRowid, so it would
+            otherwise be skipped.  Bind to (wrapper.iCursor, pEList-idx). }
+          if ((pItem^.fg.fgBits2 and $40) <> 0)
+             and ((pItem^.fg.fgBits and SRCITEM_FG_IS_SUBQUERY) <> 0)
+             and (pItem^.u4.pSubq <> nil)
+             and (PSubquery(pItem^.u4.pSubq)^.pSelect <> nil) then
+          begin
+            if FindWrapperBareIdx(pItem, pE^.u.zToken, iCol, bWrapRowid, nWrapRowid)
+               and bWrapRowid then
+            begin
+              { Each VisibleRowid leaf inside the wrapper is its own rowid
+                candidate (resolve.c cntTab++ per source); two or more →
+                ambiguous (joinH-9.2/9.3). }
+              cntTab := cntTab + nWrapRowid;
+              pRowidMatch := pItem;
+              matchCol := iCol;
+            end;
+            Continue;
+          end;
+          if (pItem^.pSTab^.tabFlags and TF_NoVisibleRowid) <> 0 then Continue;
+          Inc(cntTab);          { resolve.c:500 cntTab++ }
+          pRowidMatch := pItem;  { resolve.c:501 pMatch=pItem }
+          matchCol := -1;
+        end;
+        if cntTab >= 1 then
+        begin
+          { resolve.c:623..630 — cnt=cntTab; the cnt>1 ambiguity tail below
+            (resolve.c:761) then fires for two-or-more candidates. }
+          if cntTab > 1 then
+          begin
+            sqlite3ErrorMsg(pParse,
+              PAnsiChar('ambiguous column name: ' + AnsiString(pE^.u.zToken)));
+            sqlite3RecordErrorOffsetOfExpr(pParse^.db, pE);
+            pParse^.parseFlags := pParse^.parseFlags or $200; { resolve.c:797 checkSchema }
+            Exit(True);
+          end;
+          pItem := pRowidMatch;
+          pItem^.fg.fgBits2 := pItem^.fg.fgBits2 or $80;  { rowidUsed }
+          pE^.op      := TK_COLUMN;
+          pE^.iTable  := pItem^.iCursor;
+          if matchCol >= 0 then
+            pE^.iColumn := i16(matchCol)   { wrapper implicit-rowid pEList slot }
+          else
+            pE^.iColumn := i16(-1);
+          pE^.y.pTab  := pItem^.pSTab;
+          pE^.affExpr := AnsiChar(SQLITE_AFF_INTEGER);
+          if (pItem^.fg.jointype and (JT_LEFT or JT_LTORJ)) <> 0 then
+            ExprSetProperty(pE, EP_CanBeNull);  { 87.040 — resolve.c:509 }
+          AuthReadCol(pE, pSrc);  { resolve.c:835..844 lookupname_end }
+          Exit(True);
+        end;
+      end;
+    end;
+
+    { resolve.c:393..700 — continue bare name lookup in the enclosing
+      contexts after exhausting the current SELECT. }
+    function ResolveOuterName: Boolean;
+    var
+      pNC: PNameContext;
+      pItem: PExprListItem;
+      iCol, nSub: i32;
+    begin
+      Result := False;
+      pNC := pOuterNC;
+      nSub := 1;
+      while (pNC <> nil) and (pNC^.pWinSelect <> nil) do
+      begin
+        if FindBareColumn(pNC^.pSrcList) then
+        begin
+          if pParse^.nErr <> 0 then Exit(True);
+          Break;
+        end;
+        if (pNC^.ncFlags and NC_UEList) <> 0 then
+        begin
+          iCol := ResolveAsName(pNC^.uNC.pEList, pE);
+          if iCol > 0 then
+          begin
+            pItem := @ExprListItems(pNC^.uNC.pEList)[iCol - 1];
+            if ExprIsOrContainsAggregate(pItem^.pExpr) = 2 then
+            begin
+              sqlite3ErrorMsg(pParse, PAnsiChar('misuse of aliased window function '
+                                              + AnsiString(pItem^.zEName)));
+              Exit(True);
+            end;
+            if sqlite3ExprVectorSize(pItem^.pExpr) <> 1 then
+            begin
+              sqlite3ErrorMsg(pParse, 'row value misused');
+              Exit(True);
+            end;
+            resolveAlias(pParse, pNC^.uNC.pEList, iCol - 1, pE, nSub);
+            Break;
+          end;
+        end;
+        pNC := pNC^.pNext;
+        Inc(nSub);
+      end;
+      if pNC = nil then Exit;
+      if pNC^.pWinSelect = nil then
+      begin
+        if (pNC^.ncFlags and NC_UBaseReg) <> 0 then
+        begin
+          if not resolveReturningColumn(pNC, pE) then Exit;
+        end
+        else
+        begin
+          { A bare reference can reach the UPDATE or DELETE source after
+            all nearer SELECTs have checked their columns and aliases. }
+          resolveExprAgainstSrcList(pNC, pE);
+          if pE^.op = TK_ID then Exit;
+        end;
+      end;
+      RecordReference(pNC);
+      Result := True;
+    end;
+
   begin
     if pE = nil then Exit;
     { ResolveOuterIDs can bind a bare name before the intervening SELECTs
@@ -13013,211 +13195,9 @@ var
       end;
       Exit;
     end;
-    if (pE^.op = TK_ID) and (p^.pSrc <> nil) then
+    if pE^.op = TK_ID then
     begin
-      pSrc := p^.pSrc;
-      base := SrcListItems(pSrc);
-      cnt := 0;
-      pMatch := nil;
-      matchCol := 0;
-      matchEffCol := 0;
-      pFJMatch := nil;
-      for i := 0 to pSrc^.nSrc - 1 do
-      begin
-        pItem := PSrcItem(PByte(base) + i * SizeOf(TSrcItem));
-        if pItem^.pSTab = nil then Continue;
-        { joinH-9.8 — for an SF_NestedFrom wrapper, a bare ROWID alias must be
-          resolved against the wrapper's pEList (resolve.c:351..417): the
-          implicit ENAME_ROWID entries the wrapper carries are only used when no
-          real column matched, and sqlite3ColumnsFromExprList mangles a 2nd
-          "rowid" synthetic column to "rowid:1", so a plain name lookup would
-          pick the wrong one.  Non-rowid bare names keep the original
-          synthetic-name sqlite3ColumnIndex path (which faithfully handles
-          USING-coalesced duplicate columns — joinC/join9/joinB). }
-        bWrapBare  := False;
-        bWrapRowid := False;
-        if (sqlite3IsRowid(pE^.u.zToken) <> 0)
-           and ((pItem^.fg.fgBits2 and $40) <> 0)
-           and ((pItem^.fg.fgBits and SRCITEM_FG_IS_SUBQUERY) <> 0)
-           and (pItem^.u4.pSubq <> nil)
-           and (PSubquery(pItem^.u4.pSubq)^.pSelect <> nil) then
-        begin
-          if FindWrapperBareIdx(pItem, pE^.u.zToken, iCol, bWrapRowid, nWrapRowid) then
-            bWrapBare := True
-          else
-            iCol := -1;
-          { Defer a rowid-only wrapper match: like C's bRowid, a wrapper rowid
-            is only used when no real column matched anywhere.  Skip it in the
-            main loop; the rowid pseudo-column arm below picks it up. }
-          if bWrapBare and bWrapRowid then iCol := -1;
-        end
-        else
-          iCol := sqlite3ColumnIndex(pItem^.pSTab, pE^.u.zToken);
-        if iCol >= 0 then
-        begin
-          if not AcceptJoinMatch(pItem, pMatch, matchEffCol, pE^.u.zToken, cnt)
-            then Continue;
-          Inc(cnt);
-          pMatch := pItem;
-          matchCol := iCol;
-          { resolve.c:466 — IPK aliases to iColumn=-1. }
-          if pItem^.pSTab^.iPKey = iCol then
-            matchEffCol := i16(-1)
-          else
-            matchEffCol := i16(iCol);
-          { joinH-16.x — resolve.c:367..414 counts EVERY matching pEList entry
-            of an SF_NestedFrom wrapper, not just the first.  Two non-coalesced
-            duplicate columns in the SAME wrapper (e.g. `(x1, x2)` where both
-            have column a, RIGHT JOIN ... USING(a)) are an "ambiguous column
-            name" (the cnt>0 / pMatch==pItem arm at resolve.c:372..385 clears
-            pFJMatch and lets cnt rise above 1).  sqlite3ColumnIndex only sees
-            the first (the duplicate is name-mangled to "a:1"), so count the
-            wrapper's real matches explicitly and add the surplus to cnt. }
-          if (not bWrapRowid)
-             and ((pItem^.fg.fgBits2 and $40) <> 0)  { isNestedFrom }
-             and ((pItem^.fg.fgBits and SRCITEM_FG_IS_SUBQUERY) <> 0)
-             and (pItem^.u4.pSubq <> nil)
-             and (PSubquery(pItem^.u4.pSubq)^.pSelect <> nil) then
-          begin
-            if CountWrapperBareMatches(pItem, pE^.u.zToken, nWrapMatch, iWrapIdx)
-               and (nWrapMatch > 1) then
-            begin
-              if pFJMatch <> nil then
-              begin
-                sqlite3ExprListDelete(pParse^.db, pFJMatch);
-                pFJMatch := nil;
-              end;
-              cnt := cnt + (nWrapMatch - 1);
-            end;
-          end;
-        end;
-      end;
-      if ResolveFullJoin(pMatch, matchEffCol, cnt) then Exit;
-      if cnt > 1 then
-      begin
-        sqlite3ErrorMsg(pParse,
-          PAnsiChar('ambiguous column name: ' + AnsiString(pE^.u.zToken)));
-        sqlite3RecordErrorOffsetOfExpr(pParse^.db, pE);
-        pParse^.parseFlags := pParse^.parseFlags or $200; { resolve.c:797 checkSchema }
-        Exit;
-      end;
-      if cnt = 1 then
-      begin
-        pE^.op      := TK_COLUMN;
-        pE^.iTable  := pMatch^.iCursor;
-        { 9.4.divbug.30 — port resolve.c:863..887 (sqlite3CreateColumnExpr):
-          alias INTEGER PRIMARY KEY column to iColumn=-1.  Without this,
-          ORDER BY <ipk-name> diverges from C in wherePathSatisfiesOrderBy. }
-        if pMatch^.pSTab^.iPKey = matchCol then
-          pE^.iColumn := i16(-1)
-        else
-          pE^.iColumn := i16(matchCol);
-        pE^.y.pTab  := pMatch^.pSTab;
-        { resolve.c:826..832 — only a real column (iColumn>=0) contributes
-          to colUsed; the rowid/IPK alias (iColumn=-1) sets rowidUsed and
-          must NOT set a colUsed bit, else the index falsely fails the
-          covering-index test (indexedby-11.10).  Use sqlite3ExprColUsed
-          (resolve.c:828) so that a referenced GENERATED column sets bits
-          for every base column it depends on (gencol1-9.20/13.10). }
-        if pE^.iColumn >= 0 then
-          pMatch^.colUsed := pMatch^.colUsed or sqlite3ExprColUsed(pE)
-        else
-          pMatch^.fg.fgBits2 := pMatch^.fg.fgBits2 or $80;  { rowidUsed }
-        if pE^.iColumn = -1 then
-          pE^.affExpr := AnsiChar(SQLITE_AFF_INTEGER);
-        if (pMatch^.fg.jointype and (JT_LEFT or JT_LTORJ)) <> 0 then
-          ExprSetProperty(pE, EP_CanBeNull);  { 87.040 — resolve.c:509 }
-        AuthReadCol(pE);  { resolve.c:835..844 lookupname_end }
-        Exit;
-      end;
-      { Phase 6.9-bis 11g.2.f sub-progress 10 — rowid pseudo-column.
-        Mirror lookupName at resolve.c:498..505: when no real column
-        matched and the bare identifier is one of {rowid, oid, _rowid_},
-        bind to iColumn=-1 against the first FROM-clause table whose
-        VisibleRowid is true (i.e. HasRowid).  WITHOUT-ROWID tables
-        skip the rewrite, leaving the TK_ID unresolved (matches C, where
-        rowid is hidden on those tables and "no such column: rowid"
-        is the expected error). }
-      if sqlite3IsRowid(pE^.u.zToken) <> 0 then
-      begin
-        { resolve.c:471..503 — every FROM source with a VisibleRowid is a
-          candidate ROWID match.  C tracks the candidate count in cntTab and
-          the chosen source in pMatch (the non-ALLOW_ROWID_IN_VIEW build does
-          `cntTab++; pMatch=pItem;` per qualifying source).  rowid-16.9 — when
-          TWO or more visible-rowid sources are in scope the bare `rowid` is
-          ambiguous: the rowid arm at resolve.c:623..638 sets `cnt=cntTab`,
-          and the standard `cnt>1` tail then raises "ambiguous column name".
-          16.1..16.8 — a single visible-rowid source (the WITHOUT-ROWID /
-          view / subquery siblings carry TF_NoVisibleRowid and do NOT count)
-          gives cntTab==1 → resolves to iColumn=-1.
-          9.4.divbug.90.008 — C uses VisibleRowid (sqliteInt.h:2545) here,
-          not HasRowid: subquery synthetic tables and views carry
-          TF_NoVisibleRowid and must NOT match a bare `rowid` reference,
-          otherwise iColumn=-1 is bound to a cursor whose pEList has no
-          such column and substExpr SIGSEGVs during WHERE pushdown
-          (misc8-3.0). }
-        cntTab := 0;
-        pRowidMatch := nil;
-        matchCol := -1;   { joinH-9.9 — wrapper pEList idx of a rowid match, else -1 }
-        for i := 0 to pSrc^.nSrc - 1 do
-        begin
-          pItem := PSrcItem(PByte(base) + i * SizeOf(TSrcItem));
-          if pItem^.pSTab = nil then Continue;
-          { joinH-9.9/9.10/9.11 — an SF_NestedFrom wrapper is a rowid candidate
-            when one of its leaves has a VisibleRowid (the wrapper carries an
-            implicit ENAME_ROWID pEList entry, added by expandStar).  The
-            wrapper's own synthetic pSTab is TF_NoVisibleRowid, so it would
-            otherwise be skipped.  Bind to (wrapper.iCursor, pEList-idx). }
-          if ((pItem^.fg.fgBits2 and $40) <> 0)
-             and ((pItem^.fg.fgBits and SRCITEM_FG_IS_SUBQUERY) <> 0)
-             and (pItem^.u4.pSubq <> nil)
-             and (PSubquery(pItem^.u4.pSubq)^.pSelect <> nil) then
-          begin
-            if FindWrapperBareIdx(pItem, pE^.u.zToken, iCol, bWrapRowid, nWrapRowid)
-               and bWrapRowid then
-            begin
-              { Each VisibleRowid leaf inside the wrapper is its own rowid
-                candidate (resolve.c cntTab++ per source); two or more →
-                ambiguous (joinH-9.2/9.3). }
-              cntTab := cntTab + nWrapRowid;
-              pRowidMatch := pItem;
-              matchCol := iCol;
-            end;
-            Continue;
-          end;
-          if (pItem^.pSTab^.tabFlags and TF_NoVisibleRowid) <> 0 then Continue;
-          Inc(cntTab);          { resolve.c:500 cntTab++ }
-          pRowidMatch := pItem;  { resolve.c:501 pMatch=pItem }
-          matchCol := -1;
-        end;
-        if cntTab >= 1 then
-        begin
-          { resolve.c:623..630 — cnt=cntTab; the cnt>1 ambiguity tail below
-            (resolve.c:761) then fires for two-or-more candidates. }
-          if cntTab > 1 then
-          begin
-            sqlite3ErrorMsg(pParse,
-              PAnsiChar('ambiguous column name: ' + AnsiString(pE^.u.zToken)));
-            sqlite3RecordErrorOffsetOfExpr(pParse^.db, pE);
-            pParse^.parseFlags := pParse^.parseFlags or $200; { resolve.c:797 checkSchema }
-            Exit;
-          end;
-          pItem := pRowidMatch;
-          pE^.op      := TK_COLUMN;
-          pE^.iTable  := pItem^.iCursor;
-          if matchCol >= 0 then
-            pE^.iColumn := i16(matchCol)   { wrapper implicit-rowid pEList slot }
-          else
-            pE^.iColumn := i16(-1);
-          pE^.y.pTab  := pItem^.pSTab;
-          pE^.affExpr := AnsiChar(SQLITE_AFF_INTEGER);
-          if (pItem^.fg.jointype and (JT_LEFT or JT_LTORJ)) <> 0 then
-            ExprSetProperty(pE, EP_CanBeNull);  { 87.040 — resolve.c:509 }
-          AuthReadCol(pE);  { resolve.c:835..844 lookupname_end }
-          Exit;
-        end;
-      end;
-      if ResolveOuterName(pE) then Exit;
+      if FindBareColumn(p^.pSrc) or ResolveOuterName then Exit;
       { 9.4.divbug.87.068 — port resolve.c:719..746.  Before erroring on an
         unresolved bare TK_ID, if it carries EP_DblQuoted *and* DQS-DML is
         enabled (sqlite3_db_config SQLITE_DBCONFIG_DQS_DML 1, default off in
@@ -13265,46 +13245,6 @@ var
         end;
       end;
       Exit;
-    end;
-    { No FROM clause — still attempt the TK_ID → TK_TRUEFALSE rewrite
-      so bare `SELECT TRUE` / `SELECT FALSE` resolve.  If that fails,
-      emit "no such column: X" (resolve.c:784..795). }
-    if pE^.op = TK_ID then
-    begin
-      if ResolveOuterName(pE) then Exit;
-      { 9.4.divbug.87.068 — same DQS demotion arm for the no-FROM path. }
-      if (pE^.flags and EP_DblQuoted) <> 0 then
-      begin
-        if (pParse^.db^.init.busy <> 0)
-           or ((pParse^.db^.flags and u64($40000000)) <> 0) then
-        begin
-          sqlite3VdbeAddDblquoteStr(pParse^.db, pParse^.pVdbe, pE^.u.zToken);
-          pE^.op := TK_STRING;
-          FillChar(pE^.y, SizeOf(pE^.y), 0);
-          Exit;
-        end;
-      end;
-      if sqlite3ExprIdToTrueFalse(pE) = 0 then
-      begin
-        if (pE^.u.zToken <> nil)
-           and ((pE^.u.zToken^ <> #0) or ((pE^.flags and EP_DblQuoted) <> 0)) then
-        begin
-          { Empty-token relaxation: an empty double-quoted `""` under
-            DQS-off must still raise "no such column" (resolve.c:761,
-            select7-6.6 no-FROM multi-row VALUES arm). }
-          if (pE^.flags and EP_DblQuoted) <> 0 then
-            sqlite3ErrorMsg(pParse,
-              PAnsiChar('no such column: "'
-                        + AnsiString(pE^.u.zToken)
-                        + '" - should this be a string literal in single-quotes?'))
-          else
-            sqlite3ErrorMsg(pParse,
-              PAnsiChar('no such column: ' + AnsiString(pE^.u.zToken)));
-          sqlite3RecordErrorOffsetOfExpr(pParse^.db, pE);
-          pParse^.parseFlags := pParse^.parseFlags or $200; { resolve.c:797 checkSchema }
-        end;
-        Exit;
-      end;
     end;
     { resolve.c:1163..1176 — SQLITE_FUNCTION authorizer.  C's resolveExprStep
       is the preorder xExprCallback (walker.c:69 runs it BEFORE descending into
@@ -14207,8 +14147,7 @@ var
   { 9.4.divbug.70.c — ExprIsOrContainsAggregate is consulted by the alias
     arm below when descending into the args of an aggregate function call
     inside HAVING (resolve.c:670..683 aliased-aggregate misuse detection);
-    its forward declaration is next to ResolveOuterName
-    (window1-43.x uses it there too). }
+    ResolveOuterName uses it for window1-43.x. }
   function IsAggregateFunctionCall(pX: PExpr): Boolean;
   var
     pDef: PTFuncDef;

@@ -154,6 +154,22 @@ begin
   CheckRows('An independent IN subquery reads last_insert_rowid once',
     'SELECT rowid,v FROM copied WHERE rowid>87 ORDER BY rowid', '88|0;89|1');
 
+  { resolve.c:437..469,761..784 — bare names in an enclosing join must
+    observe the same ambiguity and USING rules as local columns. }
+  CheckPrepareError('INSERT INTO copied SELECT (SELECT (SELECT value FROM ' +
+    'json_each(json_array(v)))) FROM u JOIN d ON u.v<>d.v',
+    'ambiguous column name: v');
+  CheckPrepareError('SELECT (SELECT (SELECT * FROM (SELECT v))) FROM u,d',
+    'ambiguous column name: v');
+  OracleRun(db, 'DELETE FROM copied; INSERT INTO copied SELECT ' +
+    '(SELECT (SELECT v FROM json_each(''[0]''))) FROM u RIGHT JOIN d USING(v)');
+  CheckRows('RIGHT JOIN supplies its unmatched outer value to INSERT',
+    'SELECT v FROM copied', '100');
+  CheckRows('FULL JOIN merges the outer column at either nesting depth',
+    'SELECT (SELECT (SELECT v FROM json_each(''[0]''))),' +
+    '(SELECT (SELECT * FROM (SELECT v))) FROM u FULL JOIN d USING(v) ORDER BY v',
+    '54|54;87|87;100|100');
+
   CheckRows('Qualified USING columns share one match',
     'SELECT (SELECT z.v FROM w z) FROM u z JOIN u z USING(v) ORDER BY 1', '54;87');
   CheckRows('FULL JOIN coalesces qualified USING matches',
