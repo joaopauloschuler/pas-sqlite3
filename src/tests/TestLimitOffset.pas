@@ -35,10 +35,24 @@ uses
   passqlite3codegen, passqlite3main,
   TestRowCollectCommon, TestRowJoinCommon;
 
+const
+  FailingSource = '(SELECT abs(-9223372036854775808) AS n FROM t LIMIT 2)';
+  RepeatedAggregate =
+    'SELECT (SELECT sum(n) FROM (SELECT call_number(a) AS n FROM t LIMIT 2) ' +
+    'WHERE n>=o.a) FROM t o WHERE o.a<=2 ORDER BY o.a';
+
 var
   db: PTsqlite3;
   failures: i32 = 0;
+  calls: i32 = 0;
   i: i32;
+
+procedure CallNumber(ctx: Psqlite3_context; argc: i32; argv: PPMem); cdecl;
+begin
+  Inc(calls);
+  sqlite3_result_int(ctx, calls);
+end;
+
 begin
   if sqlite3_open(':memory:', @db) <> SQLITE_OK then begin
     WriteLn('open failed');
@@ -120,7 +134,50 @@ begin
   RcExpect(db, 'sorted IN subquery with OFFSET',
     'SELECT a FROM t WHERE a IN (SELECT a FROM (SELECT a FROM t LIMIT 5) WHERE a>1 ORDER BY a DESC LIMIT 2 OFFSET 1) ORDER BY a',
     '3,4', failures);
+
+  { select.c:8089..8128 and where.c:7439..7452.  An overflow in the
+    source distinguishes a skipped scan from discarded output rows. }
+  RjExpect(db, 'LIMIT 0 skips the fill',
+    'SELECT n FROM ' + FailingSource + ' LIMIT 0', '', failures);
+  RjExpect(db, 'LIMIT validation precedes the fill',
+    'SELECT n FROM ' + FailingSource + ' LIMIT NULL',
+    '<step-failed rc=' + IntToStr(SQLITE_MISMATCH) + '>', failures);
+  RjExpect(db, 'LIMIT 1 runs the fill',
+    'SELECT n FROM ' + FailingSource + ' LIMIT 1',
+    '<step-failed rc=' + IntToStr(SQLITE_ERROR) + '>', failures);
+  RjExpect(db, 'false WHERE skips the fill in INSERT',
+    'INSERT INTO x SELECT n FROM ' + FailingSource + ' WHERE 1=2', '', failures);
+  RjExpect(db, 'skipped INSERT leaves the target unchanged',
+    'SELECT a FROM x ORDER BY rowid', '1;4;3', failures);
+  RjExpect(db, 'scalar and EXISTS skip their fills',
+    'SELECT (SELECT n FROM ' + FailingSource + ' LIMIT (SELECT 0)), ' +
+    'EXISTS(SELECT n FROM ' + FailingSource + ' WHERE 0)', 'NULL|0', failures);
+  RjExpect(db, 'empty outer loop skips the inner fill',
+    'SELECT n FROM (SELECT a FROM t LIMIT 0) CROSS JOIN ' + FailingSource, '', failures);
+  RjExpect(db, 'aggregate over a skipped scan still returns one row',
+    'SELECT sum(n) FROM ' + FailingSource + ' WHERE 0', 'NULL', failures);
+  RjExpect(db, 'GROUP BY over a skipped scan returns no rows',
+    'SELECT n FROM ' + FailingSource + ' WHERE 1=2 GROUP BY n', '', failures);
+
+  if sqlite3_create_function(db, 'call_number', 1, SQLITE_UTF8, nil,
+                             @CallNumber, nil, nil) <> SQLITE_OK then Halt(2);
+  RjExpect(db, 'independent fill runs once inside a correlated scalar',
+    'SELECT o.a, (SELECT n FROM (SELECT call_number(a) AS n FROM t LIMIT 2) ' +
+    'WHERE n>=o.a LIMIT 1) FROM t o WHERE o.a<=2 ORDER BY o.a', '1|1;2|2', failures);
+  RjExpect(db, 'correlated fill sees the current outer row',
+    'SELECT o.a, (SELECT n FROM (SELECT a+o.a AS n FROM t LIMIT 2) LIMIT 1) ' +
+    'FROM t o WHERE o.a<=2 ORDER BY o.a', '1|2;2|3', failures);
+  calls := 0;
+  RjExpect(db, 'aggregate reuses an independent materialisation',
+    RepeatedAggregate, '3;2', failures);
   db^.dbOptFlags := 0;
+  calls := 0;
+  RjExpect(db, 'aggregate restarts a coroutine for each outer row',
+    RepeatedAggregate, '3;7', failures);
+  calls := 0;
+  RjExpect(db, 'two aggregates share a materialised CTE',
+    'WITH c AS MATERIALIZED (SELECT call_number(a) AS n FROM t LIMIT 2) ' +
+    'SELECT (SELECT max(n) FROM c), (SELECT min(n) FROM c)', '2|1', failures);
 
   sqlite3_close(db);
 

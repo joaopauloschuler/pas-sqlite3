@@ -24676,6 +24676,22 @@ var
   pLoopChosen: PWhereLoop;       { in7-1.1.3 — level-0 chosen WhereLoop }
   addrExplainScan: i32;          { Phase 8.2.1 — scanstatus wiring }
 
+  { where.c:7439..7452.  Call the fill subroutine only when execution
+    reaches this loop, before building any index or reading the cursor.
+    The single-table shortcut and the full planner share this step. }
+  procedure CodeMaterialization(pSource: PSrcItem);
+  var
+    addrOnce: i32;
+  begin
+    if (pSource^.fg.fgBits and SRCITEM_FG_IS_MATERIALIZED) = 0 then Exit;
+    addrOnce := 0;
+    if (pSource^.fg.fgBits and SRCITEM_FG_IS_CORRELATED) = 0 then
+      addrOnce := sqlite3VdbeAddOp0(v, OP_Once);
+    sqlite3VdbeAddOp2(v, OP_Gosub, pSource^.u4.pSubq^.regReturn,
+                      pSource^.u4.pSubq^.addrFillSub);
+    if addrOnce <> 0 then sqlite3VdbeJumpHere(v, addrOnce);
+  end;
+
   { Phase 6.9-bis 11g.2.f sub-progress 21 — hoist nested helper.
     Walks every base WHERE term whose root is a TK_IN with a literal-list
     RHS (size > 2 or non-constant) and force-materialises the IN-RHS
@@ -25504,6 +25520,7 @@ begin
       end;
       pLevel  := @whereInfoLevels(pWInfo)[ii];
       pLoop   := pLevel^.pWLoop;
+      CodeMaterialization(@SrcListItems(pTabList)[pLevel^.iFrom]);
       { where.c:7454..7463 — build automatic index or Bloom filter if needed.
         wsFlags is read from the loop BEFORE constructAutomaticIndex modifies it. }
       if (pLoop^.wsFlags and (WHERE_AUTO_INDEX or WHERE_BLOOMFILTER)) <> 0 then
@@ -25649,6 +25666,8 @@ begin
     end;
     sqlite3VdbeChangeP5(v, 0);
   end;
+
+  CodeMaterialization(pTabItem);
 
   { Phase 6.9-bis 11g.2.f sub-progress 20 — pre-allocate the rowid-seek
     register for IPK-IN scan plans, BEFORE the pre-loop IN-RHS hoist
@@ -34455,11 +34474,7 @@ var
   sNCAgg:      TNameContext;
   canUseAgg:   Boolean;
   isVtabAgg:   Boolean;
-  isSubqueryAgg: Boolean;
-  pInnerSel:   PSelect;
-  pCoroItem:   PSrcItem;
-  pCoroProbe:  PSrcItem;
-  pSelWalk:    PSelect;
+  pCoroItem:   PSrcItem;  { parse-time VALUES coroutine under an aggregate }
   jAgg:        i32;
   pAggFunc:    PAggInfoFunc;
   pMinMaxOrderBy: PExprList;
@@ -34502,7 +34517,6 @@ var
   addrTopOfLoop: i32;
   addrSkip:    i32;
   addrLimitEnd: i32;
-  savedAddrExplainSub: i32;
   addrSetAbort: i32;
   addr1:       i32;
   addrOutputRow: i32;
@@ -34525,15 +34539,8 @@ var
   iiGB:        i32;
   sfA, sfB:    u8;
   innerDest:   TSelectDest;
-  { 10.1.bug.90 — GROUP BY over a subquery source.  When pSrc[0] carries
-    SRCITEM_FG_IS_SUBQUERY, materialise the subquery (or drain its
-    coroutine) into pItem^.iCursor instead of routing through WhereBegin
-    (which lacks the viaCoroutine / TF_Ephemeral plumbing). }
-  isGBSubquery:    Boolean;
   bGBSort:         Boolean;       { select.c groupBySort — 0 ⇒ inline scan,
                                     1 ⇒ push rows through GROUP BY sorter }
-  pGBInnerSel:     PSelect;
-  pGBCoroItem:     PSrcItem;
   addrGBBodyStart: i32;
   addrGBLoopDone:  i32;
   { Multi-source GROUP BY support (6.13.B.10) — iterate over pSrc to
@@ -34691,14 +34698,8 @@ var
   pKeyInfoCnt:  PKeyInfo2;
   bCoverCnt:    Boolean;
   zAuthDb:      PAnsiChar;   { tag-select-0410 — zDb for unreferenced-table READ auth }
-  { with3-5.1 — repeated uses of an independent CTE share a materialisation
-    via OP_Gosub and OP_OpenDup (select.c:8063..8074). }
-  pCteUseLoc:   PCteUse;
   bDidSingleFlatten: Boolean;  { with1-19.1b — single-source flatten fired }
-  ctTopAddr:    i32;
-  ctOnceAddr:   i32;
   ctAddrExplain: i32;
-  pSelfPrior:   PSrcItem;   { with1-24.1 — isSelfJoinView prior reference }
   msvRow:       i32;        { multiSelectValues — number of CONSTANT ROWS }
   msvShowAll:   i32;        { multiSelectValues — bShowAll (pLimit=0) }
   msvWalk:      PSelect;    { multiSelectValues — pPrior walker }
@@ -34833,6 +34834,72 @@ var
     end;
   end;
 
+  { sqlite3MultiValues may already have emitted a VALUES coroutine
+    beneath one or more transparent SELECT wrappers.  The aggregate
+    scans consume that existing program directly (10.1.bug.90/91). }
+  function AggregateValuesCoroutine(pSources: PSrcList): PSrcItem;
+  var
+    pSource: PSrcItem;
+    pInner: PSelect;
+  begin
+    Result := nil;
+    if pSources^.nSrc <> 1 then Exit;
+    pSource := SrcListItems(pSources);
+    while ((pSource^.fg.fgBits and SRCITEM_FG_IS_SUBQUERY) <> 0)
+          and (pSource^.u4.pSubq <> nil) do
+    begin
+      pInner := pSource^.u4.pSubq^.pSelect;
+      if (pInner = nil) or (pInner^.pSrc = nil) or (pInner^.pSrc^.nSrc <> 1)
+         or ((pInner^.selFlags and (SF_Aggregate or SF_Distinct or SF_Compound)) <> 0)
+         or (pInner^.pWhere <> nil) or (pInner^.pHaving <> nil)
+         or (pInner^.pGroupBy <> nil) or (pInner^.pLimit <> nil)
+         or (pInner^.pPrior <> nil) then Exit;
+      pSource := SrcListItems(pInner^.pSrc);
+      if (pSource^.fg.fgBits and SRCITEM_FG_VIA_COROUTINE) <> 0 then
+        Exit(pSource);
+    end;
+  end;
+
+  { fromClauseTermCanBeCoroutine restrictions (2a) and (2b),
+    select.c:7264..7268. }
+  function CteNeedsMaterialization(pSource: PSrcItem): Boolean;
+  var
+    pUse: PCteUse;
+  begin
+    Result := False;
+    if (pSource^.fg.fgBits2 and u8($02)) = 0 then Exit;  { isCte }
+    pUse := pSource^.u2.pCteUse;
+    if pUse <> nil then
+      Result := (pUse^.eM10d = u8(0))   { M10d_Yes }
+             or ((pUse^.nUse >= 2) and (pUse^.eM10d <> u8(2)));  { M10d_No }
+  end;
+
+  { select.c:8043..8062.  An eligible source yields rows directly.
+    In particular, re-entering an aggregate from an outer row restarts
+    its coroutine instead of reusing a cached temporary table. }
+  function CodeFromCoroutine(pSource: PSrcItem): i32;
+  var
+    pSubq: PSubquery;
+    dest: TSelectDest;
+    savedExplain: i32;
+  begin
+    pSubq := pSource^.u4.pSubq;
+    Inc(pParse^.nMem);
+    pSubq^.regReturn := pParse^.nMem;
+    pSubq^.addrFillSub := sqlite3VdbeCurrentAddr(v) + 1;
+    sqlite3VdbeAddOp3(v, OP_InitCoroutine, pSubq^.regReturn, 0, pSubq^.addrFillSub);
+    sqlite3SelectDestInit(@dest, SRT_Coroutine, pSubq^.regReturn);
+    savedExplain := pParse^.addrExplain;
+    sqlite3VdbeExplain(pParse, 1, 'CO-ROUTINE %!S', [Pointer(pSource)]);
+    Result := sqlite3Select(pParse, pSubq^.pSelect, @dest);
+    pParse^.addrExplain := savedExplain;
+    if Result <> SQLITE_OK then Exit;
+    pSource^.fg.fgBits := pSource^.fg.fgBits or SRCITEM_FG_VIA_COROUTINE;
+    pSubq^.regResult := dest.iSdst;
+    sqlite3VdbeEndCoroutine(v, pSubq^.regReturn);
+    sqlite3VdbeJumpHere(v, pSubq^.addrFillSub - 1);
+  end;
+
   { select.c:8122..8128 — a correlated CTE needs its own materialisation
     at each use, including a use inside another scalar subquery (with3-4.1). }
   procedure SaveCteMaterialization(pUse: PCteUse; pSource: PSrcItem);
@@ -34842,6 +34909,94 @@ var
     pUse^.regRtn  := pSource^.u4.pSubq^.regReturn;
     pUse^.iCur    := pSource^.iCursor;
     pUse^.nRowEst := pSource^.u4.pSubq^.pSelect^.nSelectRow;
+  end;
+
+  { select.c:8063..8128.  Generate the subroutine now so the planner
+    has the row estimate.  sqlite3WhereBegin emits its call after LIMIT
+    and independent WHERE terms, at the selected join level. }
+  function CodeFromSubqueries(pSources: PSrcList): i32;
+  var
+    iSrc, addrSkip, addrOnce, savedExplain: i32;
+    pSource, pPrior: PSrcItem;
+    pUse: PCteUse;
+    pSubq: PSubquery;
+    dest: TSelectDest;
+  begin
+    Result := SQLITE_OK;
+    for iSrc := 0 to pSources^.nSrc - 1 do
+    begin
+      pSource := @SrcListItems(pSources)[iSrc];
+      if ((pSource^.fg.fgBits and SRCITEM_FG_IS_SUBQUERY) = 0)
+         or ((pSource^.fg.fgBits and SRCITEM_FG_VIA_COROUTINE) <> 0)
+         or (pSource^.pSTab = nil) then Continue;
+      pSubq := pSource^.u4.pSubq;
+      if (pSubq = nil) or (pSubq^.pSelect = nil) then Continue;
+      if pSource^.iCursor < 0 then
+      begin
+        pSource^.iCursor := pParse^.nTab;
+        Inc(pParse^.nTab);
+      end;
+
+      if (pSources^.nSrc = 1)
+         and (((p^.selFlags and SF_Aggregate) <> 0) or (p^.pGroupBy <> nil))
+         and not CteNeedsMaterialization(pSource)
+         and OptimizationEnabled(pParse^.db, SQLITE_Coroutines) then
+        Exit(CodeFromCoroutine(pSource));
+
+      { A second reference needs a live original cursor before OpenDup.
+        As in tag-select-0484/0486, call the original routine here. }
+      pUse := nil;
+      if (pSource^.fg.fgBits2 and u8($02)) <> 0 then  { isCte }
+        pUse := pSource^.u2.pCteUse;
+      if (pUse <> nil) and (pUse^.addrM9e > 0) then
+      begin
+        sqlite3VdbeAddOp2(v, OP_Gosub, pUse^.regRtn, pUse^.addrM9e);
+        if pSource^.iCursor <> pUse^.iCur then
+          sqlite3VdbeAddOp2(v, OP_OpenDup, pSource^.iCursor, pUse^.iCur);
+        pSubq^.pSelect^.nSelectRow := pUse^.nRowEst;
+        Continue;
+      end;
+      pPrior := isSelfJoinView(pSources, pSource, 0, iSrc);
+      if pPrior <> nil then
+      begin
+        if pPrior^.u4.pSubq^.addrFillSub <> 0 then
+          sqlite3VdbeAddOp2(v, OP_Gosub, pPrior^.u4.pSubq^.regReturn,
+                            pPrior^.u4.pSubq^.addrFillSub);
+        sqlite3VdbeAddOp2(v, OP_OpenDup, pSource^.iCursor, pPrior^.iCursor);
+        pSubq^.pSelect^.nSelectRow := pPrior^.u4.pSubq^.pSelect^.nSelectRow;
+        Continue;
+      end;
+
+      { tag-select-0488.  Only independent sources can reuse their rows. }
+      Inc(pParse^.nMem);
+      pSubq^.regReturn := pParse^.nMem;
+      addrSkip := sqlite3VdbeAddOp0(v, OP_Goto);
+      pSubq^.addrFillSub := addrSkip + 1;
+      pSource^.fg.fgBits := pSource^.fg.fgBits or SRCITEM_FG_IS_MATERIALIZED;
+      addrOnce := 0;
+      if (pSource^.fg.fgBits and SRCITEM_FG_IS_CORRELATED) = 0 then
+        addrOnce := sqlite3VdbeAddOp0(v, OP_Once);
+
+      savedExplain := pParse^.addrExplain;
+      { Preserve the EQP nesting for single-use CTEs in joins. }
+      if (pUse <> nil)
+         and not CteNeedsMaterialization(pSource)
+         and OptimizationEnabled(pParse^.db, SQLITE_Coroutines) then
+        sqlite3VdbeExplain(pParse, 1, 'CO-ROUTINE %!S', [Pointer(pSource)])
+      else
+        sqlite3VdbeExplain(pParse, 1, 'MATERIALIZE %!S', [Pointer(pSource)]);
+      sqlite3VdbeAddOp2(v, OP_OpenEphemeral, pSource^.iCursor, pSource^.pSTab^.nCol);
+      sqlite3SelectDestInit(@dest, SRT_EphemTab, pSource^.iCursor);
+      Result := sqlite3Select(pParse, pSubq^.pSelect, @dest);
+      pParse^.addrExplain := savedExplain;
+      if Result <> SQLITE_OK then Exit;
+      pSource^.pSTab^.nRowLogEst := pSubq^.pSelect^.nSelectRow;
+      if addrOnce <> 0 then sqlite3VdbeJumpHere(v, addrOnce);
+      sqlite3VdbeAddOp2(v, OP_Return, pSubq^.regReturn, pSubq^.addrFillSub);
+      sqlite3VdbeJumpHere(v, addrSkip);
+      sqlite3ClearTempRegCache(pParse);
+      if pUse <> nil then SaveCteMaterialization(pUse, pSource);
+    end;
   end;
 
 begin
@@ -36084,41 +36239,21 @@ begin
         with lateral-arg pushdown (bug 6.13.B closed). }
       if pTab = nil
       then begin Result := SQLITE_OK; Exit; end;
-      { 10.1.bug.90 — subquery source: route through the coroutine /
-        eph-materialise loop below instead of WhereBegin.  TF_Ephemeral
-        only matters when the source is also flagged a subquery (a CTE
-        or VIEW reference reaches here with TF_Ephemeral set on a real
-        pSchema-bound table — those still flow through the regular path).
-        VIEW entries that are NOT marked subquery still bail until
-        view-codegen lands. }
-      isGBSubquery := (pItem^.fg.fgBits and SRCITEM_FG_IS_SUBQUERY) <> 0;
-      if (not isGBSubquery)
+      if ((pItem^.fg.fgBits and SRCITEM_FG_IS_SUBQUERY) = 0)
          and ((pTab^.eTabType = TABTYP_VIEW)
               or ((pTab^.tabFlags and TF_Ephemeral) <> 0))
       then begin Result := SQLITE_OK; Exit; end;
     end
     else
     begin
-      { 6.13.B.10 — multi-source GROUP BY.  Vtab sources are OK:
-        WhereBegin / whereLoopAddVirtual already drive them as outer or
-        inner loops with lateral-arg pushdown.  Subquery / VIEW sources
-        (SRCITEM_FG_IS_SUBQUERY after sqlite3SrcItemAttachSubquery —
-        view-expand attaches a subquery) are admitted and pre-materialised
-        into an ephemeral cursor below (mirrors the no-aggregate path at
-        codegen.pas:33391..33413).  TF_Ephemeral sources that are NOT
-        attached subqueries (raw recursive-CTE pseudo-cursors etc.) are
-        still bailed — those need the deferred plumbing.
-        Required for distinct2-5050/5060/5070: outer GROUP BY 1 over
-        `FROM t3 LEFT JOIN v4` where v4 was view-expanded into a
-        subquery source. }
-      isGBSubquery := False;
+      { GROUP BY accepts both base tables and materialised sources. }
       for iSrcCheck := 0 to p^.pSrc^.nSrc - 1 do
       begin
         pItemCheck := @SrcListItems(p^.pSrc)[iSrcCheck];
         if pItemCheck^.pSTab = nil then
           begin Result := SQLITE_OK; Exit; end;
         if (pItemCheck^.fg.fgBits and SRCITEM_FG_IS_SUBQUERY) <> 0 then
-          Continue;  { admitted — pre-materialised below }
+          Continue;
         if pItemCheck^.pSTab^.eTabType = TABTYP_VIEW then
           begin Result := SQLITE_OK; Exit; end;
         if (pItemCheck^.pSTab^.tabFlags and TF_Ephemeral) <> 0 then
@@ -36263,8 +36398,11 @@ begin
     if canUseAgg and (pParse^.nErr = 0) then
     begin
       sqlite3GenerateColumnNames(pParse, p);
-      if not isGBSubquery then
+      pCoroItem := AggregateValuesCoroutine(p^.pSrc);
+      if pCoroItem = nil then
       begin
+        Result := CodeFromSubqueries(p^.pSrc);
+        if Result <> SQLITE_OK then Exit;
         { 6.13.B.10 — iterate over all source items so multi-source
           FROM (e.g. `FROM sqlite_schema, pragma_foreign_key_list(...)`)
           verifies every contributing schema, not just the first.
@@ -36276,7 +36414,7 @@ begin
           begin
             iDb := sqlite3SchemaToIndex(pParse^.db,
                                         pItemCheck^.pSTab^.pSchema);
-            sqlite3CodeVerifySchema(pParse, iDb);
+            if iDb >= 0 then sqlite3CodeVerifySchema(pParse, iDb);
           end;
         end;
       end;
@@ -36357,8 +36495,6 @@ begin
       { Begin scan in GROUP BY order. }
       sqlite3VdbeAddOp2(v, OP_Gosub, regReset, addrReset);
 
-      pGBInnerSel := nil;
-      pGBCoroItem := nil;
       pWInfo      := nil;
       addrGBBodyStart := 0;
       addrGBLoopDone  := 0;
@@ -36375,7 +36511,7 @@ begin
       pAggDistinct := nil;
       distFlag     := 0;
       eDistResult  := WHERE_DISTINCT_NOOP;
-      if (not isGBSubquery)
+      if (pCoroItem = nil)
          and (pAggI2^.nFunc = 1)
          and (pAggI2^.aFunc[0].iDistinct >= 0)
          and (pAggI2^.aFunc[0].pFExpr <> nil)
@@ -36390,84 +36526,23 @@ begin
           distFlag := WHERE_WANT_DISTINCT or WHERE_AGG_DISTINCT;
       end;
 
-      if isGBSubquery then
+      if pCoroItem <> nil then
       begin
         addrGBLoopDone := sqlite3VdbeMakeLabel(pParse);
-        { 10.1.bug.90 — subquery source: emit InitCoroutine/Yield drain
-          when the inner query was already coroutine-materialised by
-          the parser (VALUES wrapper), otherwise OP_OpenEphemeral +
-          recursive sqlite3Select(SRT_EphemTab) + Rewind/Next loop.
-          Mirrors the isSubqueryAgg arm at codegen.pas:24908. }
         if pItem^.iCursor < 0 then
         begin
           pItem^.iCursor := pParse^.nTab;
           Inc(pParse^.nTab);
         end;
         iCsr := pItem^.iCursor;
-        if (pItem^.u4.pSubq <> nil) and (pItem^.u4.pSubq^.pSelect <> nil) then
-          pGBInnerSel := pItem^.u4.pSubq^.pSelect;
-        if (pGBInnerSel <> nil) and (pGBInnerSel^.pSrc <> nil)
-           and (pGBInnerSel^.pSrc^.nSrc = 1) then
-        begin
-          pGBCoroItem := SrcListItems(pGBInnerSel^.pSrc);
-          if (pGBCoroItem^.fg.fgBits and SRCITEM_FG_VIA_COROUTINE) = 0 then
-            pGBCoroItem := nil;
-        end;
-        if pGBCoroItem <> nil then
-        begin
-          sqlite3VdbeAddOp3(v, OP_InitCoroutine,
-            pGBCoroItem^.u4.pSubq^.regReturn, 0,
-            pGBCoroItem^.u4.pSubq^.addrFillSub);
-          addrTopOfLoop := sqlite3VdbeAddOp2(v, OP_Yield,
-                              pGBCoroItem^.u4.pSubq^.regReturn, addrGBLoopDone);
-        end
-        else if pItem^.u4.pSubq <> nil then
-        begin
-          sqlite3VdbeAddOp2(v, OP_OpenEphemeral, iCsr, pTab^.nCol);
-          sqlite3SelectDestInit(@innerDest, SRT_EphemTab, iCsr);
-          if sqlite3Select(pParse, pItem^.u4.pSubq^.pSelect, @innerDest) <> SQLITE_OK then
-          begin
-            Result := SQLITE_ERROR; Exit;
-          end;
-          addrTopOfLoop := sqlite3VdbeAddOp2(v, OP_Rewind, iCsr, addrGBLoopDone);
-        end
-        else
-        begin
-          Result := SQLITE_OK; Exit;
-        end;
+        sqlite3VdbeAddOp3(v, OP_InitCoroutine, pCoroItem^.u4.pSubq^.regReturn,
+                          0, pCoroItem^.u4.pSubq^.addrFillSub);
+        addrTopOfLoop := sqlite3VdbeAddOp2(v, OP_Yield,
+                            pCoroItem^.u4.pSubq^.regReturn, addrGBLoopDone);
         addrGBBodyStart := sqlite3VdbeCurrentAddr(v);
       end
       else
       begin
-        { Pre-materialise FROM-subquery sources (view-expanded items
-          carry SRCITEM_FG_IS_SUBQUERY) into an ephemeral cursor before
-          calling sqlite3WhereBegin.  Mirrors the no-aggregate path at
-          codegen.pas:33391..33413.  Required for multi-source GROUP BY
-          over a VIEW / subquery FROM (distinct2-5050/5060/5070). }
-        for iSrcCheck := 0 to p^.pSrc^.nSrc - 1 do
-        begin
-          pItemCheck := @SrcListItems(p^.pSrc)[iSrcCheck];
-          if ((pItemCheck^.fg.fgBits and SRCITEM_FG_IS_SUBQUERY) <> 0)
-             and ((pItemCheck^.fg.fgBits and SRCITEM_FG_VIA_COROUTINE) = 0)
-             and (pItemCheck^.u4.pSubq <> nil)
-             and (pItemCheck^.u4.pSubq^.pSelect <> nil)
-             and (pItemCheck^.pSTab <> nil) then
-          begin
-            if pItemCheck^.iCursor < 0 then
-            begin
-              pItemCheck^.iCursor := pParse^.nTab;
-              Inc(pParse^.nTab);
-            end;
-            sqlite3VdbeAddOp2(v, OP_OpenEphemeral, pItemCheck^.iCursor,
-                              pItemCheck^.pSTab^.nCol);
-            sqlite3SelectDestInit(@innerDest, SRT_EphemTab, pItemCheck^.iCursor);
-            if sqlite3Select(pParse, pItemCheck^.u4.pSubq^.pSelect, @innerDest) <> SQLITE_OK then
-            begin
-              sqlite3ExprListDelete(pParse^.db, pAggDistinct);
-              Result := SQLITE_ERROR; Exit;
-            end;
-          end;
-        end;
         {$IFDEF SQLITE_DEBUG}
         TreeTraceLine($2, 'WhereBegin');  { select.c:8518 }
         {$ENDIF}
@@ -36569,7 +36644,7 @@ begin
         the WHERE loop terminated, then the sorter is drained in order.
         The subquery/coroutine GROUP BY source path has no plain WhereInfo
         loop to leave open, so it always uses the sorter shape. }
-      bGBSort := (groupBySortLoc <> 0) or isGBSubquery;
+      bGBSort := (groupBySortLoc <> 0) or (pCoroItem <> nil);
       if bGBSort then
       begin
         { Push rows into sorter (groupBySort=1).  Encode pGroupBy terms
@@ -36610,21 +36685,12 @@ begin
         sqlite3VdbeAddOp2(v, OP_SorterInsert, pAggI2^.sortingIdx, regRecord);
         sqlite3ReleaseTempReg(pParse, regRecord);
         sqlite3ReleaseTempRange(pParse, regBase, nColGB);
-        if isGBSubquery then
+        if pCoroItem <> nil then
         begin
-          if pGBCoroItem <> nil then
-          begin
-            translateColumnToCopy(pParse, addrGBBodyStart, iCsr,
-                                  pGBCoroItem^.u4.pSubq^.regResult, 0);
-            sqlite3VdbeAddOp2(v, OP_Goto, 0, addrTopOfLoop);
-            sqlite3VdbeResolveLabel(v, addrGBLoopDone);
-          end
-          else
-          begin
-            sqlite3VdbeAddOp2(v, OP_Next, iCsr, addrTopOfLoop + 1);
-            sqlite3VdbeResolveLabel(v, addrGBLoopDone);
-            sqlite3VdbeAddOp1(v, OP_Close, iCsr);
-          end;
+          translateColumnToCopy(pParse, addrGBBodyStart, iCsr,
+                                pCoroItem^.u4.pSubq^.regResult, 0);
+          sqlite3VdbeAddOp2(v, OP_Goto, 0, addrTopOfLoop);
+          sqlite3VdbeResolveLabel(v, addrGBLoopDone);
         end
         else
         begin
@@ -37210,11 +37276,7 @@ begin
 
     p^.nSelectRow := 320;
 
-    { Materialise the rewritten subquery FROM into an ephemeral rowid
-      table — same shape as the isSubqueryAgg arm at codegen.pas:23495.
-      Pas's sqlite3WhereBegin doesn't yet auto-materialise subquery
-      FROMs, so emit OpenEphemeral + sqlite3Select(SRT_EphemTab) here
-      and let WhereBegin scan the now-populated cursor. }
+    { The window rewrite uses a dedicated ephemeral rowid table. }
     pItem := SrcListItems(p^.pSrc);
     if pItem^.iCursor < 0 then
     begin
@@ -37876,7 +37938,6 @@ begin
   begin
     canUseAgg := True;
     isVtabAgg := False;
-    isSubqueryAgg := False;
     pItem := SrcListItems(p^.pSrc);
     pHavingLoc := p^.pHaving;
     { Allow single-source eponymous vtab — handled below by emitting
@@ -37906,34 +37967,9 @@ begin
        and ((p^.pWhere = nil)
             or ((pItem^.fg.fgBits and SRCITEM_FG_IS_TABFUNC) <> 0)) then
       isVtabAgg := True
-    { Pas-only: aggregate-on-subquery — Phase 6.13(b)-coagg.  Single-
-      source FROM (SELECT …) for an aggregate query: materialise the
-      subquery into an eph cursor first, then scan it with the agg
-      accumulation in the body.  Targets count(*) / sum / min / max
-      over a subquery shape (e.g. `SELECT count(*) FROM (SELECT a FROM
-      t WHERE a IS NULL)`) which the C code routes through WhereBegin
-      with viaCoroutine; we skip WhereBegin and emit the eph-table
-      scan directly. }
-    else if (p^.pSrc^.nSrc = 1)
-            and ((pItem^.fg.fgBits and SRCITEM_FG_IS_SUBQUERY) <> 0)
-            and (pItem^.pSTab <> nil)
-            and (pItem^.u4.pSubq <> nil)
-            and (pItem^.u4.pSubq^.pSelect <> nil) then
-      isSubqueryAgg := True
     else begin
-      { 9.4.divbug.87.070 — multi-source aggregate (no GROUP BY) over a
-        FROM list that mixes a materialisable VIEW / subquery source with
-        ordinary base tables (e.g. `SELECT count(*) FROM <agg-view>,t2`).
-        Such a source carries SRCITEM_FG_IS_SUBQUERY (view-expanded) and
-        a non-coroutine pSubq.  C codes the FROM term as a co-routine and
-        joins it through WhereBegin (select.c:8054, fromClauseTermCanBe-
-        Coroutine); this port pre-materialises it into an ephemeral cursor
-        (see the GROUP BY arm at codegen.pas:33167) and then drives the
-        general WhereBegin arm below over p^.pSrc, where WhereBegin skips
-        opening a cursor for the already-materialised eph source
-        (where.c:7259, codegen.pas:24133).  Only an unhandled shape
-        (vtab, coroutine subquery without a recursable pSelect, or a
-        plain NULL pSTab) still bails to the 3-op stub. }
+      { The WHERE scan handles both single- and multi-source aggregates.
+        A subquery supplies its cursor via CodeFromSubqueries. }
       for jAgg := 0 to p^.pSrc^.nSrc - 1 do
       begin
         pTab := pItem[jAgg].pSTab;
@@ -37943,8 +37979,7 @@ begin
            and (pItem[jAgg].u4.pSubq^.pSelect <> nil)
            and (pTab <> nil)
            and (pTab^.eTabType <> TABTYP_VTAB) then
-          { materialisable subquery / view source — handled by the
-            pre-materialise loop after this gate; do not bail. }
+          Continue
         else if (p^.pSrc^.nSrc = 1)
            and (pTab <> nil)
            and (pTab^.eTabType = TABTYP_VTAB)
@@ -38062,6 +38097,13 @@ begin
         begin
           iDb := sqlite3SchemaToIndex(pParse^.db, pTab^.pSchema);
           if iDb >= 0 then sqlite3CodeVerifySchema(pParse, iDb);
+        end;
+
+        pCoroItem := AggregateValuesCoroutine(p^.pSrc);
+        if pCoroItem = nil then
+        begin
+          Result := CodeFromSubqueries(p^.pSrc);
+          if Result <> SQLITE_OK then Exit;
         end;
 
         { Compute LIMIT/OFFSET before allocating aggregate registers.
@@ -38284,7 +38326,7 @@ begin
           sqlite3VdbeResolveLabel(v, addrEnd);
           sqlite3VdbeAddOp1(v, OP_Close, iCsr);
         end
-        else if isSubqueryAgg then
+        else if pCoroItem <> nil then
         begin
           if pItem^.iCursor < 0 then
           begin
@@ -38292,175 +38334,36 @@ begin
             Inc(pParse^.nTab);
           end;
           iCsr := pItem^.iCursor;
-          { 10.1.bug.28 — when the inner subquery is the multi-VALUES
-            wrapper produced by sqlite3MultiValues, its pSrc[0] carries
-            SRCITEM_FG_VIA_COROUTINE and the coroutine body has already
-            been emitted during parse.  Recursing through sqlite3Select
-            with SRT_EphemTab walks the now-detached single-row pLeft
-            and produces a stub yielding only the first row.  Detect that
-            shape via pSubq^.pSelect^.pSrc[0]'s viaCoroutine bit and
-            instead reset the existing coroutine, drain it through
-            OP_Yield, and run updateAccumulatorSimple on each yielded
-            row with translateColumnToCopy redirecting OP_Column refs at
-            iCsr to OP_Copy from the inner coroutine's regResult.
-            Mirrors C select.c viaCoroutine handling. }
-          pInnerSel := pItem^.u4.pSubq^.pSelect;
-          pCoroItem := nil;
-          { Walk through any number of transparent `SELECT * FROM (subq)`
-            wrappers until we either reach a viaCoroutine source (use it
-            to drain the existing coroutine) or fall off (no fix needed).
-            Closes 10.1.bug.91: the bare `count(*) FROM (VALUES...)`
-            shape (10.1.bug.90) sees pInnerSel.pSrc[0] viaCoroutine
-            directly; the nested `count(*) FROM (SELECT * FROM
-            (VALUES...))` shape buries the multi-VALUES wrapper one
-            subquery deeper, so the original single-level check missed
-            it and the else-branch's recursive sqlite3Select with
-            SRT_EphemTab walked the detached single-row pLeft → 1. }
-          pSelWalk := pInnerSel;
-          while (pSelWalk <> nil) and (pSelWalk^.pSrc <> nil)
-                and (pSelWalk^.pSrc^.nSrc = 1)
-                and ((pSelWalk^.selFlags
-                      and (SF_Aggregate or SF_Distinct
-                           or SF_Compound)) = 0)
-                and (pSelWalk^.pWhere = nil)
-                and (pSelWalk^.pHaving = nil)
-                and (pSelWalk^.pGroupBy = nil)
-                and (pSelWalk^.pLimit = nil)
-                and (pSelWalk^.pPrior = nil) do
+          Assert(pCoroItem^.u4.pSubq <> nil);
+          Assert(pCoroItem^.u4.pSubq^.regReturn <> 0);
+          Assert(pCoroItem^.u4.pSubq^.regResult <> 0);
+          Assert(pCoroItem^.u4.pSubq^.addrFillSub > 0);
+          sqlite3VdbeAddOp3(v, OP_InitCoroutine,
+            pCoroItem^.u4.pSubq^.regReturn, 0,
+            pCoroItem^.u4.pSubq^.addrFillSub);
+          addrEnd := sqlite3VdbeMakeLabel(pParse);
+          addrTopOfLoop := sqlite3VdbeAddOp2(v, OP_Yield,
+                              pCoroItem^.u4.pSubq^.regReturn, addrEnd);
+          r2 := sqlite3VdbeCurrentAddr(v);
+          if p^.pWhere <> nil then
           begin
-            pCoroProbe := SrcListItems(pSelWalk^.pSrc);
-            if (pCoroProbe^.fg.fgBits and SRCITEM_FG_VIA_COROUTINE) <> 0 then
-            begin
-              pCoroItem := pCoroProbe;
-              break;
-            end;
-            { Dive one level deeper: pCoroProbe must be a subquery whose
-              pSelect we can walk further. }
-            if ((pCoroProbe^.fg.fgBits and SRCITEM_FG_IS_SUBQUERY) = 0)
-               or (pCoroProbe^.u4.pSubq = nil)
-               or (pCoroProbe^.u4.pSubq^.pSelect = nil) then
-              break;
-            pSelWalk := pCoroProbe^.u4.pSubq^.pSelect;
-          end;
-          if pCoroItem <> nil then
-          begin
-            Assert(pCoroItem^.u4.pSubq <> nil);
-            Assert(pCoroItem^.u4.pSubq^.regReturn <> 0);
-            Assert(pCoroItem^.u4.pSubq^.regResult <> 0);
-            Assert(pCoroItem^.u4.pSubq^.addrFillSub > 0);
-            sqlite3VdbeAddOp3(v, OP_InitCoroutine,
-              pCoroItem^.u4.pSubq^.regReturn, 0,
-              pCoroItem^.u4.pSubq^.addrFillSub);
-            addrEnd := sqlite3VdbeMakeLabel(pParse);
-            addrTopOfLoop := sqlite3VdbeAddOp2(v, OP_Yield,
-                                pCoroItem^.u4.pSubq^.regReturn, addrEnd);
-            r2 := sqlite3VdbeCurrentAddr(v);
-            if p^.pWhere <> nil then
-            begin
-              addrSkip := sqlite3VdbeMakeLabel(pParse);
-              sqlite3ExprIfFalse(pParse, p^.pWhere, addrSkip,
-                                 SQLITE_JUMPIFNULL);
-              updateAccumulatorSimple(pParse, pAggI2, regAcc);
-              sqlite3VdbeResolveLabel(v, addrSkip);
-            end
-            else
-              updateAccumulatorSimple(pParse, pAggI2, regAcc);
-            translateColumnToCopy(pParse, r2, iCsr,
-                                  pCoroItem^.u4.pSubq^.regResult, 0);
-            if regAcc <> 0 then
-              sqlite3VdbeAddOp2(v, OP_Integer, 1, regAcc);
-            sqlite3VdbeAddOp2(v, OP_Goto, 0, addrTopOfLoop);
-            sqlite3VdbeResolveLabel(v, addrEnd);
+            addrSkip := sqlite3VdbeMakeLabel(pParse);
+            sqlite3ExprIfFalse(pParse, p^.pWhere, addrSkip,
+                               SQLITE_JUMPIFNULL);
+            updateAccumulatorSimple(pParse, pAggI2, regAcc);
+            sqlite3VdbeResolveLabel(v, addrSkip);
           end
           else
-          begin
-            { Aggregate-on-subquery arm — Phase 6.13(b)-coagg.  Materialise
-              the subquery into an ephemeral rowid table at pItem^.iCursor,
-              then drive a Rewind/updateAccumulator/Next/Close scan.
-
-              EQP: C codes this FROM-subquery as a co-routine
-              (fromClauseTermCanBeCoroutine returns 1 for the i==0,nSrc==1
-              case) and emits ExplainQueryPlan((pParse,1,"CO-ROUTINE %!S"))
-              before recursing into sqlite3Select (select.c:8054).  We keep
-              the materialise bytecode shape but reproduce the EQP node so
-              the recursive CTE's SETUP / RECURSIVE STEP children nest
-              correctly underneath.  sqlite3Select does not auto-pop in this
-              port, so save/restore addrExplain manually. }
-            savedAddrExplainSub := pParse^.addrExplain;
-            sqlite3VdbeExplain(pParse, 1, 'CO-ROUTINE %!S', [Pointer(pItem)]);
-            sqlite3VdbeAddOp2(v, OP_OpenEphemeral, iCsr, pTab^.nCol);
-            sqlite3SelectDestInit(@innerDest, SRT_EphemTab, iCsr);
-            if sqlite3Select(pParse, pItem^.u4.pSubq^.pSelect, @innerDest) <> SQLITE_OK then
-            begin
-              Result := SQLITE_ERROR; Exit;
-            end;
-            pParse^.addrExplain := savedAddrExplainSub;
-            { Outer scan of the materialised result — ExplainQueryPlan
-              "SCAN %!S" (where.c:6954 / wherecode.c sqlite3WhereExplainOneScan
-              for an ephemeral / co-routine source).  C codes this outer
-              scan through sqlite3WhereBegin with minMaxFlag threaded into
-              wctrlFlags, so wherecode.c:145 isSearch forces "SEARCH" for a
-              min/max aggregate (e.g. `SELECT max(z) FROM <union-all view>`,
-              pushdown-6.3).  This Pas-only materialise path bypasses
-              WhereBegin, so reproduce that "SEARCH" selection here. }
-            if minMaxFlag <> WHERE_ORDERBY_NORMAL then
-              sqlite3VdbeExplain(pParse, 0, 'SEARCH %!S', [Pointer(pItem)])
-            else
-              sqlite3VdbeExplain(pParse, 0, 'SCAN %!S', [Pointer(pItem)]);
-            addrEnd := sqlite3VdbeMakeLabel(pParse);
-            addrTopOfLoop := sqlite3VdbeAddOp2(v, OP_Rewind, iCsr, addrEnd);
-            if p^.pWhere <> nil then
-            begin
-              addrSkip := sqlite3VdbeMakeLabel(pParse);
-              sqlite3ExprIfFalse(pParse, p^.pWhere, addrSkip,
-                                 SQLITE_JUMPIFNULL);
-              updateAccumulatorSimple(pParse, pAggI2, regAcc);
-              sqlite3VdbeResolveLabel(v, addrSkip);
-            end
-            else
-              updateAccumulatorSimple(pParse, pAggI2, regAcc);
-            if regAcc <> 0 then
-              sqlite3VdbeAddOp2(v, OP_Integer, 1, regAcc);
-            sqlite3VdbeAddOp2(v, OP_Next, iCsr, addrTopOfLoop + 1);
-            sqlite3VdbeResolveLabel(v, addrEnd);
-            sqlite3VdbeAddOp1(v, OP_Close, iCsr);
-          end;
+            updateAccumulatorSimple(pParse, pAggI2, regAcc);
+          translateColumnToCopy(pParse, r2, iCsr,
+                                pCoroItem^.u4.pSubq^.regResult, 0);
+          if regAcc <> 0 then
+            sqlite3VdbeAddOp2(v, OP_Integer, 1, regAcc);
+          sqlite3VdbeAddOp2(v, OP_Goto, 0, addrTopOfLoop);
+          sqlite3VdbeResolveLabel(v, addrEnd);
         end
         else
         begin
-          { 9.4.divbug.87.070 — pre-materialise FROM-subquery / view
-            sources (view-expanded items carry SRCITEM_FG_IS_SUBQUERY)
-            into an ephemeral cursor before sqlite3WhereBegin, mirroring
-            the GROUP BY arm at codegen.pas:33167.  Required for a
-            multi-source aggregate (no GROUP BY) over a VIEW / subquery
-            FROM joined to base tables, e.g.
-            `SELECT count(*) FROM <agg-view>,t2`.  WhereBegin then scans
-            the materialised cursor as an ordinary ephemeral source
-            (it skips opening a cursor for it — codegen.pas:24133). }
-          for iSrcCheck := 0 to p^.pSrc^.nSrc - 1 do
-          begin
-            pItemCheck := @SrcListItems(p^.pSrc)[iSrcCheck];
-            if ((pItemCheck^.fg.fgBits and SRCITEM_FG_IS_SUBQUERY) <> 0)
-               and ((pItemCheck^.fg.fgBits and SRCITEM_FG_VIA_COROUTINE) = 0)
-               and (pItemCheck^.u4.pSubq <> nil)
-               and (pItemCheck^.u4.pSubq^.pSelect <> nil)
-               and (pItemCheck^.pSTab <> nil) then
-            begin
-              if pItemCheck^.iCursor < 0 then
-              begin
-                pItemCheck^.iCursor := pParse^.nTab;
-                Inc(pParse^.nTab);
-              end;
-              sqlite3VdbeAddOp2(v, OP_OpenEphemeral, pItemCheck^.iCursor,
-                                pItemCheck^.pSTab^.nCol);
-              sqlite3SelectDestInit(@innerDest, SRT_EphemTab, pItemCheck^.iCursor);
-              if sqlite3Select(pParse, pItemCheck^.u4.pSubq^.pSelect, @innerDest) <> SQLITE_OK then
-              begin
-                Result := SQLITE_ERROR; Exit;
-              end;
-            end;
-          end;
-
           { MIN/MAX optimisation gate — select.c:8433.  minMaxFlag /
             pMinMaxOrderBy were computed earlier (before analyzeAggFuncArgs,
             so sqlite3ExprCanBeNull still sees the TK_COLUMN arg) and carry
@@ -38607,8 +38510,7 @@ begin
         else if pDest^.eDest = SRT_EphemTab then
         begin
           { e_select-2.2.1.8/9 — when this aggregate-no-GROUP-BY arm is
-            invoked from the multi-source FROM pre-materialise pass
-            (codegen.pas:35236), the single aggregate row must be inserted
+            invoked from a fill routine, the single aggregate row must be inserted
             into the caller's ephemeral rowid cursor at iSDParm.  Without
             this arm the eph table was opened but never populated, so the
             join over the materialised subquery scanned an empty table.
@@ -39146,6 +39048,7 @@ begin
        and (pItem^.u4.pSubq <> nil)
        and (pItem^.u4.pSubq^.pSelect <> nil)
        and ((pItem^.u4.pSubq^.pSelect^.selFlags and SF_Correlated) = 0)
+       and not CteNeedsMaterialization(pItem)
        and OptimizationEnabled(pParse^.db, SQLITE_Coroutines)
        { 10.1.bug.95 — SRT_EphemTab is admitted here ONLY when the
          srcitem already carries an emitted coroutine.  Other
@@ -39179,77 +39082,6 @@ begin
         Inc(pParse^.nTab);
       end;
       iCsr := pItem^.iCursor;
-
-      { fromClauseTermCanBeCoroutine restriction (2) (select.c:7265..7267) —
-        a CTE that is referenced more than once and is not declared NOT
-        MATERIALIZED must be MATERIALIZED, not coded as a co-routine.  The
-        multi-source pre-materialise loop below (tag-select-0488) already
-        handles this for nSrc>1; replicate it here for the single-source
-        FROM-subquery path (e.g. the IN-RHS `SELECT n FROM k` where k is a
-        CTE used 3 times — pushdown-6.1).  Emit the once-run materialisation
-        subroutine + MATERIALIZE EQP node, invoke it via OP_Gosub, mark the
-        item fg.isMaterialized, then fall through to the generic
-        sqlite3WhereBegin consumer (which scans the now-populated eph cursor
-        and builds the CREATE BLOOM FILTER for the IN-RHS). }
-      pCteUseLoc := nil;
-      if ((pItem^.fg.fgBits2 and u8($02)) <> 0)        { isCte }
-         and (pItem^.u2.pCteUse <> nil) then
-      begin
-        pCteUseLoc := pItem^.u2.pCteUse;
-        if not ((pCteUseLoc^.nUse >= 2)
-                and (pCteUseLoc^.eM10d <> u8(2))) then  { M10d_No }
-          pCteUseLoc := nil;
-      end;
-      if pCteUseLoc <> nil then
-      begin
-        if pCteUseLoc^.addrM9e > 0 then
-        begin
-          { tag-select-0484 — materialisation already coded by a prior
-            reference: Gosub then OpenDup this cursor off the shared one. }
-          sqlite3VdbeAddOp2(v, OP_Gosub, pCteUseLoc^.regRtn,
-                            pCteUseLoc^.addrM9e);
-          if pItem^.iCursor <> pCteUseLoc^.iCur then
-            sqlite3VdbeAddOp2(v, OP_OpenDup, pItem^.iCursor,
-                              pCteUseLoc^.iCur);
-          pItem^.u4.pSubq^.pSelect^.nSelectRow := pCteUseLoc^.nRowEst;
-        end
-        else
-        begin
-          Inc(pParse^.nMem);
-          pItem^.u4.pSubq^.regReturn := pParse^.nMem;
-          ctTopAddr := sqlite3VdbeAddOp0(v, OP_Goto);
-          pItem^.u4.pSubq^.addrFillSub := ctTopAddr + 1;
-          pItem^.fg.fgBits := pItem^.fg.fgBits or SRCITEM_FG_IS_MATERIALIZED;
-          ctOnceAddr := 0;
-          if (pItem^.fg.fgBits and u8($10)) = 0 then  { not isCorrelated }
-            ctOnceAddr := sqlite3VdbeAddOp0(v, OP_Once);
-          sqlite3VdbeAddOp2(v, OP_OpenEphemeral, pItem^.iCursor,
-                            pItem^.pSTab^.nCol);
-          sqlite3SelectDestInit(@innerDest, SRT_EphemTab, pItem^.iCursor);
-          ctAddrExplain := pParse^.addrExplain;
-          sqlite3VdbeExplain(pParse, 1, 'MATERIALIZE %!S', [Pointer(pItem)]);
-          if sqlite3Select(pParse, pItem^.u4.pSubq^.pSelect, @innerDest) <> SQLITE_OK then
-          begin
-            Result := SQLITE_ERROR; Exit;
-          end;
-          pParse^.addrExplain := ctAddrExplain;
-          pItem^.pSTab^.nRowLogEst := pItem^.u4.pSubq^.pSelect^.nSelectRow;
-          if ctOnceAddr <> 0 then sqlite3VdbeJumpHere(v, ctOnceAddr);
-          sqlite3VdbeAddOp2(v, OP_Return, pItem^.u4.pSubq^.regReturn,
-                            ctTopAddr + 1);
-          sqlite3VdbeJumpHere(v, ctTopAddr);
-          SaveCteMaterialization(pCteUseLoc, pItem);
-          ctOnceAddr := 0;
-          if (pItem^.fg.fgBits and u8($10)) = 0 then  { not isCorrelated }
-            ctOnceAddr := sqlite3VdbeAddOp0(v, OP_Once);
-          sqlite3VdbeAddOp2(v, OP_Gosub, pItem^.u4.pSubq^.regReturn,
-                            pItem^.u4.pSubq^.addrFillSub);
-          if ctOnceAddr <> 0 then sqlite3VdbeJumpHere(v, ctOnceAddr);
-        end;
-        { The shared CTE cursor is ready for sqlite3WhereBegin. }
-        fCoroFallThru := True;
-      end
-      else
 
       { 10.1.bug.19 — when sqlite3MultiValues already emitted the
         coroutine body during parse (VALUES(1),(2),(3) wrapper), the
@@ -39289,84 +39121,9 @@ begin
       end
       else
       begin
-        { OP_InitCoroutine regReturn, jumpAfter, addrTop — primes the
-          coroutine to start at addrTop (the address of the first inner
-          opcode emitted right after this InitCoroutine) and jumps over
-          the inner body on first execution.  jumpAfter is patched once
-          the inner body and EndCoroutine have been emitted.  Mirrors
-          select.c:8047:  `int addrTop = sqlite3VdbeCurrentAddr(v)+1;`. }
-        Inc(pParse^.nMem);
-        pItem^.u4.pSubq^.regReturn := pParse^.nMem;
-        addrEnd := sqlite3VdbeCurrentAddr(v) + 1;  { = addrTop, repurposed temp }
-        addrTopOfLoop := sqlite3VdbeAddOp3(v, OP_InitCoroutine,
-                            pItem^.u4.pSubq^.regReturn, 0, addrEnd);
-        pItem^.u4.pSubq^.addrFillSub := addrEnd;
-
-        { EQP — port of select.c:8054.  C emits
-          ExplainQueryPlan((pParse,1,"CO-ROUTINE %!S",pItem)) immediately
-          before recursing into sqlite3Select for the co-routine body.  The
-          inner SELECT's plan nests under this CO-ROUTINE node, and the
-          outer Yield-driven scan is reported as a sibling SCAN node below
-          (mirroring the SCAN %!S that C's sqlite3WhereBegin emits for the
-          viaCoroutine FROM item).  sqlite3Select does not auto-pop the EQP
-          parent in this port, so save/restore addrExplain around the
-          recursion (same pattern as codegen.pas:39781). }
-        savedAddrExplainSub := pParse^.addrExplain;
-        sqlite3VdbeExplain(pParse, 1, 'CO-ROUTINE %!S', [Pointer(pItem)]);
-
-        { Recursively code the inner with SRT_Coroutine.  Per-row OP_Yield
-          comes from the disposal arm above; the inner's first OP_Yield
-          transfers control back to the OP_Yield in the outer scan. }
-        sqlite3SelectDestInit(@innerDest, SRT_Coroutine,
-                              pItem^.u4.pSubq^.regReturn);
-        if sqlite3Select(pParse, pItem^.u4.pSubq^.pSelect, @innerDest) <> SQLITE_OK then
-        begin
-          Result := SQLITE_ERROR; Exit;
-        end;
-        pParse^.addrExplain := savedAddrExplainSub;
-        { fg.viaCoroutine bit — visible to other paths that walk SrcItems
-          (e.g. the where-code viaCoroutine arm).  Not strictly required
-          for this hot-path arm but keeps the SrcItem state consistent
-          with the C oracle. }
-        pItem^.fg.fgBits := pItem^.fg.fgBits or SRCITEM_FG_VIA_COROUTINE;
-        pItem^.u4.pSubq^.regResult := innerDest.iSdst;
-
-        sqlite3VdbeEndCoroutine(v, pItem^.u4.pSubq^.regReturn);
-        { Patch the InitCoroutine jump-past target to skip over the
-          coroutine body on first entry. }
-        sqlite3VdbeChangeP2(v, addrTopOfLoop,
-                            sqlite3VdbeCurrentAddr(v));
-
-        { Phase: route the freshly-coded co-routine CONSUMER through the
-          generic sqlite3WhereBegin path (select.c structure: code the
-          FROM-subquery co-routine at select.c:8043..8062, set
-          fg.viaCoroutine, then FALL THROUGH to the generic consumer at
-          select.c:8265 which calls sqlite3WhereBegin).  The hand-rolled
-          OP_Yield scan loop below never invoked the WHERE planner, so a
-          WHERE term over the co-routine's columns (e.g. a correlated
-          scalar subquery `(SELECT v.c FROM v WHERE v.d=?)` over a
-          DISTINCT/ORDER-BY view) could not build an AUTOMATIC COVERING
-          INDEX + BLOOM FILTER.  sqlite3WhereBegin already handles
-          viaCoroutine items (forces the full planner via
-          fSingleTabCoroutine, emits the SCAN/SEARCH EQP via
-          sqlite3WhereExplainOneScan, and drives the consumer with
-          InitCoroutine/Yield in the wherecode viaCoroutine arm).
-
-          Gated to the destinations the generic consumer (selectInnerLoop
-          dispatch) covers and that the inline block targeted, so the
-          hand-roll remains for cases the fall-through cannot serve. }
-        if (pDest^.eDest = SRT_Output)
-           or (pDest^.eDest = SRT_Mem)
-           or (pDest^.eDest = SRT_Exists)
-           or (pDest^.eDest = SRT_EphemTab)
-           or (pDest^.eDest = SRT_Coroutine)
-           or (pDest^.eDest = SRT_Set) then
-          fCoroFallThru := True
-        else
-          { Outer-scan EQP node — sibling SCAN %!S for the viaCoroutine FROM
-            item (wherecode.c sqlite3WhereExplainOneScan reports the
-            co-routine source as a plain SCAN). }
-          sqlite3VdbeExplain(pParse, 0, 'SCAN %!S', [Pointer(pItem)]);
+        Result := CodeFromCoroutine(pItem);
+        if Result <> SQLITE_OK then Exit;
+        fCoroFallThru := True;
       end;
 
       if fCoroFallThru then
@@ -39623,273 +39380,23 @@ begin
   pItem    := SrcListItems(pTabList);
   pTab     := pItem^.pSTab;
 
-  { Materialise any remaining FROM subqueries before sqlite3WhereBegin
-    (select.c:8089..8128).  This includes a single source when coroutines
-    are disabled, regardless of the outer destination.  The shared scan
-    below handles OFFSET, LIMIT and row delivery (select.c:1172,1441..1453,
-    1523,8245), including Yield for INSERT ... SELECT.  The coroutine
-    branch above may already have populated a shared CTE cursor. }
+  { The shared WHERE scan handles OFFSET, LIMIT and row delivery,
+    including Yield for INSERT ... SELECT (select.c:1172,1441..1453,1523). }
   if (pTabList^.nSrc > 1)
-     or ((pTabList^.nSrc = 1) and not fCoroFallThru
-         and ((pItem^.fg.fgBits and SRCITEM_FG_IS_SUBQUERY) <> 0)) then
+     or ((pItem^.fg.fgBits and SRCITEM_FG_IS_SUBQUERY) <> 0) then
   begin
     v := sqlite3GetVdbe(pParse);
-    if v <> nil then
-    begin
-      for i := 0 to pTabList^.nSrc - 1 do
-      begin
-        pItem := @SrcListItems(pTabList)[i];
-        if ((pItem^.fg.fgBits and SRCITEM_FG_IS_SUBQUERY) <> 0)
-           and ((pItem^.fg.fgBits and SRCITEM_FG_VIA_COROUTINE) = 0)
-           and (pItem^.u4.pSubq <> nil)
-           and (pItem^.u4.pSubq^.pSelect <> nil)
-           and (pItem^.pSTab <> nil) then
-        begin
-          if pItem^.iCursor < 0 then
-          begin
-            pItem^.iCursor := pParse^.nTab;
-            Inc(pParse^.nTab);
-          end;
-          { with3-5.1 — CTE materialise-once.  A CTE referenced more than
-            once (pCteUse->nUse>=2) and not declared NOT MATERIALIZED is
-            materialised into a once-run subroutine on its first reference;
-            subsequent references reuse the materialisation via OP_Gosub +
-            OP_OpenDup rather than re-coding the (possibly recursive) CTE
-            body for every reference.  Faithful port of select.c tag-select-
-            0484 (reuse, 8063..8074) and tag-select-0488 (materialise into a
-            subroutine, 8088..8128).  pCteUse is shared across the SrcItems
-            that reference the same CTE (set in resolveFromTermToCte). }
-          pCteUseLoc := nil;
-          if ((pItem^.fg.fgBits2 and u8($02)) <> 0)        { isCte }
-             and (pItem^.u2.pCteUse <> nil) then
-          begin
-            pCteUseLoc := pItem^.u2.pCteUse;
-            if not ((pCteUseLoc^.nUse >= 2)
-                    and (pCteUseLoc^.eM10d <> u8(2))) then  { M10d_No }
-              pCteUseLoc := nil;   { single-use CTE → materialise inline }
-          end;
-
-          if (pCteUseLoc <> nil) and (pCteUseLoc^.addrM9e > 0) then
-          begin
-            { tag-select-0484 — materialisation subroutine already coded by
-              an earlier reference.  Invoke it, then make this item's cursor
-              an OpenDup of the shared ephemeral table holding the result. }
-            sqlite3VdbeAddOp2(v, OP_Gosub, pCteUseLoc^.regRtn,
-                              pCteUseLoc^.addrM9e);
-            if pItem^.iCursor <> pCteUseLoc^.iCur then
-              sqlite3VdbeAddOp2(v, OP_OpenDup, pItem^.iCursor,
-                                pCteUseLoc^.iCur);
-            pItem^.u4.pSubq^.pSelect^.nSelectRow := pCteUseLoc^.nRowEst;
-          end
-          else if pCteUseLoc <> nil then
-          begin
-            { tag-select-0488 — first reference of a multiply-used CTE.
-              Wrap the materialisation in a once-run subroutine:
-                OP_Goto -> (over body)
-                addrM9e: [OP_Once] OpenEphemeral; MATERIALIZE; <body> ;
-                         OP_Return regRtn, addrM9e
-                <here> ...
-              The non-correlated gate adds OP_Once so the body runs only on
-              the first OP_Gosub. }
-            Inc(pParse^.nMem);
-            pItem^.u4.pSubq^.regReturn := pParse^.nMem;
-            ctTopAddr := sqlite3VdbeAddOp0(v, OP_Goto);
-            pItem^.u4.pSubq^.addrFillSub := ctTopAddr + 1;
-            pItem^.fg.fgBits := pItem^.fg.fgBits or SRCITEM_FG_IS_MATERIALIZED;
-            ctOnceAddr := 0;
-            if (pItem^.fg.fgBits and u8($10)) = 0 then  { not isCorrelated }
-              ctOnceAddr := sqlite3VdbeAddOp0(v, OP_Once);
-            sqlite3VdbeAddOp2(v, OP_OpenEphemeral, pItem^.iCursor,
-                              pItem^.pSTab^.nCol);
-            sqlite3SelectDestInit(@innerDest, SRT_EphemTab, pItem^.iCursor);
-            { ExplainQueryPlan2 (select.c:8113) — push a MATERIALIZE node so
-              the CTE body's SETUP / RECURSIVE STEP / SCAN children nest
-              underneath.  sqlite3Select does not auto-pop here, so
-              save/restore pParse^.addrExplain around the recursion. }
-            ctAddrExplain := pParse^.addrExplain;
-            sqlite3VdbeExplain(pParse, 1, 'MATERIALIZE %!S', [Pointer(pItem)]);
-            if sqlite3Select(pParse, pItem^.u4.pSubq^.pSelect, @innerDest) <> SQLITE_OK then
-            begin
-              Result := SQLITE_ERROR; Exit;
-            end;
-            pParse^.addrExplain := ctAddrExplain;
-            { select.c:8115 — see the inline arm below. }
-            pItem^.pSTab^.nRowLogEst := pItem^.u4.pSubq^.pSelect^.nSelectRow;
-            if ctOnceAddr <> 0 then sqlite3VdbeJumpHere(v, ctOnceAddr);
-            sqlite3VdbeAddOp2(v, OP_Return, pItem^.u4.pSubq^.regReturn,
-                              ctTopAddr + 1);
-            sqlite3VdbeJumpHere(v, ctTopAddr);
-            SaveCteMaterialization(pCteUseLoc, pItem);
-
-            { Invoke the just-coded materialisation subroutine for THIS (the
-              first) reference.  In C this OP_Gosub is emitted by
-              sqlite3WhereBegin for every fg.isMaterialized source
-              (where.c:7439..7451): `[OP_Once] OP_Gosub regReturn,addrFillSub`.
-              The Pas port materialises here (before WhereBegin) instead of
-              inside the WHERE prologue, so emit the invocation at this site.
-              The non-correlated gate adds OP_Once so the Gosub is skipped on
-              re-entry of an enclosing loop. }
-            ctOnceAddr := 0;
-            if (pItem^.fg.fgBits and u8($10)) = 0 then  { not isCorrelated }
-              ctOnceAddr := sqlite3VdbeAddOp0(v, OP_Once);
-            sqlite3VdbeAddOp2(v, OP_Gosub, pItem^.u4.pSubq^.regReturn,
-                              pItem^.u4.pSubq^.addrFillSub);
-            if ctOnceAddr <> 0 then sqlite3VdbeJumpHere(v, ctOnceAddr);
-          end
-          else if isSelfJoinView(pTabList, pItem, 0, i) <> nil then
-          begin
-            { with1-24.1 — self-join of a view/subquery already materialised
-              by an earlier entry in this same FROM clause.  Faithful port of
-              select.c:8075..8087 (tag-select-0486): invoke the prior
-              materialisation subroutine (if it has one) then make this
-              cursor an OP_OpenDup of the prior cursor.  This avoids
-              re-materialising the view N times. }
-            pSelfPrior := isSelfJoinView(pTabList, pItem, 0, i);
-            if pSelfPrior^.u4.pSubq^.addrFillSub <> 0 then
-              sqlite3VdbeAddOp2(v, OP_Gosub,
-                                pSelfPrior^.u4.pSubq^.regReturn,
-                                pSelfPrior^.u4.pSubq^.addrFillSub);
-            sqlite3VdbeAddOp2(v, OP_OpenDup, pItem^.iCursor,
-                              pSelfPrior^.iCursor);
-            pItem^.u4.pSubq^.pSelect^.nSelectRow :=
-              pSelfPrior^.u4.pSubq^.pSelect^.nSelectRow;
-          end
-          else if isSelfJoinView(pTabList, pItem, i + 1, pTabList^.nSrc) <> nil
-          then
-          begin
-            { with1-24.1 — first reference of a view/subquery that is
-              self-joined later in this same FROM clause.  Materialise it
-              into a once-run subroutine (select.c:8088..8128, tag-select-
-              0488) so the later reference(s) can reuse it via OP_Gosub +
-              OP_OpenDup.  Mirrors the CTE materialise-once arm above. }
-            Inc(pParse^.nMem);
-            pItem^.u4.pSubq^.regReturn := pParse^.nMem;
-            ctTopAddr := sqlite3VdbeAddOp0(v, OP_Goto);
-            pItem^.u4.pSubq^.addrFillSub := ctTopAddr + 1;
-            pItem^.fg.fgBits := pItem^.fg.fgBits or SRCITEM_FG_IS_MATERIALIZED;
-            ctOnceAddr := 0;
-            if (pItem^.fg.fgBits and u8($10)) = 0 then  { not isCorrelated }
-              ctOnceAddr := sqlite3VdbeAddOp0(v, OP_Once);
-            sqlite3VdbeAddOp2(v, OP_OpenEphemeral, pItem^.iCursor,
-                              pItem^.pSTab^.nCol);
-            sqlite3SelectDestInit(@innerDest, SRT_EphemTab, pItem^.iCursor);
-            ctAddrExplain := pParse^.addrExplain;
-            sqlite3VdbeExplain(pParse, 1, 'MATERIALIZE %!S', [Pointer(pItem)]);
-            if sqlite3Select(pParse, pItem^.u4.pSubq^.pSelect, @innerDest) <> SQLITE_OK then
-            begin
-              pParse^.addrExplain := ctAddrExplain;
-              Result := SQLITE_ERROR; Exit;
-            end;
-            pParse^.addrExplain := ctAddrExplain;
-            pItem^.pSTab^.nRowLogEst := pItem^.u4.pSubq^.pSelect^.nSelectRow;
-            if ctOnceAddr <> 0 then sqlite3VdbeJumpHere(v, ctOnceAddr);
-            sqlite3VdbeAddOp2(v, OP_Return, pItem^.u4.pSubq^.regReturn,
-                              ctTopAddr + 1);
-            sqlite3VdbeJumpHere(v, ctTopAddr);
-            { Invoke the just-coded materialisation for THIS (first) reference.
-              The non-correlated gate adds OP_Once so the Gosub is skipped on
-              re-entry of an enclosing loop. }
-            ctOnceAddr := 0;
-            if (pItem^.fg.fgBits and u8($10)) = 0 then  { not isCorrelated }
-              ctOnceAddr := sqlite3VdbeAddOp0(v, OP_Once);
-            sqlite3VdbeAddOp2(v, OP_Gosub, pItem^.u4.pSubq^.regReturn,
-                              pItem^.u4.pSubq^.addrFillSub);
-            if ctOnceAddr <> 0 then sqlite3VdbeJumpHere(v, ctOnceAddr);
-          end
-          else
-          begin
-            sqlite3VdbeAddOp2(v, OP_OpenEphemeral, pItem^.iCursor,
-                              pItem^.pSTab^.nCol);
-            sqlite3SelectDestInit(@innerDest, SRT_EphemTab, pItem^.iCursor);
-            { with3-3.1.2 / 3.1.3 / 3.2.2 — recursive-CTE FROM item:
-              C runs this as a coroutine (fromClauseTermCanBeCoroutine true)
-              and emits "CO-ROUTINE %!S" before recursing (select.c:8054),
-              under which the body's SETUP / RECURSIVE STEP nest.  Pas
-              materialises here instead, but the EQP wrapper must still be
-              emitted so the inner SETUP/RECURSIVE STEP nest correctly.
-              Narrowly gated on recursive-compound subqueries to avoid
-              perturbing non-recursive FROM-subquery EQP. }
-            if (pItem^.u4.pSubq^.pSelect^.pPrior <> nil)
-               and ((pItem^.u4.pSubq^.pSelect^.selFlags and SF_Recursive) <> 0)
-               and (hasAnchor(pItem^.u4.pSubq^.pSelect) <> 0) then
-            begin
-              ctAddrExplain := pParse^.addrExplain;
-              sqlite3VdbeExplain(pParse, 1, 'CO-ROUTINE %!S', [Pointer(pItem)]);
-              if sqlite3Select(pParse, pItem^.u4.pSubq^.pSelect, @innerDest) <> SQLITE_OK then
-              begin
-                pParse^.addrExplain := ctAddrExplain;
-                Result := SQLITE_ERROR; Exit;
-              end;
-              pParse^.addrExplain := ctAddrExplain;
-            end
-            { orderbyB-1.1a / 1.2a — single-use CTE FROM item.  C never
-              flattens a CTE here (the CTE body carries its own ORDER BY and,
-              under restriction (11)/(28), is materialised as a coroutine or
-              an explicit MATERIALIZE node) — see select.c:8043..8114.  This
-              Pas port materialises every single-use FROM subquery into an
-              ephemeral table without an EQP wrapper (the known architectural
-              deviation), which left the CTE body's SCAN / USE TEMP B-TREE at
-              the OUTER indent level.  For a CTE item, mirror C's wrapper-node
-              choice so the body nests correctly:
-                eM10d = M10d_Yes (AS MATERIALIZED)          -> "MATERIALIZE %!S"
-                                  (fromClauseTermCanBeCoroutine 2a returns 0)
-                otherwise (single-use, planner's choice)    -> "CO-ROUTINE %!S"
-              Narrowly gated on isCte so non-CTE FROM subqueries keep their
-              current (wrapper-less) EQP shape and TestExplainParity stays
-              pinned. }
-            else if ((pItem^.fg.fgBits2 and u8($02)) <> 0)   { isCte }
-                    and (pItem^.u2.pCteUse <> nil) then
-            begin
-              ctAddrExplain := pParse^.addrExplain;
-              if pItem^.u2.pCteUse^.eM10d = u8(0) then  { M10d_Yes }
-                sqlite3VdbeExplain(pParse, 1, 'MATERIALIZE %!S', [Pointer(pItem)])
-              else
-                sqlite3VdbeExplain(pParse, 1, 'CO-ROUTINE %!S', [Pointer(pItem)]);
-              if sqlite3Select(pParse, pItem^.u4.pSubq^.pSelect, @innerDest) <> SQLITE_OK then
-              begin
-                pParse^.addrExplain := ctAddrExplain;
-                Result := SQLITE_ERROR; Exit;
-              end;
-              pParse^.addrExplain := ctAddrExplain;
-            end
-            else
-            if sqlite3Select(pParse, pItem^.u4.pSubq^.pSelect, @innerDest) <> SQLITE_OK then
-            begin
-              Result := SQLITE_ERROR; Exit;
-            end;
-            { select.c:8115 — propagate the materialised subquery's computed
-              row count to the ephemeral table the planner sees, so the auto-
-              index cost model (whereLoopAddBtree, rSize=pTab^.nRowLogEst) does
-              not treat a small VALUES/CTE source as a default ~1M-row table.
-              Without this the planner over-eagerly builds an automatic index
-              on a tiny UPDATE..FROM source and reverses the join order, which
-              breaks last-write-wins for duplicate target rows (upfrom2-1.x.10). }
-            pItem^.pSTab^.nRowLogEst := pItem^.u4.pSubq^.pSelect^.nSelectRow;
-          end;
-        end;
-      end;
-    end;
-    pItem := SrcListItems(pTabList);
-    pTab  := pItem^.pSTab;
+    if v = nil then begin Result := SQLITE_NOMEM; Exit; end;
+    Result := CodeFromSubqueries(pTabList);
+    if Result <> SQLITE_OK then Exit;
   end;
 
-  { All source items must be real or virtual base tables — view expansion
-    is not in scope.  Subquery sources are allowed when the pre-
-    materialisation pass above has populated their eph cursor.
-    Phase 6.13.B.8: vtab sources are admitted; sqlite3WhereBegin's vtab
-    arm emits OP_VOpen + OP_VFilter via the new whereLoopAddVirtual /
-    Case-1 codegen pair. }
   for i := 0 to pTabList^.nSrc - 1 do
   begin
     pTab := SrcListItems(pTabList)[i].pSTab;
     if pTab = nil then begin Result := SQLITE_OK; Exit; end;
-    { 6.10 step 9(f) — allow TF_Ephemeral source items that are recursive-CTE
-      pseudo-cursors (fgBits bit 7 set), or post-materialisation subquery
-      sources (SRCITEM_FG_IS_SUBQUERY set, materialised by the pre-pass
-      above).  Their cursor is opened independently; WhereBegin's open
-      prelude (codegen.pas:17077) skips opening TF_Ephemeral cursors so
-      no double-open occurs.  Mirrors C select.c which lets the standard
-      scan path drive ephemeral sources. }
+    { Recursive CTE pseudo-cursors and subqueries supply their own
+      cursors.  The WHERE prelude skips OpenRead for these sources. }
     if ((pTab^.tabFlags and TF_Ephemeral) <> 0)
        and ((SrcListItems(pTabList)[i].fg.fgBits
              and (u8($80) or SRCITEM_FG_IS_SUBQUERY)) = 0) then
