@@ -142,6 +142,46 @@ begin
          'SELECT a FROM t WHERE a IN (SELECT b*10 FROM t)',
          '10,20,30', failures);
 
+  { insert.c:679..755 — a scalar subquery starts a UNION ALL chain.
+    A later pair of constants can still start a VALUES coroutine. Both
+    arms must reach the same IN index and Bloom filter (select.c:1394..1405). }
+  RcRunDdl(db,'CREATE TABLE q(g PRIMARY KEY,x)');
+  RcRunDdl(db,'INSERT INTO q VALUES(1,2),(2,5),(3,3)');
+  RcRunDdl(db,'CREATE TABLE saved(v)');
+  RcRunDdl(db,'CREATE TABLE audit(v)');
+  RcRunDdl(db,'CREATE TRIGGER ins AFTER INSERT ON saved BEGIN ' +
+              'INSERT INTO audit VALUES(new.v); END');
+  RcRunDdl(db,'CREATE TRIGGER del AFTER DELETE ON q BEGIN ' +
+              'INSERT INTO audit VALUES(old.x); END');
+  RcRunDdl(db,'INSERT INTO saved SELECT x FROM q ' +
+              'WHERE x IN (VALUES((SELECT 2)),(1),(3))');
+  RcExpect(db,'IN reads both the scalar and coroutine arms',
+         'SELECT v FROM saved ORDER BY rowid', '2,3', failures);
+  RcExpect(db,'INSERT trigger observes each match once',
+         'SELECT v FROM audit ORDER BY rowid', '2,3', failures);
+  RcExpect(db,'IN reads both constant rows after a scalar',
+         'SELECT x FROM q WHERE x IN (VALUES((SELECT 2)),(5),(3)) ORDER BY rowid',
+         '2,5,3', failures);
+  RcExpect(db,'NOT IN excludes the scalar and coroutine matches',
+         'SELECT x FROM q WHERE x NOT IN (VALUES((SELECT 2)),(1),(3))',
+         '5', failures);
+  RcExpect(db,'IN reads the scalar after a VALUES coroutine',
+         'SELECT x FROM q WHERE x IN (VALUES(5),(3),((SELECT 2))) ORDER BY rowid',
+         '2,5,3', failures);
+  RcExpect(db,'IN reads a standalone VALUES coroutine',
+         'SELECT x FROM q WHERE x IN (VALUES(2),(1),(3)) ORDER BY rowid',
+         '2,3', failures);
+  db^.dbOptFlags := SQLITE_BloomFilter;
+  RcExpect(db,'IN reads both arms with Bloom filtering disabled',
+         'SELECT x FROM q WHERE x IN (VALUES((SELECT 2)),(1),(3)) ORDER BY rowid',
+         '2,3', failures);
+  db^.dbOptFlags := 0;
+  RcRunDdl(db,'DELETE FROM q WHERE (g,x) IN (VALUES(1,(SELECT 2)),(2,1),(3,3))');
+  RcExpect(db,'row-value IN deletes only the matching pairs',
+         'SELECT x FROM q ORDER BY rowid', '5', failures);
+  RcExpect(db,'INSERT and DELETE triggers observe the same matches',
+         'SELECT v FROM audit ORDER BY rowid', '2,3,2,3', failures);
+
   sqlite3_close(db);
 
   WriteLn;

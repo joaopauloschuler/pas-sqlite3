@@ -34715,18 +34715,19 @@ var
       sqlite3VdbeAddOp2(v, OP_Integer, 1, pDest^.iSDParm)
     else if pDest^.eDest = SRT_Set then
     begin
-      { selectInnerLoop SRT_Set arm (select.c:1384..1407): MakeRecord the
-        result columns with the affinity stored in dest.zAffSdst, then
-        IdxInsert into iParm.  Bloom-filter side-write skipped — no-FROM
-        path doesn't allocate iSDParm2.  This closes the codegen gap that
-        prevented `(a,b) IN (VALUES(1,2),(3,4))` from materialising rows
-        into the eph table when the compound UNION ALL recurses into each
-        leaf no-FROM SELECT with SRT_Set. }
+      { select.c:1394..1405 — each arm must populate both the IN index
+        and any Bloom filter allocated by sqlite3CodeRhsOfIN. }
       r1 := sqlite3GetTempReg(pParse);
       sqlite3VdbeAddOp4(v, OP_MakeRecord, pDest^.iSdst, nResultCol, r1,
                         pDest^.zAffSdst, nResultCol);
       sqlite3VdbeAddOp4Int(v, OP_IdxInsert, pDest^.iSDParm, r1,
                            pDest^.iSdst, nResultCol);
+      if pDest^.iSDParm2 <> 0 then
+      begin
+        sqlite3VdbeAddOp4Int(v, OP_FilterAdd, pDest^.iSDParm2, 0,
+                             pDest^.iSdst, nResultCol);
+        sqlite3VdbeExplain(pParse, 0, 'CREATE BLOOM FILTER', []);
+      end;
       sqlite3ReleaseTempReg(pParse, r1);
     end
     else if pDest^.eDest = SRT_Mem then
@@ -38911,6 +38912,11 @@ begin
     pTab  := pItem^.pSTab;
     if (pTab <> nil)
        and ((pItem^.fg.fgBits and SRCITEM_FG_IS_SUBQUERY) <> 0)
+       { A VALUES coroutine in a compound IN subquery needs the shared
+         WHERE scan below. Its SRT_Set arm inserts each row into the index
+         and Bloom filter. The local Yield loop would emit OP_ResultRow. }
+       and ((pDest^.eDest <> SRT_Set)
+            or ((pItem^.fg.fgBits and SRCITEM_FG_VIA_COROUTINE) = 0))
        and (pItem^.u4.pSubq <> nil)
        and (pItem^.u4.pSubq^.pSelect <> nil)
        and ((pItem^.u4.pSubq^.pSelect^.selFlags and SF_Correlated) = 0)
@@ -72993,7 +72999,10 @@ begin
         the OP_OpenEphemeral above, mirroring the C 3.53 layout
         addrs 17..26 for `WHERE c IN (VALUES(x),(y),...)`. }
       rcSelect := -1;
-      if (pSel^.pSrc <> nil) and (pSel^.pSrc^.nSrc = 1) then
+      { insert.c:724..729 — the wrapper may be only the last arm of a
+        UNION ALL. Let sqlite3Select compile the entire chain in that case. }
+      if (pSel^.pPrior = nil) and (pSel^.pSrc <> nil)
+         and (pSel^.pSrc^.nSrc = 1) then
       begin
         pCoroSrc := SrcListItems(pSel^.pSrc);
         if ((pCoroSrc^.fg.fgBits and SRCITEM_FG_VIA_COROUTINE) <> 0)
