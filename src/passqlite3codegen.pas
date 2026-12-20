@@ -12839,9 +12839,14 @@ var
             if pWin_^.pWFunc = nil then
             begin
               if not InRenameObject(pParse) then
+              begin
                 sqlite3WindowUpdate(pParse, p^.pWinDefn, pWin_, pDef_);
-              if pParse^.nErr = 0 then ResolveExprList(pWin_^.pPartition);
-              if pParse^.nErr = 0 then ResolveExprList(pWin_^.pOrderBy);
+                if pParse^.db^.mallocFailed <> 0 then Exit(WRC_Abort);
+              end;
+              { resolve.c:1321..1323 — each list starts its own walk.
+                Later names can replace a frame or partition diagnostic. }
+              ResolveExprList(pWin_^.pPartition, 1);
+              ResolveExprList(pWin_^.pOrderBy, 1);
             end;
             ResolveExpr(pWin_^.pFilter);
             sqlite3WindowLink(p, pWin_);
