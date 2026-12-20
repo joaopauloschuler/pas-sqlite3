@@ -1,7 +1,8 @@
 # Regression for tester.tcl:1844..1886 and writecrash.test:44..63.
 # Run in the disposable directory created by build_test_tcl_tester_min.sh.
 set dir [file dirname [info script]]
-load [file join $dir .. .. .. bin libpassqlite3tcl.so] Sqlite3
+set bin [file normalize [file join $dir .. .. .. bin]]
+load [file join $bin libpassqlite3tcl.so] Sqlite3
 source [file join $dir tester_min.tcl]
 
 db eval {CREATE TABLE t(x); INSERT INTO t VALUES (1)}
@@ -23,12 +24,27 @@ do_test writecrash-error {
   string match {1 {no such table: missing*}} $res
 } 1
 
-# The same exit status during package loading must not trigger a retry.
+# Match TclTestDriver's package search path. An explicit override with
+# the same version must take precedence, including when its startup fails.
+set ::env(TCLLIBPATH) [list $bin]
+set ::env(PAS_TCL_PKG_DIR) [pwd]
 do_test writecrash-startup {
-  set ::env(PAS_TCL_PKG_DIR) [pwd]
   set f [open pkgIndex.tcl {WRONLY CREAT EXCL}]
-  puts $f {package ifneeded sqlite3 99.0 {exit 134}}
+  puts $f [list package ifneeded sqlite3 [package provide sqlite3] {exit 134}]
   close $f
   crash_on_write 1 {SELECT 1}
 } {1 {child process exited abnormally}}
+
+# The marker alone must not trigger a retry either.
+do_test writecrash-status {
+  set ::env(PAS_TCL_PKG_DIR) [file join [pwd] {other package}]
+  file mkdir $::env(PAS_TCL_PKG_DIR)
+  set f [open [file join $::env(PAS_TCL_PKG_DIR) pkgIndex.tcl] {WRONLY CREAT EXCL}]
+  puts $f [list package ifneeded sqlite3 [package provide sqlite3] {
+    puts stderr "writecrash: simulated crash in xWrite"
+    exit 1
+  }]
+  close $f
+  crash_on_write 1 {SELECT 1}
+} {1 {writecrash: simulated crash in xWrite}}
 finish_test

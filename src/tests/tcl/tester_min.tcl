@@ -1047,7 +1047,9 @@ proc crash_on_write {args} {
   # A bare tclsh needs the same SQLite package as the parent, including
   # an explicitly loaded --build profile. Honour crashsql's override.
   if {[info exists ::env(PAS_TCL_PKG_DIR)]} {
-    puts $f [list lappend ::auto_path $::env(PAS_TCL_PKG_DIR)]
+    # TclTestDriver puts bin/ on TCLLIBPATH. Search the override first
+    # when both directories advertise the same sqlite3 version.
+    puts $f {set ::auto_path [linsert $::auto_path 0 $::env(PAS_TCL_PKG_DIR)]}
   } else {
     foreach pkg [info loaded {}] {
       lassign $pkg path name
