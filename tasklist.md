@@ -1398,6 +1398,7 @@ capped at 1000).  Optional enhancements on top of that baseline:
   positions the cursor with `ESC[<n>A` / `ESC[<n>B`.
 - [ ] **10.3.d** Reverse-incremental search (Ctrl-R) over the in-memory
   history, matching readline's `(reverse-i-search)`'pat': hit` UX.
+- [X] **10.3.e** Preserve queued lines across TTY prompts during multiline paste (shell.c.in:1042–1068).
 
 ---
 

@@ -95,10 +95,12 @@ begin
   Result := (IsAtty(0) <> 0) and (IsAtty(1) <> 0);
 end;
 
+{ The editor switches modes for every line. Preserve unread input on
+  both transitions so the next prompt can consume the rest of a paste. }
 procedure restoreTerminal;
 begin
   if rawModeActive then begin
-    TCSetAttr(0, TCSAFLUSH, origTermios);
+    TCSetAttr(0, TCSANOW, origTermios);
     rawModeActive := False;
   end;
 end;
@@ -122,7 +124,7 @@ begin
   raw.c_iflag := raw.c_iflag and not Cardinal(IXON or ICRNL or BRKINT or INPCK or ISTRIP);
   raw.c_cc[VMIN]  := 1;
   raw.c_cc[VTIME] := 0;
-  if TCSetAttr(0, TCSAFLUSH, raw) <> 0 then Exit;
+  if TCSetAttr(0, TCSANOW, raw) <> 0 then Exit;
   rawModeActive := True;
   Result := True;
 end;
