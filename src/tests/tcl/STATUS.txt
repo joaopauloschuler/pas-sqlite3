@@ -296,7 +296,7 @@ pas-strict	../sqlite3/test/exists.test	-
 pas-strict	../sqlite3/test/existsexpr.test	-
 pas-strict	../sqlite3/test/existsexpr2.test	-
 pas-skip	../sqlite3/test/existsfault.test	9.4.8.f.1
-pas-skip	../sqlite3/test/expr.test	9.4.8.f.1
+pas-strict	../sqlite3/test/expr.test	-
 pas-strict	../sqlite3/test/expr2.test	-
 pas-strict	../sqlite3/test/exprfault.test	-
 pas-strict	../sqlite3/test/exprfault2.test	-

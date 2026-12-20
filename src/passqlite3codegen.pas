@@ -4856,6 +4856,7 @@ function codeCompare(pParse: PParse; pLeft, pRight: PExpr;
   opcode, in1, in2, dest, jumpIfNull, isCommuted: i32): i32; forward;
 function emitScalarFunctionCall(pParse: PParse; pExpr: PExpr;
   target: i32): Boolean; forward;
+function sqlite3ExprImpliesNonNullRow(p: PExpr; iTab: i32; isRJ: i32): i32; forward;
 procedure exprCodeBetween(pParse: PParse; pExpr: PExpr; dest: i32;
   jumpKind: i32; jumpIfNull: i32); forward;
 function exprEvalRhsFirst(pExpr: PExpr): i32; forward;
@@ -5776,6 +5777,20 @@ begin
       Exit;
     end
 {$ifndef SQLITE_UNTESTABLE}
+    else if PtrUInt(pDef^.pUserData) = INLINEFUNC_implies_nonnull_row then
+    begin
+      { expr.c:4651..4663 — the second argument identifies the cursor.
+        Inspect both expressions without evaluating either one. }
+      Assert(n = 2);
+      items := ExprListItems(pFarg);
+      pArg := items[1].pExpr;
+      if pArg^.op = TK_COLUMN then
+        sqlite3VdbeAddOp2(v, OP_Integer,
+          sqlite3ExprImpliesNonNullRow(items[0].pExpr, pArg^.iTable, 1), target)
+      else
+        sqlite3VdbeAddOp2(v, OP_Null, 0, target);
+      Exit(True);
+    end
     else if PtrInt(pDef^.pUserData) = INLINEFUNC_affinity then
     begin
       { expr.c:4666..4681 — inspect the resolved expression without
@@ -62863,7 +62878,7 @@ const
 
 var
 {$ifndef SQLITE_UNTESTABLE}
-  aTestFuncs: array[0..0] of TFuncDef;
+  aTestFuncs: array[0..1] of TFuncDef;
 {$endif}
   aBuiltinFuncs: array[0..88] of TFuncDef;
 
@@ -62880,11 +62895,14 @@ begin
 end;
 begin
 {$ifndef SQLITE_UNTESTABLE}
-  { func.c:3270, sqliteInt.h:2152 — TEST_FUNC. Internal functions are
+  { func.c:3267..3270, sqliteInt.h:2152 — TEST_FUNC. Internal functions are
     hidden by resolveFunctionName unless enabled for this connection. }
-  MakeFD(aTestFuncs[0], 1, FUNC_ENC or SQLITE_FUNC_INLINE or
+  MakeFD(aTestFuncs[0], 2, FUNC_ENC or SQLITE_FUNC_INLINE or
+    SQLITE_FUNC_INTERNAL or SQLITE_FUNC_TEST, @versionFunc, nil, 'implies_nonnull_row');
+  aTestFuncs[0].pUserData := Pointer(PtrUInt(INLINEFUNC_implies_nonnull_row));
+  MakeFD(aTestFuncs[1], 1, FUNC_ENC or SQLITE_FUNC_INLINE or
     SQLITE_FUNC_INTERNAL or SQLITE_FUNC_TEST, @versionFunc, nil, 'affinity');
-  aTestFuncs[0].pUserData := Pointer(PtrInt(INLINEFUNC_affinity));
+  aTestFuncs[1].pUserData := Pointer(PtrInt(INLINEFUNC_affinity));
 {$endif}
   MakeFD(aBuiltinFuncs[0],  1, FUNC_ENC or SQLITE_FUNC_LENGTH,  @lengthFunc,      nil, 'length');
   MakeFD(aBuiltinFuncs[1],  1, FUNC_ENC or SQLITE_FUNC_BYTELEN, @octetLengthFunc, nil, 'octet_length');
