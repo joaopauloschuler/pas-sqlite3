@@ -146,6 +146,7 @@ function sqlite3RenderNumF(r: Double; iRound: i32;
   ============================================================ }
 const
   SQLITE_PRINTF_INTERNAL = $01;
+  SQLITE_PRINT_BUF_SIZE = 70;
 type
   PSqlite3Str = ^TSqlite3Str;
   TSqlite3Str = record
@@ -160,6 +161,7 @@ type
 
 procedure sqlite3StrAccumInit(p: PSqlite3Str; db: Psqlite3db;
   zBase: PAnsiChar; n, mx: i32);
+procedure sqlite3StrAccumSetError(p: PSqlite3Str; err: u8);
 function  sqlite3StrAccumFinish(p: PSqlite3Str): PAnsiChar;
 function  sqlite3_str_new(db: Psqlite3db): PSqlite3Str;
 function  sqlite3_str_finish(p: PSqlite3Str): PAnsiChar;
@@ -181,7 +183,6 @@ uses
   SysUtils;
 
 const
-  SQLITE_PRINT_BUF_SIZE = 70;
   SQLITE_PRINTF_MALLOCED = $04;
 
 function isMallocedStr(p: PSqlite3Str): Boolean; inline;
@@ -191,7 +192,7 @@ end;
 
 { printf.c:129..133. A failed grow discards the entire dynamic string.
   Only internal accumulators notify the active parser. }
-procedure setStrError(p: PSqlite3Str; err: u8);
+procedure sqlite3StrAccumSetError(p: PSqlite3Str; err: u8);
 begin
   Assert((err = SQLITE_NOMEM) or (err = SQLITE_TOOBIG));
   p^.accError := err;
@@ -228,7 +229,7 @@ begin
         Move(p^.zText^, zText^, p^.nChar + 1);
         p^.printfFlags := p^.printfFlags or SQLITE_PRINTF_MALLOCED;
       end else
-        setStrError(p, SQLITE_NOMEM);
+        sqlite3StrAccumSetError(p, SQLITE_NOMEM);
       p^.zText := zText;
     end;
   end;
@@ -958,8 +959,14 @@ var
   procedure Put(c: AnsiChar); inline;
   begin buf := buf + c; end;
   procedure PutN(c: AnsiChar; k: i32); inline;
-  var i: i32;
-  begin for i := 1 to k do buf := buf + c; end;
+  var n: SizeInt;
+  begin
+    { printf.c:654..683 fills each run of zeroes in one pass. }
+    if k <= 0 then Exit;
+    n := Length(buf);
+    SetLength(buf, n + k);
+    FillChar(buf[n + 1], k, c);
+  end;
   procedure PutS(z: PAnsiChar; m: i32); inline;
   var i: i32;
   begin for i := 0 to m - 1 do buf := buf + z[i]; end;
@@ -1748,7 +1755,7 @@ var
 begin
   if p^.accError <> 0 then begin Result := 0; Exit; end;
   if p^.mxAlloc = 0 then begin
-    setStrError(p, SQLITE_TOOBIG);
+    sqlite3StrAccumSetError(p, SQLITE_TOOBIG);
     if p^.nAlloc > p^.nChar then
       Result := i32(p^.nAlloc - p^.nChar - 1)
     else
@@ -1762,13 +1769,13 @@ begin
   { printf.c:1103 — if the required size exceeds the cap, this is a hard
     SQLITE_TOOBIG (reset + error + return 0); C does NOT clamp-and-truncate. }
   if szNew > u64(p^.mxAlloc) then begin
-    setStrError(p, SQLITE_TOOBIG);
+    sqlite3StrAccumSetError(p, SQLITE_TOOBIG);
     Result := 0; Exit;
   end;
   if isMallocedStr(p) then zOld := p^.zText else zOld := nil;
   zNew := sqlite3DbRealloc(p^.db, zOld, szNew);
   if zNew = nil then begin
-    setStrError(p, SQLITE_NOMEM);
+    sqlite3StrAccumSetError(p, SQLITE_NOMEM);
     Result := 0; Exit;
   end;
   if (zOld = nil) and (p^.nChar <> 0) then
@@ -1805,12 +1812,14 @@ end;
 
 procedure sqlite3_str_append(p: PSqlite3Str; z: PAnsiChar; N: i32);
 begin
-  if (p = nil) or (N <= 0) or (z = nil) then Exit;
+  { printf.c:1152..1179. Even a zero-length first append allocates the
+    terminator, distinguishing an empty field from no output at all. }
+  if (p = nil) or (N < 0) or ((N > 0) and (z = nil)) then Exit;
   if u64(p^.nChar) + u64(N) >= u64(p^.nAlloc) then begin
     N := strAccumEnlarge(p, N);
     if N <= 0 then Exit;
   end;
-  Move(z^, p^.zText[p^.nChar], N);
+  if N > 0 then Move(z^, p^.zText[p^.nChar], N);
   p^.nChar := p^.nChar + u32(N);
 end;
 

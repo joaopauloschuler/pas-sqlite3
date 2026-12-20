@@ -290,6 +290,9 @@ Windows-only entry points (`sqlite3_win32_*`) and pure typedefs are excluded.
     `INSERT INTO k VALUES(1)` succeeds with the linked C library's default
     lookaside. With lookaside disabled, C reports SQLITE_TOOBIG, as do
     the C testfixture and Pascal (build.c:5480, printf.c:1084–1129).
+    At length limit 200, Pascal and C without lookaside return NULL for
+    `printf('%200X',100)` and `printf('%201X',100)`. With lookaside the C
+    fixture returns 200 bytes for the first and SQLITE_TOOBIG for the second.
 
 ---
 
@@ -1080,9 +1083,7 @@ regressions without human triage.
 - [X] **9.4.divbug.98** `recover` and `avfs` use `bin/passqlite3` via `TESTFIXTURE_HOME`. `sqldiff1` needs `sqldiff`.
 - [X] **9.4.divbug.99** `soak -timeout 1` passes (300 s cap). `sqlthread` is unported. `fuzz` times out (9.4.divbug.94).
 - [X] **9.4.divbug.100** WAL recovery passes under the `walcrash` (1,200 s) and `walcrash3` (7,200 s) watchdogs.
-- [ ] **9.4.divbug.101** Isolate the 600 s Pascal timeout in `fts3corrupt6.test` case 3.0
-  (large `printf` inputs, altered segment directory and `merge=6,8`).
-  The default C fixture skips it. SQLite 3.53.0 with FTS3/4 passes all seven checks in 6.5 s.
+- [~] **9.4.divbug.101** `fts3corrupt6.test` passes 7/7 after `printf` precision fixes. Strict promotion pending.
 
 ---
 

@@ -21,7 +21,7 @@ uses
 var
   diverged: i32 = 0;
 
-procedure PasRun1(const sql: AnsiString; out prepRc, stepRc: i32;
+procedure PasRun1(const sql: AnsiString; limit: i32; out prepRc, stepRc: i32;
                   out asText: AnsiString);
 var
   db: PTsqlite3;
@@ -35,6 +35,7 @@ begin
   pStmt := nil;
   prepRc := sqlite3_prepare_v2(db, PAnsiChar(sql), -1, @pStmt, nil);
   if pStmt <> nil then begin
+    if limit > 0 then sqlite3_limit(db, SQLITE_LIMIT_LENGTH, limit);
     rcs := sqlite3_step(pStmt);
     stepRc := rcs;
     if rcs = SQLITE_ROW then begin
@@ -46,7 +47,7 @@ begin
   sqlite3_close(db);
 end;
 
-procedure CRun1(const sql: AnsiString; out prepRc, stepRc: i32;
+procedure CRun1(const sql: AnsiString; limit: i32; out prepRc, stepRc: i32;
                 out asText: AnsiString);
 var
   db: Pcsq_db;
@@ -61,6 +62,7 @@ begin
   pStmt := nil; pTail := nil;
   prepRc := csq_prepare_v2(db, PAnsiChar(sql), -1, pStmt, pTail);
   if pStmt <> nil then begin
+    if limit > 0 then csq_limit(db, SQLITE_LIMIT_LENGTH, limit);
     rcs := csq_step(pStmt);
     stepRc := rcs;
     if rcs = SQLITE_ROW then begin
@@ -72,13 +74,13 @@ begin
   csq_close(db);
 end;
 
-procedure Probe(const lbl, sql: AnsiString);
+procedure Probe(const lbl, sql: AnsiString; limit: i32 = 0);
 var
   pPrep, pStep, cPrep, cStep: i32;
   pTxt, cTxt: AnsiString;
 begin
-  PasRun1(sql, pPrep, pStep, pTxt);
-  CRun1  (sql, cPrep, cStep, cTxt);
+  PasRun1(sql, limit, pPrep, pStep, pTxt);
+  CRun1  (sql, limit, cPrep, cStep, cTxt);
   if (pPrep = cPrep) and (pStep = cStep) and (pTxt = cTxt) then
     WriteLn('PASS    ', lbl, ' -> [', cTxt, ']')
   else
@@ -110,6 +112,20 @@ begin
   Probe('octal',         'SELECT printf(''%o'', 8)');
   Probe('octal #',       'SELECT printf(''%#o'', 8)');
   Probe('unsigned',      'SELECT printf(''%u'', -1)');
+
+  // fts3corrupt6.test 3.0 uses these missing numeric arguments.
+  Probe('large radix', 'SELECT length(printf(''%8.1280000X''))');
+  Probe('large mixed fields', 'SELECT length(printf(''%1280000.1280000X'
+        + '%#1280000.1280000E%8.1280000X''))');
+  // printf.c:334..337,466..526. Precision pads before the radix prefix.
+  Probe('radix negative precision', 'SELECT format(''%#.*x|%#.*X|%#.*o|%#.*p'','
+        + '-5,171,-5,171,-5,171,-5,171)');
+  Probe('radix width and prefix', 'SELECT printf(''[%#08.4X][%-#8.4x][%#.6o]'',171,171,0)');
+  Probe('radix temp fits', 'SELECT length(printf(''%.118X'',1))', 128);
+  Probe('radix temp too big', 'SELECT typeof(printf(''%.119X'',1))', 128);
+  Probe('radix result too big', 'SELECT typeof(printf(''%.80x%.80X'',1,2))', 128);
+  Probe('empty field', 'SELECT typeof(printf(''%.0s'', ''abc''))');
+  Probe('empty format', 'SELECT typeof(printf(''''))');
 
   // --- char ---
   Probe('char A',        'SELECT printf(''%c'', 65)');

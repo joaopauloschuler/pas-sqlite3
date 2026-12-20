@@ -62819,21 +62819,13 @@ begin
     sqlite3_result_text(pCtx, sqlite3_str_value(@p^.str), p^.str.nChar, SQLITE_TRANSIENT);
 end;
 
-{ Phase 6.9-bis 11g.2.f sub-progress 34 — printf() / format() SQL function.
-  Minimal port of func.c:printfFunc (line 311).  Handles the standard C
-  format specifiers used in the corpus (%d, %i, %u, %s, %f, %g, %e, %c)
-  plus SQLite's %q (single-quote escape) extension.  Variadic: arity = -1.
-  arg[0] = format string; arg[1..argc-1] = substitution values.
-
-  Implementation strategy: build the result as a Pascal AnsiString, then
-  copy to sqlite3_malloc buffer for the result.  For each %X specifier,
-  convert the argv value to a string using IntToStr / FloatToStr / Hex,
-  skipping the unported StrAccum / PrintfArguments machinery.  A full
-  port can replace this stub once StrAccum lands. }
+{ func.c:311..332 — printf() / format() SQL function. Keep all fields in
+  the same StrAccum so every growth uses the connection's length limit. }
 procedure printfFunc(pCtx: Psqlite3_context; argc: i32; argv: PPMem); cdecl;
 var
+  db:      PTsqlite3;
   zFmt:    PAnsiChar;
-  result_: AnsiString;   { accumulated result }
+  str:     TSqlite3Str;
   argIdx:  i32;          { next argv index to consume (starts at 1) }
   p:       PAnsiChar;    { cursor into format string }
   pVal:    PMem;
@@ -62844,7 +62836,6 @@ var
   s:       AnsiString;
   body:    AnsiString;
   i:       i32;
-  zOut:    PAnsiChar;
   nOut:    i32;
   metaWidth, metaPrec: i32;
   metaHaveWidth, metaHavePrec: Boolean;
@@ -62860,9 +62851,6 @@ var
   function SkipFmtMeta: AnsiChar;
   var pStarVal: PMem;
   begin
-    metaFlags := '';
-    metaWidth := 0; metaPrec := 0;
-    metaHaveWidth := False; metaHavePrec := False;
     { flags — include SQLite '!' alt-form-2 and ',' (printf.c et_FLAG table) }
     while p^ in ['-', '+', ' ', '0', '#', '!', ','] do begin
       metaFlags := metaFlags + p^; Inc(p);
@@ -62877,7 +62865,8 @@ var
       end;
       if metaWidth < 0 then begin
         metaFlags := metaFlags + '-';
-        metaWidth := -metaWidth;
+        if metaWidth = Low(i32) then metaWidth := 0
+        else metaWidth := -metaWidth;
       end;
     end else if p^ in ['0'..'9'] then begin
       metaHaveWidth := True;
@@ -62895,7 +62884,12 @@ var
           pStarVal := (argv + argIdx)^; Inc(argIdx);
           metaPrec := sqlite3_value_int(Psqlite3_value(pStarVal));
         end;
-        if metaPrec < 0 then begin metaHavePrec := False; metaPrec := 0; end;
+        { printf.c:334..337. Negative '*' precision uses the magnitude,
+          except INT_MIN which means precision was omitted. }
+        if metaPrec = Low(i32) then begin
+          metaHavePrec := False;
+          metaPrec := 0;
+        end else if metaPrec < 0 then metaPrec := -metaPrec;
       end else
         while p^ in ['0'..'9'] do begin
           metaPrec := metaPrec * 10 + (Ord(p^) - Ord('0')); Inc(p);
@@ -62909,19 +62903,19 @@ var
     Result := p^;
   end;
 
-  { Delegate %f / %e / %E / %g / %G to the canonical sqlite3FormatStr engine
+  { Delegate %f / %e / %E / %g / %G to the canonical sqlite3_str_appendf engine
     (passqlite3printf), which uses sqlite3FpDecode / sqlite3Fp2Convert10 for
     correct binary->decimal halfway rounding (matches printf.c byte-for-byte).
     Avoids FPC's FloatToStrF, which rounds binary halfway values the wrong
     direction (bug 10.1.bug.7). }
-  function FmtFloat(spec: AnsiChar; v: Double): AnsiString;
+  procedure AppFloat(spec: AnsiChar; v: Double);
   var fmt: AnsiString;
   begin
     fmt := '%' + metaFlags;
     if metaHaveWidth then fmt := fmt + IntToStr(metaWidth);
     if metaHavePrec  then fmt := fmt + '.' + IntToStr(metaPrec);
     fmt := fmt + spec;
-    Result := sqlite3FormatStr(PAnsiChar(fmt), [v]);
+    sqlite3_str_appendf(@str, PAnsiChar(fmt), [v]);
   end;
 
   { Apply width / flag padding to an integer-shaped digit string.
@@ -62985,9 +62979,8 @@ var
     Result := ApplyIntWidth(digits, sign);
   end;
 
-  { Append s to result_ }
   procedure App(const as_: AnsiString); inline;
-  begin result_ := result_ + as_; end;
+  begin sqlite3_str_append(@str, PAnsiChar(as_), Length(as_)); end;
 
   { Format u64 as hex (lower or upper) }
   function HexStr(v: u64; upper: Boolean): AnsiString;
@@ -63041,26 +63034,21 @@ var
     Result := Copy(src, 1, ii - 1);
   end;
 
-  { Apply width padding to an already-escaped body for the %q/%Q/%w ops,
-    mirroring printf.c adjust_width_for_utf8 (839..845) + final pad
-    (1022..1029).  With '!' the width counts characters, so extra UTF-8
-    continuation bytes are added back to the pad budget. }
-  procedure AppEscWidth(const body: AnsiString);
+  { printf.c:838..845,1022..1029. Count UTF-8 characters for %c and
+    !-escaped text. Radix fields have only ASCII digits and prefixes. }
+  procedure AppWidth(const body: AnsiString);
   var w, ii: i32;
   begin
-    if (not metaHaveWidth) or (metaWidth <= 0) then begin
-      result_ := result_ + body; Exit;
-    end;
     w := metaWidth;
-    if Pos('!', metaFlags) > 0 then
+    if (w > 0) and ((c = 'c') or (Pos('!', metaFlags) > 0)) then
       for ii := 1 to Length(body) do
         if (Byte(body[ii]) and $C0) = $80 then Inc(w);
     w := w - Length(body);
-    if w <= 0 then begin result_ := result_ + body; Exit; end;
-    if Pos('-', metaFlags) > 0 then
-      result_ := result_ + body + StringOfChar(' ', w)
-    else
-      result_ := result_ + StringOfChar(' ', w) + body;
+    if (w > 0) and (Pos('-', metaFlags) = 0) then
+      sqlite3_str_appendchar(@str, w, ' ');
+    App(body);
+    if (w > 0) and (Pos('-', metaFlags) > 0) then
+      sqlite3_str_appendchar(@str, w, ' ');
   end;
 
 begin
@@ -63068,29 +63056,34 @@ begin
   zFmt := sqlite3_value_text(Psqlite3_value((argv + 0)^));
   if zFmt = nil then begin sqlite3_result_null(pCtx); Exit; end;
 
-  result_ := '';
+  db := sqlite3_context_db_handle(pCtx);
+  sqlite3StrAccumInit(@str, db, nil, 0, db^.aLimit[SQLITE_LIMIT_LENGTH]);
   argIdx  := 1;
   p       := zFmt;
 
-  while p^ <> #0 do begin
-    c := p^;
-    if c <> '%' then begin
-      result_ := result_ + c;
-      Inc(p);
+  while (p^ <> #0) and (str.accError = 0) do begin
+    if p^ <> '%' then begin
+      { printf.c:242..253. Append the whole literal in a single call. }
+      zStr := p;
+      repeat Inc(p) until (p^ = #0) or (p^ = '%');
+      sqlite3_str_append(@str, zStr, p - zStr);
       Continue;
     end;
     Inc(p); { skip '%' }
     if p^ = #0 then begin
       { printf.c:255..258 — '%' at end of string emits a literal '%'. }
-      result_ := result_ + '%';
+      sqlite3_str_appendchar(@str, 1, '%');
       Break;
     end;
     if p^ = '%' then begin
-      result_ := result_ + '%';
+      sqlite3_str_appendchar(@str, 1, '%');
       Inc(p);
       Continue;
     end;
     { Skip optional width / precision / flags, then read the specifier. }
+    metaFlags := '';
+    metaWidth := 0; metaPrec := 0;
+    metaHaveWidth := False; metaHavePrec := False;
     c := SkipFmtMeta;
     { consume the current arg if any.  printf.c etSIZE (%n) is silently
       ignored and consumes NO argument (printf.c:740..745, bArgList branch),
@@ -63114,54 +63107,48 @@ begin
         if Pos(',', metaFlags) > 0 then s := InsertThousandSep(s);
         App(ApplyIntWidth(s, #0));
       end;
-      'x': begin
+      'x', 'X', 'o', 'p': begin
+        { printf.c:413..526. SQL radix conversions take a full-width
+          integer. Precision pads the digits before the alternate prefix
+          and space padding. A zero flag raises precision to the width. }
         Inc(p);
         if pVal <> nil then v64 := sqlite3_value_int64(Psqlite3_value(pVal))
         else v64 := 0;
-        s := HexStr(u64(v64), False);
-        if (Pos('#', metaFlags) > 0) and (v64 <> 0) then s := '0x' + s;
-        App(ApplyIntWidth(s, #0));
-      end;
-      'X': begin
-        Inc(p);
-        if pVal <> nil then v64 := sqlite3_value_int64(Psqlite3_value(pVal))
-        else v64 := 0;
-        s := HexStr(u64(v64), True);
-        if (Pos('#', metaFlags) > 0) and (v64 <> 0) then s := '0X' + s;
-        App(ApplyIntWidth(s, #0));
-      end;
-      'p': begin
-        { %p — etPOINTER (printf.c fmtinfo[20]: base 16, charset 0 = the
-          UPPERCASE digit set, prefix only added under '#').  Under bArgList
-          the value comes from getIntArg, so %p is exactly an alias for %X
-          (R-56064-04001). }
-        Inc(p);
-        if pVal <> nil then v64 := sqlite3_value_int64(Psqlite3_value(pVal))
-        else v64 := 0;
-        s := HexStr(u64(v64), True);
-        if (Pos('#', metaFlags) > 0) and (v64 <> 0) then s := '0x' + s;
-        App(ApplyIntWidth(s, #0));
+        if (Pos('0', metaFlags) > 0) and (metaPrec < metaWidth) then
+          metaPrec := metaWidth;
+        { printfTempBuf (printf.c:154..171,469..479) checks the temporary
+          allocation against the SQL length limit before zero filling. }
+        if (metaPrec >= SQLITE_PRINT_BUF_SIZE - 10 - SQLITE_PRINT_BUF_SIZE div 3)
+           and (i64(metaPrec) + 10 > str.nAlloc)
+           and (i64(metaPrec) + 10 > str.mxAlloc) then begin
+          sqlite3StrAccumSetError(@str, SQLITE_TOOBIG);
+          Break;
+        end;
+        if c = 'o' then s := OctStr(u64(v64))
+        else s := HexStr(u64(v64), c <> 'x');
+        if metaPrec > Length(s) then
+          s := StringOfChar('0', metaPrec - Length(s)) + s;
+        if (Pos('#', metaFlags) > 0) and (v64 <> 0) then
+          case c of
+            'o': s := '0' + s;
+            'X': s := '0X' + s;
+          else
+            s := '0x' + s;
+          end;
+        AppWidth(s);
       end;
       'n': begin
         { %n — etSIZE.  printf.c:740..745: under bArgList it stores nothing,
           emits nothing, and (handled above) consumes no argument.  Silently
           ignored (R-02347-27622).  pVal was deliberately left nil. }
         Inc(p);
-      end;
-      'o': begin
-        Inc(p);
-        if pVal <> nil then v64 := sqlite3_value_int64(Psqlite3_value(pVal))
-        else v64 := 0;
-        s := OctStr(u64(v64));
-        if (Pos('#', metaFlags) > 0) and ((Length(s) = 0) or (s[1] <> '0')) then
-          s := '0' + s;
-        App(ApplyIntWidth(s, #0));
+        App('');
       end;
       'f', 'e', 'E', 'g', 'G': begin
         Inc(p);
         if pVal <> nil then vDbl := sqlite3_value_double(Psqlite3_value(pVal))
         else vDbl := 0;
-        App(FmtFloat(c, vDbl));
+        AppFloat(c, vDbl);
       end;
       's', 'z': begin
         { %s — honour width / precision per printf.c et_STRING.  %z
@@ -63212,7 +63199,7 @@ begin
             end;
           end;
           App(s);
-        end;
+        end else AppWidth('');
       end;
       'c': begin
         { %c — first UTF-8 character of textified arg per printf.c:751..793
@@ -63240,43 +63227,23 @@ begin
             end;
           end;
         end;
+        if s = '' then s := #0; { printf.c:752..764 }
         { metaWidth_eff: working width that the repeat-count path consumes
           (printf.c:771 `width -= precision-1`). }
         if metaHavePrec and (metaPrec > 1) and (Length(s) > 0) then begin
           { Repeat path (printf.c:769..790). }
           metaWidth := metaWidth - (metaPrec - 1);
           if (metaWidth > 1) and (Pos('-', metaFlags) = 0) then begin
-            result_ := result_ + StringOfChar(' ', metaWidth - 1);
+            sqlite3_str_appendchar(@str, metaWidth - 1, ' ');
             metaWidth := 0;
           end;
-          { Emit metaPrec copies of the char. }
-          for i := 1 to metaPrec do result_ := result_ + s;
-        end else
-          result_ := result_ + s;
-        { adjust_width_for_utf8 (printf.c:839..845): the '!' behaviour is
-          always on for %c, so add the UTF-8 continuation bytes back into
-          width so it counts characters. }
-        if metaHaveWidth and (metaWidth > 0) then begin
-          for i := 1 to Length(s) do
-            if (Byte(s[i]) and $C0) = $80 then Inc(metaWidth);
-        end;
-        { Final width pad (printf.c:1022..1029): width -= length(=bytes of
-          this char's single emission, i.e. Length(s)). }
-        if metaHaveWidth then begin
-          metaWidth := metaWidth - Length(s);
-          if metaWidth > 0 then begin
-            if Pos('-', metaFlags) > 0 then
-              result_ := result_ + StringOfChar(' ', metaWidth)
-            else begin
-              { Right-justify: the spaces must precede the just-emitted char.
-                Re-splice: trim the char(s) we just appended and re-add with
-                leading pad.  Length(s) bytes were appended last. }
-              i := Length(result_) - Length(s);
-              s := StringOfChar(' ', metaWidth);
-              Insert(s, result_, i + 1);
-            end;
+          { The final copy receives the remaining width adjustment. }
+          for i := 1 to metaPrec - 1 do begin
+            App(s);
+            if str.accError <> 0 then Break;
           end;
         end;
+        AppWidth(s);
       end;
       'q': begin
         { %q — double internal single-quotes; do NOT add outer quotes.
@@ -63285,7 +63252,7 @@ begin
         Inc(p);
         if pVal <> nil then begin
           if sqlite3_value_type(Psqlite3_value(pVal)) = SQLITE_NULL then
-            AppEscWidth('(NULL)')
+            AppWidth('(NULL)')
           else begin
             zStr := sqlite3_value_text(Psqlite3_value(pVal));
             if zStr = nil then zStr := '';
@@ -63295,9 +63262,9 @@ begin
               if s[i] = '''' then body := body + '''';
               body := body + s[i];
             end;
-            AppEscWidth(body);
+            AppWidth(body);
           end;
-        end;
+        end else AppWidth('(NULL)');
       end;
       'w': begin
         { %w — escape internal `"` characters by doubling them; no outer quotes.
@@ -63305,7 +63272,7 @@ begin
         Inc(p);
         if pVal <> nil then begin
           if sqlite3_value_type(Psqlite3_value(pVal)) = SQLITE_NULL then
-            AppEscWidth('(NULL)')
+            AppWidth('(NULL)')
           else begin
             zStr := sqlite3_value_text(Psqlite3_value(pVal));
             if zStr = nil then zStr := '';
@@ -63315,9 +63282,9 @@ begin
               if s[i] = '"' then body := body + '"';
               body := body + s[i];
             end;
-            AppEscWidth(body);
+            AppWidth(body);
           end;
-        end;
+        end else AppWidth('(NULL)');
       end;
       'Q': begin
         { %Q — wrap in single-quotes, doubling internal '.
@@ -63325,7 +63292,7 @@ begin
         Inc(p);
         if pVal <> nil then begin
           if sqlite3_value_type(Psqlite3_value(pVal)) = SQLITE_NULL then
-            AppEscWidth('NULL')
+            AppWidth('NULL')
           else begin
             zStr := sqlite3_value_text(Psqlite3_value(pVal));
             if zStr = nil then zStr := '';
@@ -63336,9 +63303,9 @@ begin
               body := body + s[i];
             end;
             body := body + '''';
-            AppEscWidth(body);
+            AppWidth(body);
           end;
-        end;
+        end else AppWidth('NULL');
       end;
     else
       { Unknown specifier — printf.c:1009..1012 (default xtype==etINVALID)
@@ -63348,12 +63315,8 @@ begin
     end;
   end;
 
-  nOut := Length(result_);
-  zOut := sqlite3_malloc(nOut + 1);
-  if zOut = nil then begin sqlite3_result_error_nomem(pCtx); Exit; end;
-  if nOut > 0 then Move(result_[1], zOut^, nOut);
-  (zOut + nOut)^ := #0;
-  sqlite3_result_text(pCtx, zOut, nOut, SQLITE_DYNAMIC);
+  nOut := str.nChar;
+  sqlite3_result_text(pCtx, sqlite3StrAccumFinish(@str), nOut, SQLITE_DYNAMIC);
 end;
 
 { Phase 6.9-bis 11g.2.f sub-progress 39 — instrFunc.
