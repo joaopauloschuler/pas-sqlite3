@@ -701,7 +701,7 @@ regressions without human triage.
     - [ ] **9.4.8.g.1** **stat4** — opt in with `STAT4=1` in build.sh (10.1.42.b.7). The planner sets SQLITE_BLDF2_2NDPASS when STAT4 revises an equality estimate. sqlite3WhereBegin still needs to rebuild the candidate loops in that case (where.c:3518–3524,7083–7102). Build a `-DSQLITE_ENABLE_STAT4` oracle, flip `stat4=1`, sweep analyze3/5/6/8/D/E/F/G, skipscan5/6, tkt-cbd054fa6b (11 currently-empty files).
     - [ ] **9.4.8.g.2** **icu** — ported (6.40.2 DONE) but `icu=0` / `icu_collations=0` because the oracle lacks libicu.  Build an `-DSQLITE_ENABLE_ICU` oracle linked against libicu, flip the flags, sweep icu.test (449 subtests) + fts3expr4.test (881).
     - [ ] **9.4.8.g.3** Verify the preupdate hook and snapshot API against matching C fixtures.
-      - [X] **9.4.8.g.3.a** `PREUPDATE=1` passes 171 checks in hook, hook2, bind2, incrblob4 and local preupdate.
+      - [X] **9.4.8.g.3.a** `PREUPDATE=1` passes 173 checks in hook, hook2, bind2, incrblob4 and local preupdate.
       - [ ] **9.4.8.g.3.b** Build with SQLITE_ENABLE_SNAPSHOT, enable Tcl support (6.40.7) and run six snapshot*.test files.
 
 #### 9.4 — Missing routines still to port (engine + harness gaps)

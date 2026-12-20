@@ -46144,7 +46144,9 @@ begin
       else onError := OE_Update;
     end;
 
-    { WITHOUT ROWID + REPLACE + only PK + no triggers/FK ⇒ can skip. }
+{$IFNDEF SQLITE_ENABLE_PREUPDATE_HOOK}
+    { insert.c:2497..2509. Replacing a WITHOUT ROWID primary key can
+      skip the explicit delete only when no preupdate hook can see it. }
     if (ix = 0) and (pIdx^.pNext = nil)
        and (pPk = pIdx)
        and (onError = OE_Replace)
@@ -46158,6 +46160,7 @@ begin
       sqlite3VdbeResolveLabel(v, addrUniqueOk);
       goto LContinueIdx;
     end;
+{$ENDIF}
 
     sqlite3VdbeVerifyAbortable(v, onError);
     addrConflictCk :=
