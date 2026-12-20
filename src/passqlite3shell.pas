@@ -3814,33 +3814,6 @@ procedure displayScanstats(p: PShellState; pStmt: Pointer); forward;
 procedure shellBeginTimer(p: PShellState); forward;
 procedure shellEndTimer(p: PShellState); forward;
 
-{ Format the error prefix exactly as upstream's runOneSqlLine
-  (shell.c.in:35797..35810).  zErrorType is "Error" / "Parse error" /
-  "Runtime error"; zSrc is the current input source name (e.g.
-  "<stdin>" / "cmdline" / a filename).  Interactive stdin emits just
-  "<type>:"; everything else gets a "near line N" / "in N command line
-  argument" / "near line N of FILE" qualifier. }
-{ Mirrors `%r` in sqlite3_snprintf — the upstream ordinal-suffix
-  formatter used by save_err_msg.  1->1st, 2->2nd, 3->3rd, 4..20->th,
-  21->st, 22->nd, 23->rd, 24..30->th, ... }
-function ordinalSuffix(n: i64): AnsiString;
-var t: i64;
-begin
-  if n < 0 then n := -n;
-  t := n mod 100;
-  if (t >= 11) and (t <= 13) then begin
-    Result := IntToStr(n) + 'th';
-    Exit;
-  end;
-  case n mod 10 of
-    1: Result := IntToStr(n) + 'st';
-    2: Result := IntToStr(n) + 'nd';
-    3: Result := IntToStr(n) + 'rd';
-  else
-    Result := IntToStr(n) + 'th';
-  end;
-end;
-
 { shell_error_context — shell.c.in:2603..2635.  Returns a two-line
   ASCII context block pointing at the offending token in zSql, using
   sqlite3_error_offset(db) as the byte offset.  Returns '' if no
@@ -3894,21 +3867,26 @@ begin
   end;
 end;
 
+{ runOneSqlLine (shell.c.in:12319..12349) bounds the complete prefix
+  to 99 bytes, then prints the error text separately. }
 function shellErrPrefix(const zErrorType, zSrc: AnsiString;
                         lineno: i64): AnsiString;
+var
+  zPrefix: array[0..99] of AnsiChar;
 begin
   if (zSrc <> '') or (stdin_is_interactive = 0) then begin
     if zSrc = 'cmdline' then
-      Result := Format('%s in %s command line argument:',
-                       [string(zErrorType), string(ordinalSuffix(lineno))])
+      sqlite3PfSnprintf(SizeOf(zPrefix), @zPrefix[0],
+        '%s in %r command line argument:', [zErrorType, lineno])
     else if zSrc = '<stdin>' then
-      Result := Format('%s near line %d:',
-                       [string(zErrorType), Int64(lineno)])
+      sqlite3PfSnprintf(SizeOf(zPrefix), @zPrefix[0],
+        '%s near line %d:', [zErrorType, lineno])
     else
-      Result := Format('%s near line %d of %s:',
-                       [string(zErrorType), Int64(lineno), string(zSrc)]);
+      sqlite3PfSnprintf(SizeOf(zPrefix), @zPrefix[0],
+        '%s near line %d of %s:', [zErrorType, lineno, zSrc]);
   end else
-    Result := Format('%s:', [string(zErrorType)]);
+    sqlite3PfSnprintf(SizeOf(zPrefix), @zPrefix[0], '%s:', [zErrorType]);
+  Result := StrPas(@zPrefix[0]);
 end;
 
 { bindPreparedStmt — shell.c.in:2993..3075 bind_prepared_stmt.

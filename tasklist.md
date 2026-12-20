@@ -1131,6 +1131,7 @@ partial landings cannot silently no-op.
 - [X] **10.1.3** main + process_command_line two-pass arg parser
 - [X] **10.1.4** Line reader
 - [X] **10.1.5** Exit-code mapping + interrupt_handler + SIGINT wiring
+  - [ ] **10.1.5.a** `-noinit :memory: "SELECT * FROM missing;"` exits 0 in Pascal, 1 in C (shell.c.in:13553).
 - [X] **10.1.6** do_meta_command dispatcher skeleton
 - [X] **10.1a.G** Gate `src/tests/TestShellRepl.pas` 8/8 PASS
 
@@ -1170,6 +1171,7 @@ partial landings cannot silently no-op.
 - [X] **10.1d** Subcommands 10.1.22..10.1.27 landed
   - [X] **10.1d.1** `.read`
   - [X] **10.1d.1.a** `.read FILE` propagates errors, honors `.bail` and restores input (shell.c.in:10454–10488).
+  - [X] **10.1d.1.b** `.read` limits SQL error prefixes to 99 bytes (shell.c.in:12319–12349).
   - [X] **10.1d.2** `.dump`
   - [X] **10.1d.3** `.import`
   - [X] **10.1d.4** `.output` / `.once`

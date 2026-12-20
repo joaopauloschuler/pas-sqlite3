@@ -200,7 +200,7 @@ end;
 
 var
   csvPath, asciiPath, sqlPath, outerPath, outPath, oncePath, savePath, zipPath,
-  desPath, hexInput, script: AnsiString;
+  desPath, hexInput, script, longName: AnsiString;
   haveZip: Boolean;
 
 begin
@@ -319,6 +319,17 @@ begin
   DiffIO('read-nested', '-noinit :memory:', script, '', '');
   DiffIO('read-bail', '-noinit -interactive :memory: ".bail on" ".read ' +
          outerPath + '" "SELECT 44;"', '', '', '');
+  { shell.c.in:12319..12350. With a 77-byte filename the CHECK error
+    prefix fits exactly. The parse prefix and both absolute paths overflow. }
+  longName := StringOfChar('x', 73) + '.sql';
+  ShellWriteFileBytes(workDir + '/' + longName,
+    'CREATE TABLE sales(qty CHECK(qty > 0));'#10 +
+    'INSERT INTO sales VALUES(0);'#10 +
+    'SELECT * FROM missing;'#10);
+  script := '.cd "' + workDir + '"'#10 + '.read ' + longName + #10;
+  DiffIO('read-long-relative', '-noinit :memory:', script, '', '');
+  script := '.read "' + ExpandFileName(workDir + '/' + longName) + '"'#10;
+  DiffIO('read-long-absolute', '-noinit :memory:', script, '', '');
   DiffIO('read-usage', '-noinit :memory:', '.read'#10, '', '');
   DiffIO('read-missing', '-noinit :memory:', '.read ' + sqlPath + '.missing'#10, '', '');
   DiffIO('read-directory', '-noinit :memory:', '.read .'#10 + 'SELECT 1;'#10, '', '');
