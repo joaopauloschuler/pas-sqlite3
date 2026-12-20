@@ -361,6 +361,23 @@ begin
     badProbability, 7);
   CheckError('SELECT likelihood((SELECT * FROM (SELECT missing FROM q) LIMIT 1),invalid)',
     badProbability, 7);
+  { 9.4.8.f.1.i. Direct C prepare probes (select.c:6369..6382,
+    resolve.c:1882..1953). Expand every source before resolving LIMIT,
+    then resolve the FROM bodies before the result list. }
+  CheckError('SELECT likelihood((SELECT * FROM (SELECT z) LIMIT y),0.5)',
+    'no such column: y', 50);
+  CheckError('SELECT * FROM (SELECT missing FROM q) LIMIT 1 OFFSET wrong',
+    'no such column: wrong', 53);
+  CheckError('SELECT * FROM (SELECT missing FROM q) WHERE (SELECT 1 FROM absent)',
+    'no such table: absent', -1);
+  CheckError('SELECT * FROM (SELECT missing FROM q) JOIN q USING(y)',
+    'cannot join using column y - column not present in both tables', -1);
+  CheckError('SELECT abs((WITH v AS (SELECT missing FROM q) SELECT * FROM v JOIN absent))',
+    'no such table: absent', -1);
+  CheckError('SELECT likelihood((SELECT 1 FROM absent1 UNION ALL SELECT (SELECT 1 FROM absent2)),0.5)',
+    'no such table: absent2', -1);
+  CheckError('SELECT (WITH v(a,b) AS (SELECT * FROM (SELECT missing FROM q)) SELECT * FROM v)',
+    'table v has 1 values for 2 columns', -1);
   { expr.c:3495, util.c:248..252. On the same connection, each width
     error must clear the byte offset from the preceding failed prepare. }
   CheckError('SELECT likelihood((SELECT 1,2),invalid)', badProbability, 7);
@@ -384,7 +401,19 @@ begin
   ExpectEq(sqlite3_exec(db, 'CREATE VIEW v_err(a,b) AS SELECT x FROM q',
     nil, nil, nil), SQLITE_OK, 'view width fixture');
   CheckError('SELECT likelihood(1,(SELECT * FROM v_err))', badProbability, 7);
+  CheckError('SELECT likelihood((SELECT * FROM v_err JOIN (SELECT missing FROM q)),invalid)',
+    badProbability, 7);
+  CheckError('SELECT abs((SELECT * FROM v_err))',
+    'sub-select returns 2 columns - expected 1', -1);
+  CheckError('SELECT (SELECT * FROM v_err LIMIT 1)',
+    'sub-select returns 2 columns - expected 1', -1);
   CheckError('SELECT * FROM v_err', 'expected 2 columns for ''v_err'' but got 1', -1);
+  ExpectEq(sqlite3_exec(db, 'CREATE VIEW v_outer AS SELECT b FROM v_err;'
+    + 'CREATE VIEW "v%s"(a,b) AS SELECT x FROM q',
+    nil, nil, nil), SQLITE_OK, 'nested and quoted views');
+  CheckError('SELECT * FROM q JOIN v_outer ON q.x=v_outer.a', 'no such column: v_outer.a', -1);
+  CheckError('SELECT * FROM v_outer WHERE a=1', 'no such column: a', 28);
+  CheckError('SELECT * FROM q JOIN "v%s"', 'expected 2 columns for ''v%s'' but got 1', -1);
   CheckError('SELECT likely(1, missing)', 'wrong number of arguments to function likely()', 7);
   CheckError('SELECT likelihood(1, missing, 0)',
     'wrong number of arguments to function likelihood()', 7);
