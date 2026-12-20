@@ -619,7 +619,7 @@ regressions without human triage.
   - [X] **9.4.8.c** Strict gate
   - [X] **9.4.8.d** Coverage check
   - [X] **9.4.8.e** Regression archive
-  - [ ] **9.4.8.f** Complete triage of the 181 remaining deferred files in shards 1–5 (164 tcl-internal, 17 tcl-perf).
+  - [ ] **9.4.8.f** Complete triage of the 180 remaining deferred files in shards 1–5 (163 tcl-internal, 17 tcl-perf).
     Shard ranges refer to the original 229 rows. [Select each group by citation](README.md#selecting-files) with
     `--category all`. Each row still needs pas-strict, pas-soft with a live divbug cite, or pas-skip with a named
     blocker before closing its group.
@@ -664,8 +664,7 @@ regressions without human triage.
       - [X] **9.4.8.f.2.e** The parser and VDBE share `sqlite3ErrStr` for primary and extended codes (main.c:1648–1707).
       - [X] **9.4.8.f.2.f** Auxdata persists for constant slots 0–31 and shared negative keys (`func` 13, vdbe.c:8882).
       - [X] **9.4.8.f.2.g** `hex()`, `quote()` and `unistr_quote()` use one byte per hex pair (func.c:1120,1349).
-      - [ ] **9.4.8.f.2.h** Accept abbreviated options in `fts3_near_match` (fts3_test.c:185–189).
-        `fts3auto.test:220` passes `-p` for `-phrasecountvar`. Pascal stops after 14 checks. C passes 921.
+      - [X] **9.4.8.f.2.h** `fts3_near_match` accepts prefixes (`fts3auto` strict, 916 checks, fts3_test.c:185–189).
       - [ ] **9.4.8.f.2.i** Port FTS4 deferred token selection and evaluation (fts3.c:5192,5625,5689).
         `fts3defer`, `fts3defer2` and `fts3defer3` skip with `fts4_deferred=0`. Recheck `fts3auto` too.
       - [ ] **9.4.8.f.2.j** Verify allocation failures in `fts3rnd` trial 100 for both orders with node size 50.

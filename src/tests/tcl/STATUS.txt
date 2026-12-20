@@ -341,7 +341,7 @@ pas-strict	../sqlite3/test/fts3an.test	-
 pas-strict	../sqlite3/test/fts3ao.test	-
 pas-strict	../sqlite3/test/fts3atoken.test	-
 pas-strict	../sqlite3/test/fts3atoken2.test	-
-pas-skip	../sqlite3/test/fts3auto.test	9.4.8.f.2
+pas-strict	../sqlite3/test/fts3auto.test	-
 pas-strict	../sqlite3/test/fts3aux1.test	-
 pas-strict	../sqlite3/test/fts3aux2.test	-
 pas-strict	../sqlite3/test/fts3b.test	-

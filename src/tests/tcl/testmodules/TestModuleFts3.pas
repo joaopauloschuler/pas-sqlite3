@@ -46,8 +46,7 @@ function Sqlitetestfts3_Init(interp: PTclInterp): cint; cdecl;
 
 implementation
 
-{ 6.40.1.p — strlen/memset/memcmp use FPC RTL (StrLen/FillChar/CompareByte).
-  6.40.1.p.2.2 — strcmp→StrComp (Strings RTL). No libc string externals remain. }
+{ 6.40.1.p — strlen/memset/memcmp use FPC RTL (StrLen/FillChar/CompareByte). }
 
 const
   NM_MAX_TOKEN = 12;
@@ -174,6 +173,8 @@ end;
 function fts3_near_match_cmd(clientData: TClientData; interp: PTclInterp;
   objc: cint; objv: PPTclObj): cint; cdecl;
 label near_match_out;
+const
+  azOpt: array[0..1] of PChar = ('-phrasecountvar', nil);
 var
   nTotal, rc, ii: cint;
   nPhrase: cint;
@@ -190,7 +191,7 @@ var
   pT: PNearToken;
   pNear: PTclObj;
   nNear, nOcc: cint;
-  zOpt: PChar;
+  iOpt: cint;
 begin
   nTotal := 0;
   aPhrase := nil;
@@ -208,16 +209,11 @@ begin
 
   ii := 3;
   while ii < objc do begin
-    zOpt := Tcl_GetStringFromObj(ObjElem(objv, ii), nil);
-    if StrComp(zOpt, PChar('-phrasecountvar')) = 0 then
-      pPhrasecount := ObjElem(objv, ii+1)
-    else begin
-      Tcl_ResetResult(interp);
-      Tcl_AppendResult(interp, PChar('bad option "'), zOpt,
-        PChar('": must be -phrasecountvar'), nil);
-      rc := TCL_ERROR;
-      goto near_match_out;
-    end;
+    { fts3_test.c:175..196 — Tcl accepts unique prefixes such as -p. }
+    if Tcl_GetIndexFromObj(interp, ObjElem(objv, ii), @azOpt[0],
+        PChar('option'), 0, @iOpt) <> TCL_OK then
+      Exit(TCL_ERROR);
+    pPhrasecount := ObjElem(objv, ii+1);
     Inc(ii, 2);
   end;
 

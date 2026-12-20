@@ -310,7 +310,7 @@ tcl-feature	../sqlite3/test/fts3an.test
 tcl-feature	../sqlite3/test/fts3ao.test
 tcl-feature	../sqlite3/test/fts3atoken.test
 tcl-feature	../sqlite3/test/fts3atoken2.test
-tcl-internal	../sqlite3/test/fts3auto.test
+tcl-feature	../sqlite3/test/fts3auto.test
 tcl-feature	../sqlite3/test/fts3aux1.test
 tcl-feature	../sqlite3/test/fts3aux2.test
 tcl-feature	../sqlite3/test/fts3b.test
