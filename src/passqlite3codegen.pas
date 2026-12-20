@@ -35914,11 +35914,6 @@ begin
      and bDistinctOverGroupOK
      and (p^.pWin = nil)
      and (p^.pSrc <> nil) and (p^.pSrc^.nSrc >= 0)
-     and ((pDest^.eDest = SRT_Output) or (pDest^.eDest = SRT_Mem)
-          or (pDest^.eDest = SRT_Coroutine)
-          or (pDest^.eDest = SRT_EphemTab) or (pDest^.eDest = SRT_Table)
-          or (pDest^.eDest = SRT_Set) or (pDest^.eDest = SRT_Upfrom)
-          or (pDest^.eDest = SRT_Exists) or (pDest^.eDest = SRT_Discard))
   then
   begin
     { 9.4.divbug.82 — SRT_Set admitted so IN-RHS subselect (sqlite3CodeRhsOfIN
@@ -36362,6 +36357,10 @@ begin
       AllocateResultRegisters(Ord(needSortOB));
       if needSortOB then
         LoadSortRow
+      { Queue rows are packed before the next group resets the accumulator.
+        selectInnerLoop uses SCopy for these destinations (select.c:1205..1215). }
+      else if pDest^.eDest in [SRT_Fifo, SRT_DistFifo, SRT_Queue, SRT_DistQueue] then
+        sqlite3ExprCodeExprList(pParse, pEList, pDest^.iSdst, 0, 0)
       else if not isExists then
       begin
         for i := 0 to nResultCol - 1 do
@@ -36407,20 +36406,12 @@ begin
           result columns into pDest^.iSdst. }
         sqlite3VdbeAddOp1(v, OP_Yield, pDest^.iSDParm);
       end
-      else if (pDest^.eDest = SRT_EphemTab) or (pDest^.eDest = SRT_Table) then
-      begin
-        { 10.1.48.a — MakeRecord + NewRowid + Insert(APPEND) into the
-          rowid-keyed eph table.  Mirrors selectInnerLoop SRT_Table arm
-          (select.c:1349..1370). }
-        r1 := sqlite3GetTempReg(pParse);
-        r2 := sqlite3GetTempReg(pParse);
-        sqlite3VdbeAddOp3(v, OP_MakeRecord, pDest^.iSdst, nResultCol, r1);
-        sqlite3VdbeAddOp2(v, OP_NewRowid,   pDest^.iSDParm, r2);
-        sqlite3VdbeAddOp3(v, OP_Insert,     pDest^.iSDParm, r1, r2);
-        sqlite3VdbeChangeP5(v, OPFLAG_APPEND);
-        sqlite3ReleaseTempReg(pParse, r2);
-        sqlite3ReleaseTempReg(pParse, r1);
-      end
+      { select.c:2779..2783,8736. A recursive setup term sends each
+        qualifying group to the same queue as the recursive step. }
+      else if pDest^.eDest in [SRT_Table, SRT_EphemTab, SRT_Fifo, SRT_DistFifo] then
+        EmitTableRow(nResultCol)
+      else if pDest^.eDest in [SRT_Queue, SRT_DistQueue] then
+        EmitOrderedQueueRow(nResultCol)
       else if pDest^.eDest = SRT_Set then
         EmitSetRow(pParse, pDest, pDest^.iSdst, nResultCol)
       else if pDest^.eDest = SRT_Exists then

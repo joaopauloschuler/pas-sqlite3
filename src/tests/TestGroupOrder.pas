@@ -806,6 +806,35 @@ begin
   RjExpect(db, 'T176 trigger sees the ordered aggregate results',
            'SELECT v FROM audit ORDER BY rowid', '2:1;[2,1];[20,10];[100]', failures);
 
+  { 9.4.8.f.1.i.4 — grouped setup rows feed the recursive queue.
+    Expected rows and order from split SQLite (select.c:2779..2783,8736). }
+  RjExpect(db, 'T177 each group seeds the recursive FIFO',
+           'WITH RECURSIVE r(n) AS (SELECT val FROM g WHERE grp=''a'' GROUP BY val ' +
+           'UNION ALL SELECT n+1 FROM r WHERE n<3) SELECT n FROM r',
+           '1;2;2;3;3', failures);
+  RjExpect(db, 'T178 UNION skips duplicate groups and recursive rows',
+           'WITH RECURSIVE r(n) AS (SELECT count(*) FROM g GROUP BY grp ' +
+           'UNION SELECT n+1 FROM r WHERE n<3) SELECT n FROM r',
+           '2;1;3', failures);
+  RjExpect(db, 'T179 LIMIT and OFFSET apply when ordered groups leave the queue',
+           'WITH RECURSIVE r(k,n) AS (SELECT grp,count(*) FROM g GROUP BY grp ' +
+           'HAVING sum(val)<100 UNION ALL SELECT k,n+1 FROM r WHERE n<4 ' +
+           'ORDER BY 2 DESC LIMIT 4 OFFSET 1) SELECT k,n FROM r',
+           'a|3;a|4;b|2;b|3', failures);
+  RjExpect(db, 'T180 ordered UNION shares the distinct index with the setup groups',
+           'WITH RECURSIVE r(n) AS (SELECT count(*) FROM g GROUP BY grp ' +
+           'UNION SELECT n+1 FROM r WHERE n<3 ORDER BY 1 DESC) SELECT n FROM r',
+           '2;3;1', failures);
+  RjExpect(db, 'T181 correlated grouping rebuilds the queue for each outer row',
+           'SELECT val,(WITH RECURSIVE r(n) AS (' +
+           'SELECT i.val FROM g i WHERE i.val<=o.val GROUP BY i.val ' +
+           'UNION ALL SELECT n+1 FROM r WHERE n<3) SELECT sum(n) FROM r) ' +
+           'FROM g o WHERE grp=''a''', '1|6;2|11', failures);
+  ExpectError('T182 the recursive term still rejects grouping',
+              'WITH RECURSIVE r(n) AS (SELECT 1 UNION SELECT n+1 FROM r ' +
+              'WHERE n<3 GROUP BY n) SELECT n FROM r',
+              'recursive aggregate queries not supported');
+
   sqlite3_close(db);
 
   if failures = 0 then begin
