@@ -1400,6 +1400,7 @@ capped at 1000).  Optional enhancements on top of that baseline:
   history, matching readline's `(reverse-i-search)`'pat': hit` UX.
 - [X] **10.3.e** Preserve queued lines across TTY prompts during multiline paste (shell.c.in:1042–1068).
 - [X] **10.3.f** Echo redirected `-interactive` input and print one EOF newline (shell.c.in:1061,12445).
+- [X] **10.3.g** Keep prompts and input echo on stdout during `.once` and `.output` (shell.c.in:1061,8698,12445).
 
 ---
 

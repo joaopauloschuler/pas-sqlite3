@@ -25,6 +25,11 @@ interface
 uses
   SysUtils, BaseUnix, termio;
 
+{ Borrow the shell's original stdout for prompts and input echo.
+  .once and .output redirect query results by replacing fd 1. }
+var
+  LineEditOutputFd: cint = StdOutputHandle;
+
 function LineEditIsTTY: Boolean;
 
 { Reads one line.  Prints `prompt` first.  When both stdin and stdout
@@ -79,21 +84,28 @@ begin
 end;
 
 procedure writeStr(const s: AnsiString); inline;
+var
+  sent, n: ssize_t;
 begin
-  if Length(s) > 0 then
-    fpWrite(1, s[1], Length(s));
+  sent := 0;
+  while sent < Length(s) do begin
+    n := fpWrite(LineEditOutputFd, s[sent+1], Length(s)-sent);
+    if (n < 0) and (fpgeterrno = ESysEINTR) then Continue;
+    if n <= 0 then Break;
+    Inc(sent, n);
+  end;
 end;
 
 procedure writeByte(b: Byte); inline;
 begin
-  fpWrite(1, b, 1);
+  fpWrite(LineEditOutputFd, b, 1);
 end;
 
 { ---- raw mode ---- }
 
 function LineEditIsTTY: Boolean;
 begin
-  Result := (IsAtty(0) <> 0) and (IsAtty(1) <> 0);
+  Result := (IsAtty(0) <> 0) and (IsAtty(LineEditOutputFd) <> 0);
 end;
 
 { The editor switches modes for every line. Preserve unread input on
@@ -447,9 +459,9 @@ var
   ending: AnsiChar;
 begin
   atEof := False;
+  Flush(Output);  { process_input flushes p->out before each prompt. }
   if not LineEditIsTTY then begin
-    Write(prompt);
-    Flush(Output);
+    writeStr(prompt);
     if EOF(Input) then begin
       atEof := True;
       Result := '';
@@ -461,16 +473,14 @@ begin
         Read stops before either delimiter. Consume at most one. }
       Read(Input, line);
       if not EOF(Input) then Read(Input, ending);
-      WriteLn(line);
-      Flush(Output);
+      writeStr(line + #10);
     end else
       ReadLn(Input, line);
     Result := line;
     Exit;
   end;
   if not enterRawMode then begin
-    Write(prompt);
-    Flush(Output);
+    writeStr(prompt);
     ReadLn(Input, line);
     Result := line;
     Exit;

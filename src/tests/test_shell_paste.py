@@ -77,20 +77,32 @@ class ShellPasteTest(unittest.TestCase):
         expected = self.session(UPSTREAM)
         self.assertEqual(self.session(PASCAL), expected)
 
-    def test_redirected_input(self):
-        def run(shell, flags, script):
-            with TemporaryDirectory() as work:
-                proc = subprocess.run([shell, *flags, "-noinit", ":memory:"], cwd=work,
-                                      env=shell_env(work), input=script, capture_output=True, timeout=3)
-                return proc.returncode, proc.stdout, proc.stderr
+    def run_script(self, shell, flags, script, files=()):
+        with TemporaryDirectory() as work:
+            proc = subprocess.run([shell, *flags, "-noinit", ":memory:"], cwd=work,
+                                  env=shell_env(work), input=script, capture_output=True, timeout=3)
+            return (proc.returncode, proc.stdout, proc.stderr,
+                    [Path(work, name).read_bytes() for name in files])
 
+    def test_redirected_input(self):
         # Include a blank line and a final line without a newline.
         for flags in (["-interactive"], []):
             for newline in (b"\n", b"\r\n"):
                 with self.subTest(flags=flags, newline=newline):
                     script = newline.join([b".mode list", b"", b"SELECT 6 *", b"  7;"])
-                    expected = run(UPSTREAM, flags, script)
-                    self.assertEqual(run(PASCAL, flags, script), expected)
+                    expected = self.run_script(UPSTREAM, flags, script)
+                    self.assertEqual(self.run_script(PASCAL, flags, script), expected)
+
+    def test_redirected_results(self):
+        # Readline uses stdout even while .once or .output changes p->out.
+        # The final EOF newline, however, goes to p->out (shell.c.in:12445).
+        script = (b".mode list\n.once first\nSELECT 6 *\n 7;\nSELECT 8;\n"
+                  b".output second\nSELECT 9;\n")
+        for flags in (["-interactive"], ["-batch"]):
+            with self.subTest(flags=flags):
+                files = ("first", "second")
+                expected = self.run_script(UPSTREAM, flags, script, files)
+                self.assertEqual(self.run_script(PASCAL, flags, script, files), expected)
 
 
 if __name__ == "__main__":

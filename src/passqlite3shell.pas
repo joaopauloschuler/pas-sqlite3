@@ -7281,6 +7281,9 @@ procedure outputInit;
 { Called from shellMain at startup so we have a stable handle to restore. }
 begin
   if gSavedStdoutFd < 0 then gSavedStdoutFd := FpDup(1);
+  { shell_readline (shell.c.in:1061) always uses the original stdout,
+    independent of the p->out selected by dotCmdOutput. }
+  if gSavedStdoutFd >= 0 then LineEditOutputFd := gSavedStdoutFd;
 end;
 
 procedure outputReset(p: PShellState);
