@@ -67,7 +67,8 @@ FPC_CMD=(fpc
   "$TCL_DIR/libpassqlite3tcl.lpr")
 
 echo "+ ${FPC_CMD[*]}"
-"${FPC_CMD[@]}"
+# FPC searches the working directory before -FU, even when run from bin/.
+(cd "$UNIT_DIR" && "${FPC_CMD[@]}")
 
 echo "+ file $BIN_DIR/libpassqlite3tcl-threadsafe.so"
 file "$BIN_DIR/libpassqlite3tcl-threadsafe.so"
