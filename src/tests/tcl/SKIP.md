@@ -104,13 +104,10 @@ Audited every `../sqlite3/test/*_common.tcl` (note: there is **no**
 
 ### SKIP-and-cite (depend on unported internal hooks — NOT copied)
 
-- **malloc_common.tcl** — `do_malloc_test` / `do_faultsim_test` /
-  `do_select_test` need `sqlite3_memdebug_fail`,
-  `sqlite3_db_config_lookaside`, `sqlite3_extended_result_codes`,
-  `save_prng_state` / `restore_prng_state`, and `testvfs` (shmfault).
-  Source-time itself is harmless (our `ifcapable` stub runs the
-  `builtin_test` body → `set MEMDEBUG 1`).  Cite: 9.4.2.g.9 (do_malloc_test)
-  / 9.4.7.b (sqlite3_memdebug_* + testvfs).
+- **malloc_common.tcl** — `tester_min.tcl` implements `do_malloc_test`
+  and the passive form of `do_select_test`. Its `do_faultsim_test`
+  runs each body once without injecting faults. RECHECK **9.4.2.g.13.a**
+  against the fault loops in `malloc_common.tcl` (lines 121 and 326).
 - **lock_common.tcl** — `do_multiclient_test` / `launch_testfixture` /
   `testfixture` need a child `testfixture` process,
   `sqlite3_test_control_pending_byte`, and `permutation`.
@@ -169,21 +166,16 @@ and `set ::AUTOVACUUM` in `tester_min.tcl`.
 
 ## Long-running tests — watchdog timeouts
 
-These tests run to completion under upstream tclsh but exceed the
-TclTestDriver per-test watchdog under our port.  2026-06-09 re-probe
-after divbug.84/86 closed: **select4.test now PASSes** (123 sub-tests,
-5.1 s) and **printf.test now PASSes** (1409 sub-tests, 0.5 s) — both
-promoted to pas-strict and removed from this list.  The two below
-still time out at the 240 s watchdog with 0 sub-tests completed.
+The 2026-06-09 sweep promoted `select4.test` and `printf.test` to
+`pas-strict`. The two remaining `pas-skip` feature files were rerun
+on 2026-12-19 with a 600 s limit per file.
 
-- **../sqlite3/test/writecrash.test** — `for {set tn 1} {$bGo} {incr tn}`
-  crash-injection loop at :38 walks every byte offset of every write
-  inside the VFS shim; 240 s timeout, 0 sub-tests (2026-06-09 sweep).
-  Cite + RECHECK: **9.4.8.f.6**.
-- **../sqlite3/test/securedel2.test** — generates 1000 pseudo-random
-  64-bit blobs at :21 then runs three nested 850/5000/850-iteration
-  insert/delete loops at :39/:79/:88; 240 s timeout, 0 sub-tests
-  (2026-06-09 sweep).  Cite + RECHECK: **9.4.8.f.6**.
+- **../sqlite3/test/writecrash.test** — both fixtures timed out. Pascal
+  repeatedly failed to find the Tcl wrapper `crash_on_write`. C reached
+  iteration 276. RECHECK **9.4.8.f.6** after adding the wrapper.
+- **../sqlite3/test/securedel2.test** — both fixtures passed 12 checks
+  (Pascal 50 s, C 68 s). RECHECK **9.4.8.f.6** for promotion to
+  `pas-strict` under the existing 900 s driver budget.
 - ~~**../sqlite3/test/soak.test**~~ — CLOSED 2026-06-10 (9.4.divbug.99):
   the test_thread.c clock commands (`clock_seconds` / `clock_second` /
   `clock_milliseconds`, test_thread.c:119/:643..644) are now registered
