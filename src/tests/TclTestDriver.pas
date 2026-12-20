@@ -77,10 +77,8 @@
                           MANIFEST order so PASS/FAIL counts and the
                           strict gate remain deterministic.
       --timeout MS        override per-test timeout in milliseconds
-                          (default 30000).  When set, also clamps every
-                          entry in PER_TEST_TIMEOUT_OVERRIDES — intended
-                          as a fast smoke-sweep knob (e.g. --timeout 1000
-                          to surface only tests that finish within 1 s).
+                          for every file, replacing both the general
+                          default (30000) and any per-file budgets.
       --coverage          (9.4.8.d) opt-in opcode-coverage mode.
                           Injects pas_opcode_coverage_enable into the
                           child tclsh script, dumps per-test hit
@@ -105,84 +103,60 @@ uses
 const
   PER_TEST_TIMEOUT_MS = 30000;
 
-  { 9.4.divbug.84: a handful of upstream .test files are genuinely long-
-    running — large fuzz/crash-injection loops with hundreds-of-thousands
-    of subtests — that exceed the 30 s baseline even though no engine bug
-    is at play.  Override their per-test budget here so the driver no
-    longer mis-counts them as FAIL via the timeout watchdog.
-
-    Measured pas runtimes (worktree, 2026-05-16):
-      securedel2.test  >617 s   (subtests reach 1.6.x; loop blocked on
-                                 missing `hexio_read` Tcl command — each
-                                 page-inspection do_test catches the
-                                 missing-cmd error and continues)
-      select4.test     >181 s   (1043-line EXCEPT/UNION matrix; reaches
-                                 11.7 of ~14 named groups in 180 s — still
-                                 progressing, just slow)
-      writecrash.test  >180 s   (subtest IDs reach 1.331698.x; loop blocked
-                                 on missing `crash_on_write` crash-VFS cmd
-                                 — every iteration is a no-op so the test
-                                 walks its full ~331k row matrix)
-
-    900 s (15 min) gives enough headroom for the three to either complete
-    or to surface real failures the classifier can act on.  The two
-    "missing Tcl command" cases (hexio_read, crash_on_write) are tracked
-    separately under the test1.c port (divbug.62.b/.c family) — once they
-    land, runtimes will collapse and this table can shrink.
-
-    These tests are listed `pas-soft` in src/tests/tcl/STATUS.txt so the
-    aggregate sweep doesn't flag them; the override here is only to keep
-    the per-test driver from mis-attributing FAIL via the watchdog.
-
-    Keep the table small and explicit; do NOT use it as a dumping ground
-    for tests that legitimately fail.  Each entry must have a measured
-    runtime comment justifying its presence. }
+  { Keep the 30 s watchdog for ordinary files. Give slow passing tests
+    headroom for load and variable crash loops. Times below are rounded
+    seconds from Pascal runs with SQLITE_NO_SYNC. Earlier measurements
+    include runs before the Tcl fixture disabled disk sync. }
 type
   TPerTestTimeout = record
     BaseName : string;       { ExtractFileName, lowercase }
     Ms       : LongInt;
   end;
 const
-  PER_TEST_TIMEOUT_OVERRIDES: array[0..11] of TPerTestTimeout = (
-    { sort4.test — multi-threaded sorter stress: 7 sorter_test configs x 10
-      repeats over a 100k-row table; ~204 s measured (pas, 2026-06-10, PASS),
-      legitimately past the 30 s default. }
-    (BaseName: 'sort4.test'; Ms: 300000),
-    (BaseName: 'securedel2.test'; Ms: 900000),
-    (BaseName: 'select4.test';    Ms: 900000),
-    (BaseName: 'writecrash.test'; Ms: 900000),
-    { 9.4.divbug.62.a — printf.test runs ~1200 mprintf assertions and
-      easily blows past the 30s default once the cluster actually runs. }
-    (BaseName: 'printf.test';     Ms: 300000),
-    { 9.4.divbug.91.002/.003 — backup.test runs 40 backup-3.* permutations
-      that each populate a ~100-page source DB via row-by-row INSERTs (no
-      sqlite3_create_function "randstr" → row-at-a-time in Tcl), then
-      backup_ioerr.test loops ~850 IO-error injections.  Both legitimately
-      blow past 30s once we stop infinite-looping on $::sqlite_pending_byte. }
-    (BaseName: 'backup.test';       Ms: 300000),
-    (BaseName: 'backup_ioerr.test'; Ms: 600000),
-    { incrvacuum2-4.3 runs ~4171 iterations of (journal_mode=WAL;
-      wal_checkpoint; incremental_vacuum(1)), ~7-9 fsyncs each — not a hang,
-      just fsync-bound (~93s pas / ~77s C), so it blows past the 30s default
-      on both engines.  Page/freelist/ptrmap logic is byte-identical to C. }
-    (BaseName: 'incrvacuum2.test'; Ms: 300000),
-    { crash.test runs 917 crash-injection subtests in ~94 s (measured pas,
-      2026-06-10, PASS) — legitimately past the 30s default, no engine bug. }
-    (BaseName: 'crash.test'; Ms: 300000),
-    { 9.4.divbug.99 — soak.test with the injected `-timeout 1` argv (see
-      PER_TEST_ARGV_OVERRIDES) runs one fuzz.test quick-mode iteration:
-      175 subtests in ~35 s measured (pas, 2026-06-10, PASS) — just past
-      the 30 s default. }
-    (BaseName: 'soak.test'; Ms: 300000),
-    { 9.4.divbug.100 — walcrash.test runs 6 sections x 99 crashsql child
-      spawns each (2970 subtests); ~517 s measured (pas, 2026-06-10, PASS,
-      NO_SYNC build) — crash/recovery iteration cost, not a hang. }
-    (BaseName: 'walcrash.test'; Ms: 1200000),
-    { 9.4.divbug.100 — walcrash3.test section 2 runs up to 9998 crashsql
-      child spawns (walcrash3.test:100, `$i<10000`); 20996 subtests in
-      ~1278 s measured (pas, 2026-06-10, PASS), but iteration count is
-      stochastic — keep headroom (the C oracle takes ~70 min). }
-    (BaseName: 'walcrash3.test'; Ms: 7200000)
+  PER_TEST_TIMEOUT_OVERRIDES: array[0..35] of TPerTestTimeout = (
+    { Transactions, I/O injection and recovery }
+    (BaseName: 'avtrans.test';       Ms:  300000),  { 33 s, earlier 148 s }
+    (BaseName: 'trans2.test';        Ms:  300000),  { 41 s, earlier 116 s }
+    (BaseName: 'backup.test';        Ms:  300000),  { 7 s, earlier 154 s }
+    (BaseName: 'backup_ioerr.test';  Ms: 1200000),  { 245 s for 85684 checks, over 600 s under load }
+    (BaseName: 'incrvacuum2.test';   Ms:  300000),  { earlier 93 s for 4171 WAL cycles }
+    (BaseName: 'ioerr.test';         Ms:  600000),  { 21 s, earlier 369 s }
+    (BaseName: 'savepoint4.test';    Ms:  900000),  { 108 s, earlier 608 s }
+    (BaseName: 'savepoint6.test';    Ms: 1800000),  { 489 s for 8006 checks, earlier 1274 s }
+    (BaseName: 'securedel2.test';    Ms:  900000),  { 50 s, earlier 348 s }
+    (BaseName: 'writecrash.test';    Ms:  900000),  { 11 s with crash_on_write, C exceeded 600 s }
+
+    { Repeated crashsql child processes }
+    (BaseName: 'crash.test';         Ms:  300000),  { 89 s, earlier 279 s }
+    (BaseName: 'crash2.test';        Ms:  120000),  { 12 s, earlier 64 s }
+    (BaseName: 'crash3.test';        Ms:  300000),  { 73 s, earlier 212 s }
+    (BaseName: 'crash4.test';        Ms:  300000),  { 42 s, earlier 202 s }
+    (BaseName: 'crash6.test';        Ms:  120000),  { 17 s, earlier 80 s }
+    (BaseName: 'crash7.test';        Ms:  300000),  { 37 s, earlier 165 s }
+    (BaseName: 'crash8.test';        Ms:  120000),  { 2 s, earlier 54 s }
+    (BaseName: 'crashm.test';        Ms:  120000),  { 4 s, earlier 74 s }
+    (BaseName: 'walcrash.test';      Ms: 1200000),  { 77 s, earlier 517 s }
+    (BaseName: 'walcrash3.test';     Ms: 7200000),  { earlier 1278 s, up to 9998 children in section 2 }
+
+    { FTS builds and incremental merges }
+    (BaseName: 'fts3an.test';        Ms:  180000),  { 24 s, earlier 110 s }
+    (BaseName: 'fts4check.test';     Ms:  120000),  { 25 s }
+    (BaseName: 'fts4growth2.test';   Ms:  300000),  { 86 s }
+    (BaseName: 'fts4merge.test';     Ms:  180000),  { 47 s }
+    (BaseName: 'fts4merge5.test';    Ms:  300000),  { 64 s, earlier 245 s }
+
+    { Other large workloads }
+    (BaseName: 'corruptc.test';      Ms:  180000),  { 82 s for 99676 checks }
+    (BaseName: 'fpconv1.test';       Ms:  120000),  { 56 s }
+    (BaseName: 'fuzz.test';          Ms: 1800000),  { 404 s for 35035 checks, earlier 827 s }
+    (BaseName: 'fuzz3.test';         Ms:  300000),  { 139 s, earlier 206 s }
+    (BaseName: 'printf.test';        Ms:  300000),  { earlier over 30 s for mprintf assertions }
+    (BaseName: 'select4.test';       Ms:  900000),  { earlier over 181 s for EXCEPT/UNION }
+    (BaseName: 'shellb.test';        Ms:   90000),  { 25 s }
+    (BaseName: 'soak.test';          Ms:  300000),  { earlier 35 s with -timeout 1 }
+    (BaseName: 'sort2.test';         Ms:   90000),  { 25 s, earlier 35 s }
+    (BaseName: 'sort4.test';         Ms:  300000),  { 60 s, earlier 204 s }
+    (BaseName: 'view3.test';         Ms:   90000)   { 29 s }
   );
 
 type
@@ -224,8 +198,7 @@ var
   i  : Integer;
   bn : string;
 begin
-  { --timeout MS clamps everything, overrides included — intent is
-    "show me only the fast tests", not "honour the slow-test allowlist". }
+  { An explicit --timeout MS takes precedence over all defaults. }
   if gTimeoutMs > 0 then Exit(gTimeoutMs);
   bn := LowerCase(ExtractFileName(testAbsPath));
   for i := Low(PER_TEST_TIMEOUT_OVERRIDES) to High(PER_TEST_TIMEOUT_OVERRIDES) do

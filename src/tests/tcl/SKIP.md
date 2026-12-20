@@ -1,9 +1,8 @@
-# SKIP.md — tcl-feature tests gated out of the 9.4 sweep
+# Tcl test deferrals and harness coverage
 
-Tests listed here fail not because of an engine divergence but because
-`tester_min.tcl` lacks a helper, or because the test reaches for an
-unported test-only C API (`sqlite3_test_control`, `optimization_control`,
-private pragmas, `db_save`, vfs-injection harness, etc.).
+See [STATUS.txt](STATUS.txt) for current gate tags. Every selected file
+runs. A clean run without reported checks is a `SKIP`, even for a
+`pas-strict` file. A watchdog timeout is a `FAIL`.
 
 Bootstrapped under task **9.4.4.a**; re-curated under **9.4.4.b**;
 re-swept under **9.4.4.b.2** (see the 9.4.4.b.2 re-sweep note at the
@@ -20,7 +19,7 @@ check whether the condition fired.  Proof: select4.test and printf.test
 sat in the long-running section after their blocking divbugs (84/86)
 closed, and both turned out to already PASS.
 
-## Tester-shim helpers (`tester_min.tcl` does not yet expose them)
+## Tester-shim helpers in the 9.4.4.b sweep
 
 - **../sqlite3/test/insert.test**       — needs `ifcapable`, `catchsql`,
   `do_catchsql_test`, `integrity_check`, `finish_test` (all landed
@@ -164,26 +163,11 @@ Remaining shim/test-command gaps surfaced (port-side follow-ups,
 not divergences): `sqlite3_db_config`, `sqlite3_connection_pointer`,
 and `set ::AUTOVACUUM` in `tester_min.tcl`.
 
-## Long-running tests — watchdog timeouts
+## Long-running feature tests
 
-The 2026-06-09 sweep promoted `select4.test` and `printf.test` to
-`pas-strict`. The two remaining `pas-skip` feature files were rerun
-on 2026-12-19 with a 600 s limit per file.
-
-- **../sqlite3/test/writecrash.test** — C reached iteration 276 before
-  timing out. With the new `crash_on_write` wrapper, Pascal passed 988
-  checks in 11 s on 2026-12-20. RECHECK **9.4.8.f.6** for promotion.
-- **../sqlite3/test/securedel2.test** — both fixtures passed 12 checks
-  (Pascal 50 s, C 68 s). RECHECK **9.4.8.f.6** for promotion to
-  `pas-strict` under the existing 900 s driver budget.
-- ~~**../sqlite3/test/soak.test**~~ — CLOSED 2026-06-10 (9.4.divbug.99):
-  the test_thread.c clock commands (`clock_seconds` / `clock_second` /
-  `clock_milliseconds`, test_thread.c:119/:643..644) are now registered
-  by Sqlite3_Init, and the driver injects `-timeout 1` via
-  PER_TEST_ARGV_OVERRIDES (mirrors `testfixture test/soak.test
-  -timeout N`, soak.test:27..38), so the shortest upstream-sanctioned
-  soak runs one fuzz.test quick-mode iteration.  175 sub-tests, ~35 s,
-  PASS — promoted to pas-strict.
+All `tcl-feature` files are tagged `pas-strict`. The
+[driver](../TclTestDriver.pas) gives slow files individual timeouts based
+on measured runs. Omit `--timeout` to use these defaults.
 
 ## Notes for future shim growth
 

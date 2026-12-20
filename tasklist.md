@@ -144,7 +144,8 @@ FPC porting traps that recur often enough to call out up-front:
 > entries the C lives in `../sqlite3/src/test*.c` and is registered through the
 > Tcl bridge (`src/tests/tcl/testmodules/`), not the engine.
 
-- [~] **6.40.1** **FTS3/FTS4 full-text search** (ENGINE/EXT, XL; ~21 kLOC across `../sqlite3/ext/fts3/`). All of fts3.c/fts3_*.c ported into `src/passqlite3fts3.pas` and auto-registered from `sqlite3Fts3Init` at openDatabase (.a..o all DONE). fts3/fts4/fts4aux/fts3tokenize modules + fts3_tokenizer(_test) funcs + the fts3_test.c Tcl harness all live; the `fts3` capability is flipped on. Core FTS works (35 fts .test files PASS pas-strict + basic MATCH/phrase/NEAR/snippet/offsets/matchinfo/prefix/aux all green, oracle-diff'd). STAYS `[~]`: ~50 fts files remain pas-soft on three documented residual classes — (1) order=desc doclist hang/corruption (6.40.1.o.1), (2) heavy-segment-merge build perf timeouts (6.40.1.o.2), (3) assorted per-file edge cases (6.40.1.o.3). Reopen-to-strict as those residuals close.
+- [~] **6.40.1** FTS3/FTS4 is registered by `sqlite3Fts3Init` and enabled in the Tcl fixture.
+  The feature files are strict. Recheck shared-cache and ICU coverage under 6.41.1 and 9.4.8.g.2.
   - **Cluster A — tokenizer subsystem (the easy wins; entirely independent of the 12 kLOC segment/vtab core).** Each item drives the `sqlite3_tokenizer_module` vtable directly, so each is unit-testable in isolation against the C oracle via a small `DiagFts3Tok` probe — no FTS vtab needed. Landing all of Cluster A flips the two biggest buckets: `fts3_tokenizer_test` (77) and `fts3tokenize` (2).
     - [X] **6.40.1.a** ABI skeleton landed in new unit
     - [X] **6.40.1.b** `fts3_hash.c` ported
@@ -170,6 +171,7 @@ FPC porting traps that recur often enough to call out up-front:
         - [X] **6.40.1.o.1.3** Fixed `fts3ReversePoslist`
         - [X] **6.40.1.o.1.4** Promoted fts4docid + tkt-bdc6bbbb38 + orderby7
         - [X] **6.40.1.o.1.5** fts3aa-10.1 fixed → pas-strict
+      - [X] **6.40.1.o.2** `fts4check`, `fts4growth2` and `fts4merge` pass under their own watchdogs and are strict.
       - [X] **6.40.1.o.3** Triaged the remaining per-file FTS failures.
         - [X] **6.40.1.o.3.1** `fts3corrupt` and `fts3corrupt7` pass corruption checks.
         - [X] **6.40.1.o.3.2** Documented harness gaps and demoted three fault-injection tests.
@@ -191,7 +193,7 @@ FPC porting traps that recur often enough to call out up-front:
 - [X] **6.40.3** preupdate_hook
 - [X] **6.40.4** Registered `basexx` and `zipfile` in `load_static_extension`. All 188 upstream checks pass.
 - [X] **6.40.5** `sqlite3_prepare_v3` Tcl trampoline
-- [~] **6.40.6** Port `sqlite3_config_heap` (test_malloc.c:1056) and finish the Tcl crash harness (9.4.8.f.6).
+- [~] **6.40.6** Port `sqlite3_config_heap` (test_malloc.c:1056) and finish the Tcl crash harness (9.4.7.d).
 - [X] **6.40.7** Kept snapshot Tcl commands disabled to match the reference build (9.4.8.g.3).
 - [X] **6.40.8** Added `test_setsubtype`, `test_getsubtype`, `sumint` and SQL test helpers (test_func.c:619,649).
 - [~] **6.40.9** WAL/blob harness cmds: ported blob_reopen, wal_checkpoint_v2, mmap_warm, interrupt, is_interrupted, utf8_to_utf8 + utf8To8Inplace (TestModuleTest1.pas; test1.c:1824/5984/6005/7685/8734, test_hexio.c:306). incrblob3 29→4 err, badutf2/mmapwarm cmds pass. TODO: port quota_glob (test_quota.c VFS shim — large).
@@ -514,6 +516,7 @@ regressions without human triage.
   - [X] **9.4.3.b** Fix the driver polling race
   - [X] **9.4.3.c** Per-test `testdir` wiring
   - [X] **9.4.3.d** Added `--category`, exit 2 for unmatched `--filter` and SKIP for clean runs without subtests.
+  - [X] **9.4.3.e** Set per-file watchdogs for slow passes including `savepoint4` (900 s). `--timeout` overrides all.
 
 - [~] **9.4.4** Skip-list curation.  Tests that depend on
   `sqlite3_test_control`, `PRAGMA legacy_*`, or other internal
@@ -616,7 +619,7 @@ regressions without human triage.
   - [X] **9.4.8.c** Strict gate
   - [X] **9.4.8.d** Coverage check
   - [X] **9.4.8.e** Regression archive
-  - [ ] **9.4.8.f** Complete triage of the 206 remaining deferred files in shards 1–5 (189 tcl-internal, 17 tcl-perf). The two deferred tcl-feature files under 9.4.8.f.6 bring the STATUS.txt total to 208 pas-skip rows. Shard ranges refer to the original 229 rows. [Select each group by citation](README.md#selecting-files) with `--category all`. Each row still needs pas-strict, pas-soft with a live divbug cite, or pas-skip with a named blocker before closing its group.
+  - [ ] **9.4.8.f** Complete triage of the 206 remaining deferred files in shards 1–5 (189 tcl-internal, 17 tcl-perf). Shard ranges refer to the original 229 rows. [Select each group by citation](README.md#selecting-files) with `--category all`. Each row still needs pas-strict, pas-soft with a live divbug cite, or pas-skip with a named blocker before closing its group.
     - [X] Promoted 18 files including `windowE` (9.4.divbug.95), leaving `autoindex1`, `in4` and `select2` opt-in.
     - [ ] **9.4.8.f.1** sweep shard 1/5 — alphabetical rows 1–46. `analyze9.test` and `atomic2.test` exit cleanly with zero reported subtests on this build. Recheck with stat4 and atomic batch write support respectively.
       - [X] **9.4.8.f.1.a** `alter` is strict after fixes to functions, trigger scope, ORDER BY and STRICT defaults.
@@ -693,11 +696,7 @@ regressions without human triage.
       - [X] **9.4.8.f.4.h** `sqlite3GetVdbe` honours `SQLITE_FactorOutConst` (`tkt-80ba201079` 150, select.c:2472).
         - [ ] With `factor-constants 1` the Tcl command disables other optimizations (test1.c:8338–8356). Pascal still emits ReleaseReg for `SELECT n+42 FROM q` on `q(n)` (vdbeaux.c:1508). The trigger program in triggerC-14 also differs in coroutine addresses with either setting. Both engines insert (1,2,3).
     - [ ] **9.4.8.f.5** sweep shard 5/5 — rows 185–229. `windowpushd.test` passes 35/35 and joins `window1.test` (see **9.4.divbug.97.a**) in tcl-feature and pas-strict.
-    - [ ] **9.4.8.f.6** Recheck both deferred `tcl-feature` files before promotion.
-      - `writecrash.test` passed 988 checks in 11 s with `crash_on_write` (tester.tcl:1844–1886).
-        Review for `pas-strict` against the C timeout at iteration 276 after 600 s.
-      - Review `securedel2.test` for `pas-strict` with its existing 900 s budget.
-        Both fixtures passed 12 checks under the 600 s limit (Pascal 50 s).
+    - [X] **9.4.8.f.6** Promoted `writecrash` (988 checks) and `securedel2` (12 checks) under their 900 s budgets.
   - [ ] **9.4.8.g** PORTED-but-UNTESTED features. The historical `tcl-failed-tests.md` includes 91 pas-strict files with zero reported subtests, now counted as SKIP. Some exit before their first `do_test` because `tester_min.tcl` mirrors an oracle without the matching `ENABLE_*` option. Build oracle and port variants with the option, enable the capability, sweep the gated tests and review their STATUS.txt rows. Engine gaps where the current oracle already has the feature are tracked under **6.41**.
     - [ ] **9.4.8.g.1** **stat4** — opt in with `STAT4=1` in build.sh (10.1.42.b.7). The planner sets SQLITE_BLDF2_2NDPASS when STAT4 revises an equality estimate. sqlite3WhereBegin still needs to rebuild the candidate loops in that case (where.c:3518–3524,7083–7102). Build a `-DSQLITE_ENABLE_STAT4` oracle, flip `stat4=1`, sweep analyze3/5/6/8/D/E/F/G, skipscan5/6, tkt-cbd054fa6b (11 currently-empty files).
     - [ ] **9.4.8.g.2** **icu** — ported (6.40.2 DONE) but `icu=0` / `icu_collations=0` because the oracle lacks libicu.  Build an `-DSQLITE_ENABLE_ICU` oracle linked against libicu, flip the flags, sweep icu.test (449 subtests) + fts3expr4.test (881).
@@ -914,9 +913,7 @@ regressions without human triage.
   - [X] **9.4.divbug.87.062** `quickcheck`
   - [X] **9.4.divbug.87.063** `resolver01` 5.1
   - [X] **9.4.divbug.87.064** `rowhash`
-  - [ ] **9.4.divbug.87.065** Give `savepoint6.test` a per-file budget above the
-    30 s default and recheck without `--timeout`. With a 600 s limit both fixtures
-    pass 8,006 checks (Pascal 489 s, C 445 s).
+  - [X] **9.4.divbug.87.065** `savepoint6` passes 8,006 checks under its 1,800 s default and is strict.
   - [X] **9.4.divbug.87.066** `securedel`
   - [X] **9.4.divbug.87.067** `tkt2920`
   - [X] **9.4.divbug.87.068** `tkt3442` `no such column: 5000`
@@ -1001,7 +998,7 @@ regressions without human triage.
   - [X] **9.4.divbug.88.069** Ported the multiplex VFS.
     - [X] **9.4.divbug.88.069.a** Handled `SQLITE_ENABLE_8_3_NAMES` in multiplex filenames and journal/WAL chunks.
     - [X] **9.4.divbug.88.069.b** `sqlite3_delete_database` Tcl command
-- [X] **9.4.divbug.89** Triaged empty driver diagnostics, leaving the standalone `fuzz` timeout (9.4.divbug.94).
+- [X] **9.4.divbug.89** Failure logs include the exit code and byte counts even when a stream is empty.
   - [X] **9.4.divbug.89.001** `corruptB`
   - [X] **9.4.divbug.89.002** `e_changes`
   - [X] **9.4.divbug.89.003** `e_totalchanges`
@@ -1017,7 +1014,7 @@ regressions without human triage.
   - [X] **9.4.divbug.89.013** `joinA` passes after FULL JOIN column matching and coalescing fixes.
   - [X] **9.4.divbug.89.014** `joinB` passes after the `JT_LTORJ` coalescing fix.
   - [X] **9.4.divbug.89.015** `joinD` passes after the FULL JOIN fixes in .013 and .014.
-  - [X] **9.4.divbug.89.016** Closed the `fuzz` follow-up (see 9.4.divbug.94 for the separate timeout).
+  - [X] **9.4.divbug.89.016** Verified the standalone `fuzz` run under 9.4.divbug.94.
 - [X] **9.4.divbug.90** Resolved extension and VFS registration failures, including `io.test`.
   - [X] **9.4.divbug.90.001** `btree02`
   - [X] **9.4.divbug.90.002** `extension01`
@@ -1027,12 +1024,12 @@ regressions without human triage.
   - [X] **9.4.divbug.90.006** io devsym VFS — io.test PASS
   - [X] **9.4.divbug.90.007** `memdb`
   - [X] **9.4.divbug.90.008** `misc8-3.0` SIGSEGV
-- [ ] **9.4.divbug.91** Tcl harness follow-up. Recheck the three pas-soft citations still here (`avtrans`, `backup`, `backup_ioerr`) before closing. The historical log shows passes for the first two and a watchdog timeout for the third. The QRF suites below pass.
+- [X] **9.4.divbug.91** Promoted `avtrans`, `backup` and `backup_ioerr` after complete runs with the Tcl fixture.
   - [X] Ported Tcl `strftime`, `sqlite3_libversion_number`, `save_prng_state` and `reset_prng_state` (3806962).
   - [X] **9.4.divbug.92** incrvacuum `no such column: t2.oid`
-  - [X] **9.4.divbug.91.001** `avtrans`
-  - [X] **9.4.divbug.91.002** `backup`
-  - [X] **9.4.divbug.91.003** `backup_ioerr`
+  - [X] **9.4.divbug.91.001** Promoted `avtrans` after 314 checks.
+  - [X] **9.4.divbug.91.002** Promoted `backup` after 868 checks.
+  - [X] **9.4.divbug.91.003** `backup_ioerr` passed 85,684 checks in 245 s with a 1,200 s limit.
   - [X] **9.4.divbug.91.004** `bind`
   - [X] **9.4.divbug.91.005** `capi3b`
   - [X] **9.4.divbug.91.006** `fuzz3`
@@ -1058,13 +1055,13 @@ regressions without human triage.
 - [X] **9.4.divbug.93** Fixed `bin/passqlite3` parsing, dot commands, imports and QRF output (9.4.divbug.98).
   - [X] **9.4.divbug.93.a** Outer FROM columns precede aliases in `.import` SQL (`shell5`, resolve.c:445–620,658–698).
   - [X] **9.4.divbug.93.b** `shellB` and `fpconv1` pass with libc conversion and the MATERIALIZED fence (select.c:7782).
-- [ ] **9.4.divbug.94** 240 s watchdog timeouts, 0 subtests, formerly cited to closed buckets — sort4 (ex-63), e_fkey (ex-38), e_walauto (ex-87), fuzz (ex-89).  Timeout class: root-cause per-test slowness or raise the per-test budget knob before re-tagging.
+- [X] **9.4.divbug.94** Promoted standalone `fuzz` after 35,035 checks in 404 s with a 1,800 s limit.
   - [X] **9.4.divbug.94.e_walauto** Fixed WAL autocheckpoint signs and commands and enabled Tcl-only `SQLITE_NO_SYNC`.
   - [X] **9.4.divbug.94.e_fkey** `e_fkey` passes all 940 checks under Tcl `SQLITE_NO_SYNC` and is now pas-strict.
-  - [X] **9.4.divbug.94.sort4** `sort4` passes with a 300 s timeout after fixing `strftime('%s')` and NULL dates.
+  - [X] **9.4.divbug.94.sort4** `sort4` is strict after `strftime('%s')` and NULL date fixes. All 10 checks pass.
   - [X] **9.4.divbug.94.date** `date.test` is strict after local time, offset, calendar shift and rounding fixes.
 - [X] **9.4.divbug.95** `windowE-2.1` reports the correct OVER error for functions without `xValue` (resolve.c:1240).
-- [X] **9.4.divbug.96** `ioerr.test` passes 3,041 checks after VACUUM propagates injected I/O errors (see .001).
+- [X] **9.4.divbug.96** `ioerr` is strict with 3,255 checks after VACUUM propagates injected I/O errors.
   - [X] **9.4.divbug.96.001** `sqlite3_backup_step` propagates commit phase two errors (`ioerr-2.172.3`, backup.c:535).
 - [X] **9.4.divbug.97** Deferring `NC_UEList` stops recursive alias expansion in `window1-61.1` (resolve.c:1948–1979).
   - [X] **9.4.divbug.97.a** `window1.test` is strict after window scope and `iOrderByCol` fixes (resolve.c:1818).
@@ -1079,9 +1076,9 @@ regressions without human triage.
   - [X] **9.4.divbug.97.e** Window subqueries validate HAVING before inheriting `SF_Aggregate` (window.c:797–805).
   - [X] **9.4.divbug.97.f** `INSERT INTO dst SELECT max(1) OVER () UNION ALL SELECT 2` stores 1 and 2 (insert.c:953).
 - [X] **9.4.divbug.98** `recover` and `avfs` use `bin/passqlite3` via `TESTFIXTURE_HOME`. `sqldiff1` needs `sqldiff`.
-- [X] **9.4.divbug.99** `soak -timeout 1` passes (300 s cap). `sqlthread` is unported. `fuzz` times out (9.4.divbug.94).
+- [X] **9.4.divbug.99** `soak -timeout 1` passes under its 300 s cap. See 9.4.port.threads for `sqlthread`.
 - [X] **9.4.divbug.100** WAL recovery passes under the `walcrash` (1,200 s) and `walcrash3` (7,200 s) watchdogs.
-- [~] **9.4.divbug.101** `fts3corrupt6.test` passes 7/7 after `printf` precision fixes. Strict promotion pending.
+- [X] **9.4.divbug.101** `fts3corrupt6` is strict after the `printf` precision fixes. All 7 checks pass.
 
 ---
 

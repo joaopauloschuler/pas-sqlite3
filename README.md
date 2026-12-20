@@ -79,13 +79,16 @@ The native `build.sh` leaves it unchanged.
 ./src/tests/build_tcl_lib.sh && ./src/tests/build_tcl_driver.sh && ./bin/TclTestDriver --gate strict
 ```
 
-**Rerun the default Tcl feature tests**
+**Run the recommended strict gate with default timeouts and failure logs**
 
 ```bash
-./bin/TclTestDriver --gate strict
+./bin/TclTestDriver --gate strict --fail-log-dir bin/tcl-failure-logs
 ```
 
 **Run general tcl tests**
+
+This example sets a uniform ten-minute limit per file. It shortens longer
+defaults, including those for `savepoint6` and `walcrash3`.
 
 ```bash
 ./bin/TclTestDriver --timeout 600000 --fail-log-dir bin/tcl-failure-logs
@@ -363,12 +366,12 @@ bin/TclTestDriver --filter select1 --gate strict
 
 #### Running the default feature sweep
 
-`TclTestDriver` selects the 983 `tcl-feature` entries in
-`src/tests/tcl/MANIFEST.txt` by default. They include 970 `pas-strict`,
-11 `pas-soft` and 2 `pas-skip` files. The other 189 `tcl-internal` and
-17 `tcl-perf` entries require explicit selection. The per-file watchdog
-defaults to 30 seconds with longer budgets for designated tests.
-`--timeout MS` overrides all budgets.
+`TclTestDriver` selects all 983 `tcl-feature` entries in
+`src/tests/tcl/MANIFEST.txt` by default. All are tagged `pas-strict`.
+The 189 `tcl-internal` and 17 `tcl-perf` entries require explicit selection.
+The watchdog defaults to 30 seconds per file. [Longer timeouts](src/tests/TclTestDriver.pas)
+cover slow tests, including 1,800 seconds each for `savepoint6` and `fuzz`.
+`--timeout MS` replaces every per-file limit.
 
 Regenerate the inventory with `sh src/tests/tcl/inventory.sh`. When the
 SQLite checkout includes its Fossil manifest, only listed upstream tests
