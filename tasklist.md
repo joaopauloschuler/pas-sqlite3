@@ -243,6 +243,8 @@ FPC porting traps that recur often enough to call out up-front:
     (btree.c:5257), then update both the registry and Tcl capability.
     The pager helper alone does not bypass the page cache.
   - [X] **6.41.4.d** Large-sector writes skip the locking page (pager.c:6180). `savepoint4.test` passes.
+  - [X] **6.41.4.e** Super-journal writes and playback use the locking page number (pager.c:1740,2337).
+  - [X] **6.41.4.f** Commit skips a trailing locking page when growing the database file (pager.c:6665).
 
 > NOTE (2026-05-22): securedel.test failures are NOT an engine porting gap — the
 > engine returns the correct `secure_delete` propagation when driven via the CLI;

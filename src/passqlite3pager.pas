@@ -3464,7 +3464,6 @@ var
   iHdrOff: i64;
   jrnlSize: i64;
   cksum: u32;
-  i: i32;
 begin
   if (zSuper = nil) or (pPager^.journalMode = PAGER_JOURNALMODE_MEMORY)
      or (isOpen(pPager^.jfd) = 0) then
@@ -3483,10 +3482,8 @@ begin
     pPager^.journalOff := journalHdrOffset(pPager);
   iHdrOff := pPager^.journalOff;
 
-  { PAGER_SJ_PGNO: max valid page number + 1 = $FFFFFFFF is used as sentinel
-    The actual C macro is: ((Pgno)((PENDING_BYTE/pageSize)+1))
-    For simplicity write $FFFFFFFF like SQLite does for super-journal pgno }
-  rc := write32bits(pPager^.jfd, iHdrOff, $FFFFFFFF);
+  { PAGER_SJ_PGNO marks the end of the rollback page records (pager.h:54). }
+  rc := write32bits(pPager^.jfd, iHdrOff, pPager^.lckPgno);
   if rc <> SQLITE_OK then Exit(rc);
   rc := sqlite3OsWrite(pPager^.jfd, zSuper, nSuper, iHdrOff + 4);
   if rc <> SQLITE_OK then Exit(rc);
@@ -3504,7 +3501,6 @@ begin
      and (jrnlSize > pPager^.journalOff) then
     rc := sqlite3OsTruncate(pPager^.jfd, pPager^.journalOff);
   Result := rc;
-  if i = 0 then; { suppress unused warning }
 end;
 
 { pager.c ~1809: addToSavepointBitvecs }
@@ -3653,7 +3649,7 @@ begin
   pOffset^ += pPager^.pageSize + 4 + isMainJrnl * 4;
 
   { Sanity check }
-  if (pg = 0) or (pg = u32(($ffffffff div u32(pPager^.pageSize)) + 1)) then
+  if (pg = 0) or (pg = pPager^.lckPgno) then
     Exit(SQLITE_DONE);
   if (pg > pPager^.dbSize) or ((pDone <> nil) and (sqlite3BitvecTest(pDone, pg) <> 0)) then
     Exit(SQLITE_OK);
@@ -4651,6 +4647,7 @@ var
   pList    : PPgHdr;
   pPageOne : PPgHdr;
   pPg      : PPgHdr;
+  nNew     : Pgno;
 begin
   rc := SQLITE_OK;
   pPageOne := nil;
@@ -4723,7 +4720,10 @@ begin
 
     if pPager^.dbSize > pPager^.dbFileSize then
     begin
-      rc := pager_truncate(pPager, pPager^.dbSize);
+      { pager.c:6665 — do not extend the file just for the locking page. }
+      nNew := pPager^.dbSize;
+      if nNew = pPager^.lckPgno then Dec(nNew);
+      rc := pager_truncate(pPager, nNew);
       if rc <> SQLITE_OK then goto commit_phase_one_exit;
     end;
 

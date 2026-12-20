@@ -38,6 +38,9 @@ program TestPagerRollback;
     T9  sqlite3PagerOpenSavepoint(1) → SQLITE_OK.
     T10 sqlite3PagerSavepoint RELEASE(0) → SQLITE_OK; nSavepoint drops to 0.
     T11 A large sector containing the locking page journals only its data pages.
+    T12 Both child journals use their own locking page as the super-journal marker.
+    T13 Rollback stops at the locking page even with more records on disk.
+    T14 Growing a truncated image skips a final locking page.
 
   Prints PASS/FAIL per test.  Exits 0 if ALL PASS, 1 on any failure.
 
@@ -79,11 +82,11 @@ begin
 end;
 
 { Open a writable pager on the given path.  Returns SQLITE_OK on success. }
-function OpenWritePager(const dbPath: string; out pPgr: PPager): i32;
+function OpenWritePager(const dbPath: string; out pPgr: PPager;
+  pageSize: u32 = PAGE_SIZE): i32;
 var
   pVfs : Psqlite3_vfs;
   vfsFlags: i32;
-  pageSize: u32;
 begin
   pPgr := nil;
   pVfs := sqlite3_vfs_find(nil);
@@ -94,7 +97,6 @@ begin
               0, 0, vfsFlags, @DummyReinit);
   if Result <> SQLITE_OK then Exit;
 
-  pageSize := PAGE_SIZE;
   Result := sqlite3PagerSetPagesize(pPgr, @pageSize, -1);
 end;
 
@@ -486,6 +488,171 @@ begin
   end;
 end;
 
+{ Start a transaction on a zero-filled database of the requested size. }
+function BeginWritePager(const path: string; out pPgr: PPager;
+  nPage, pageSize: u32): i32;
+begin
+  Result := OpenWritePager(path, pPgr, pageSize);
+  if Result = SQLITE_OK then Result := sqlite3OsTruncate(pPgr^.fd, nPage * pageSize);
+  if Result = SQLITE_OK then Result := sqlite3PagerSharedLock(pPgr);
+  if Result = SQLITE_OK then Result := sqlite3PagerBegin(pPgr, 0, 0);
+end;
+
+function FillDataPage(pPgr: PPager; pg: Pgno; value: u8): i32;
+var
+  pPg: PDbPage;
+begin
+  Result := sqlite3PagerGet(pPgr, pg, @pPg, 0);
+  if Result <> SQLITE_OK then Exit;
+  Result := sqlite3PagerWrite(pPg);
+  if Result = SQLITE_OK then
+    FillChar(sqlite3PagerGetData(pPg)^, pPgr^.pageSize, value);
+  sqlite3PagerUnref(pPg);
+end;
+
+{ ---- T12: pager.c:1740 writes the locking page before the shared filename ---- }
+procedure T12_SuperJournal;
+const
+  sizes: array[0..1] of u32 = (PAGE_SIZE, PAGE_SIZE div 2);
+var
+  paths: array[0..1] of string;
+  pagers: array[0..1] of PPager;
+  super, children: string;
+  fd: THandle;
+  i, rc: i32;
+  sz: i64;
+  marker: array[0..3] of u8;
+  value: u8;
+begin
+  paths[0] := GetTempFileName('', 'pgr');
+  paths[1] := GetTempFileName('', 'aux');
+  super := GetTempFileName('', 'pgr-mj');
+  children := paths[0] + '-journal'#0 + paths[1] + '-journal'#0;
+  pagers[0] := nil;
+  pagers[1] := nil;
+  try
+    fd := FileCreate(super);
+    if fd = THandle(-1) then begin Fail('T12', 'cannot create super-journal'); Exit; end;
+    rc := FileWrite(fd, children[1], Length(children));
+    FileClose(fd);
+    if rc <> Length(children) then begin Fail('T12', 'short super-journal write'); Exit; end;
+    for i := 0 to 1 do
+    begin
+      rc := BeginWritePager(paths[i], pagers[i], 2, sizes[i]);
+      if rc = SQLITE_OK then rc := FillDataPage(pagers[i], 2, $AB);
+      if rc = SQLITE_OK then rc := sqlite3PagerCommitPhaseOne(pagers[i], PChar(super), 0);
+      if rc = SQLITE_OK then rc := sqlite3OsRead(pagers[i]^.fd, @value, 1, sizes[i]);
+      if rc = SQLITE_OK then rc := sqlite3OsFileSize(pagers[i]^.jfd, @sz);
+      if rc = SQLITE_OK then
+        rc := sqlite3OsRead(pagers[i]^.jfd, @marker, 4, sz - Length(super) - 20);
+      if (rc <> SQLITE_OK) or (value <> $AB) then
+      begin
+        Fail('T12', 'phase one or read failed for child ' + IntToStr(i));
+        Exit;
+      end;
+      if sqlite3Get4byte(@marker[0]) <> PENDING_BYTE div sizes[i] + 1 then
+      begin
+        Fail('T12', 'unexpected marker ' + IntToHex(sqlite3Get4byte(@marker[0]), 8));
+        Exit;
+      end;
+    end;
+    for i := 0 to 1 do
+    begin
+      rc := sqlite3PagerRollback(pagers[i]);
+      if rc = SQLITE_OK then rc := sqlite3OsRead(pagers[i]^.fd, @value, 1, sizes[i]);
+      if (rc <> SQLITE_OK) or (value <> 0) or (FileExists(super) <> (i = 0)) then
+      begin
+        Fail('T12', 'rollback or super-journal cleanup failed for child ' + IntToStr(i));
+        Exit;
+      end;
+    end;
+    Pass('T12');
+  finally
+    for i := 0 to 1 do
+    begin
+      if pagers[i] <> nil then sqlite3PagerClose(pagers[i], nil);
+      FpUnlink(PChar(paths[i]));
+      FpUnlink(PChar(paths[i] + '-journal'));
+    end;
+    FpUnlink(PChar(super));
+  end;
+end;
+
+{ ---- T13: pager.c:2337 stops playback at PAGER_SJ_PGNO ---- }
+procedure T13_StopAtSuperJournal;
+var
+  path: string;
+  pPgr: PPager;
+  rc, pg: i32;
+  marker: array[0..3] of u8;
+  beforeMarker, afterMarker: u8;
+begin
+  path := GetTempFileName('', 'pgr');
+  try
+    rc := BeginWritePager(path, pPgr, 4, PAGE_SIZE);
+    if rc = SQLITE_OK then
+    begin
+      pPgr^.sectorSize := PAGE_SIZE;  { Keep the record order 2, 3, 4. }
+      sqlite3PagerSetFlags(pPgr, PAGER_SYNCHRONOUS_OFF);
+    end;
+    for pg := 2 to 4 do
+      if rc = SQLITE_OK then rc := FillDataPage(pPgr, pg, $AB);
+    if rc = SQLITE_OK then rc := sqlite3PagerCommitPhaseOne(pPgr, nil, 0);
+    { With nRec = $FFFFFFFF, records extend to EOF. Replace the middle page
+      number with a marker, leaving a valid but stale record after it. }
+    sqlite3Put4byte(@marker[0], PENDING_BYTE div PAGE_SIZE + 1);
+    if rc = SQLITE_OK then
+      rc := sqlite3OsWrite(pPgr^.jfd, @marker, 4, pPgr^.sectorSize + PAGE_SIZE + 8);
+    if rc = SQLITE_OK then rc := sqlite3PagerRollback(pPgr);
+    if rc = SQLITE_OK then rc := sqlite3OsRead(pPgr^.fd, @beforeMarker, 1, PAGE_SIZE);
+    if rc = SQLITE_OK then rc := sqlite3OsRead(pPgr^.fd, @afterMarker, 1, 3 * PAGE_SIZE);
+    if rc <> SQLITE_OK then
+      Fail('T13', 'pager operation returned ' + IntToStr(rc))
+    else if (beforeMarker <> 0) or (afterMarker <> $AB) then
+      Fail('T13', 'expected only page 2 to be restored')
+    else
+      Pass('T13');
+  finally
+    if pPgr <> nil then sqlite3PagerClose(pPgr, nil);
+    FpUnlink(PChar(path));
+    FpUnlink(PChar(path + '-journal'));
+  end;
+end;
+
+{ ---- T14: pager.c:6665 grows only to the last data page ---- }
+procedure T14_TruncateToLockingPage;
+var
+  path: string;
+  pPgr: PPager;
+  oldPendingByte: u32;
+  rc: i32;
+  sz: i64;
+begin
+  path := GetTempFileName('', 'pgr');
+  oldPendingByte := PENDING_BYTE;
+  sqlite3SetPendingByte(4 * PAGE_SIZE);
+  try
+    rc := BeginWritePager(path, pPgr, 2, PAGE_SIZE);
+    if rc = SQLITE_OK then rc := FillDataPage(pPgr, 6, $AB);
+    { As in INSERT INTO sqlite_dbpage VALUES(6, NULL) before commit. }
+    if rc = SQLITE_OK then sqlite3PagerTruncateImage(pPgr, 5);
+    if rc = SQLITE_OK then rc := sqlite3PagerCommitPhaseOne(pPgr, nil, 0);
+    if rc = SQLITE_OK then rc := sqlite3PagerCommitPhaseTwo(pPgr);
+    if rc = SQLITE_OK then rc := sqlite3OsFileSize(pPgr^.fd, @sz);
+    if rc <> SQLITE_OK then
+      Fail('T14', 'pager operation returned ' + IntToStr(rc))
+    else if sz <> 4 * PAGE_SIZE then
+      Fail('T14', 'expected four pages, got ' + IntToStr(sz) + ' bytes')
+    else
+      Pass('T14');
+  finally
+    if pPgr <> nil then sqlite3PagerClose(pPgr, nil);
+    sqlite3SetPendingByte(oldPendingByte);
+    FpUnlink(PChar(path));
+    FpUnlink(PChar(path + '-journal'));
+  end;
+end;
+
 { ---- main ---- }
 begin
   WriteLn('=== TestPagerRollback (Phase 3.B.2b) ===');
@@ -505,6 +672,9 @@ begin
   T9_OpenSavepoint;
   T10_SavepointRelease;
   T11_LockingPageInSector;
+  T12_SuperJournal;
+  T13_StopAtSuperJournal;
+  T14_TruncateToLockingPage;
 
   WriteLn;
   if gAllPass then
