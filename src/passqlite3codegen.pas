@@ -62918,65 +62918,22 @@ var
     sqlite3_str_appendf(@str, PAnsiChar(fmt), [v]);
   end;
 
-  { Apply width / flag padding to an integer-shaped digit string.
-    sign is '+' / '-' / #0 indicating any explicit sign that must hug the
-    digits when zero-pad is in effect. }
-  function ApplyIntWidth(const digits: AnsiString; sign: AnsiChar): AnsiString;
-  var
-    body: AnsiString;
-    pad:  i32;
-  begin
-    if sign <> #0 then body := sign + digits else body := digits;
-    if (not metaHaveWidth) or (Length(body) >= metaWidth) then
-    begin
-      Result := body; Exit;
-    end;
-    pad := metaWidth - Length(body);
-    if Pos('-', metaFlags) > 0 then
-      Result := body + StringOfChar(' ', pad)
-    else if (Pos('0', metaFlags) > 0) and not metaHavePrec then
-    begin
-      { zero-pad keeps the sign at the front, zeroes after }
-      if sign <> #0 then
-        Result := sign + StringOfChar('0', pad) + digits
-      else
-        Result := StringOfChar('0', pad) + digits;
-    end else
-      Result := StringOfChar(' ', pad) + body;
-  end;
-
-  { Insert thousand-separator commas into a digit string (no sign).
-    Mirrors printf.c:476..492 — every group of 3 trailing digits gets a
-    leading ',' inserted (only valid for radix-10). }
+  { printf.c:498..515. Group digits after any precision zeroes. }
   function InsertThousandSep(const digits: AnsiString): AnsiString;
-  var i, n: i32;
+  var ii, j, n: i32;
   begin
     n := Length(digits);
-    if n <= 3 then begin Result := digits; Exit; end;
-    Result := '';
-    for i := 1 to n do begin
-      if (i > 1) and (((n - i + 1) mod 3) = 0) then Result := Result + ',';
-      Result := Result + digits[i];
+    if n <= 3 then Exit(digits);
+    SetLength(Result, n + (n - 1) div 3);
+    j := 1;
+    for ii := 1 to n do begin
+      if (ii > 1) and (((n - ii + 1) mod 3) = 0) then begin
+        Result[j] := ',';
+        Inc(j);
+      end;
+      Result[j] := digits[ii];
+      Inc(j);
     end;
-  end;
-
-  function FmtSignedInt(v: i64): AnsiString;
-  var
-    sign: AnsiChar;
-    digits: AnsiString;
-  begin
-    if v < 0 then begin
-      sign := '-'; digits := IntToStr(u64(-v));
-    end else begin
-      digits := IntToStr(v);
-      if Pos('+', metaFlags) > 0 then sign := '+'
-      else if Pos(' ', metaFlags) > 0 then sign := ' '
-      else sign := #0;
-    end;
-    if metaHavePrec and (Length(digits) < metaPrec) then
-      digits := StringOfChar('0', metaPrec - Length(digits)) + digits;
-    if Pos(',', metaFlags) > 0 then digits := InsertThousandSep(digits);
-    Result := ApplyIntWidth(digits, sign);
   end;
 
   procedure App(const as_: AnsiString); inline;
@@ -63014,10 +62971,10 @@ var
     for j := 0 to k - 1 do Result[k - j] := buf[j];
   end;
 
-  { Truncate source s for the %q/%Q/%w escape ops per printf.c:871..882: the
+  { For %s, %z, %q, %Q and %w (printf.c:823..838,871..882), the
     precision counts INPUT bytes (or characters when the '!' alt-form-2 flag
     is present).  Returns the (possibly shortened) source string. }
-  function TruncEscSrc(const src: AnsiString): AnsiString;
+  function TruncText(const src: AnsiString): AnsiString;
   var ii, kk: i32;
   begin
     if not metaHavePrec then begin Result := src; Exit; end;
@@ -63035,7 +62992,7 @@ var
   end;
 
   { printf.c:838..845,1022..1029. Count UTF-8 characters for %c and
-    !-escaped text. Radix fields have only ASCII digits and prefixes. }
+    text with the '!' flag. Integer fields contain only ASCII bytes. }
   procedure AppWidth(const body: AnsiString);
   var w, ii: i32;
   begin
@@ -63049,6 +63006,58 @@ var
     App(body);
     if (w > 0) and (Pos('-', metaFlags) > 0) then
       sqlite3_str_appendchar(@str, w, ' ');
+  end;
+
+  { printf.c:413..526. A zero flag raises precision even when the
+    format also supplies a precision. Only a sign counts against the
+    digit width. Radix prefixes are applied after padding. }
+  procedure AppInteger(v: i64);
+  var
+    digits, prefix: AnsiString;
+    groupDigits: Boolean;
+    nTemp: i64;
+    ii: i32;
+  begin
+    prefix := '';
+    groupDigits := (c in ['d', 'i', 'u']) and (Pos(',', metaFlags) > 0);
+    case c of
+      'd', 'i': begin
+        if v < 0 then begin
+          prefix := '-';
+          digits := IntToStr(u64(-v));
+        end else begin
+          digits := IntToStr(v);
+          for ii := 1 to Length(metaFlags) do
+            if metaFlags[ii] in ['+', ' '] then prefix := metaFlags[ii];
+        end;
+      end;
+      'u': digits := IntToStr(u64(v));
+      'o': digits := OctStr(u64(v));
+    else
+      digits := HexStr(u64(v), c <> 'x');
+    end;
+
+    if (Pos('0', metaFlags) > 0) and (metaPrec < metaWidth - Length(prefix)) then
+      metaPrec := metaWidth - Length(prefix);
+    { printfTempBuf checks the temporary size before zero filling. }
+    if metaPrec >= SQLITE_PRINT_BUF_SIZE - 10 - SQLITE_PRINT_BUF_SIZE div 3 then begin
+      nTemp := i64(metaPrec) + 10;
+      if groupDigits then Inc(nTemp, metaPrec div 3);
+      if (nTemp > str.nAlloc) and (nTemp > str.mxAlloc) then begin
+        sqlite3StrAccumSetError(@str, SQLITE_TOOBIG);
+        Exit;
+      end;
+    end;
+    if metaPrec > Length(digits) then
+      digits := StringOfChar('0', metaPrec - Length(digits)) + digits;
+    if groupDigits then digits := InsertThousandSep(digits);
+    if (Pos('#', metaFlags) > 0) and (v <> 0) then
+      case c of
+        'o': prefix := '0';
+        'X': prefix := '0X';
+        'x', 'p': prefix := '0x';
+      end;
+    AppWidth(prefix + digits);
   end;
 
 begin
@@ -63093,49 +63102,11 @@ begin
     end else
       pVal := nil;
     case c of
-      'd', 'i': begin
+      'd', 'i', 'u', 'x', 'X', 'o', 'p': begin
         Inc(p);
         if pVal <> nil then v64 := sqlite3_value_int64(Psqlite3_value(pVal))
         else v64 := 0;
-        App(FmtSignedInt(v64));
-      end;
-      'u': begin
-        Inc(p);
-        if pVal <> nil then v64 := sqlite3_value_int64(Psqlite3_value(pVal))
-        else v64 := 0;
-        s := IntToStr(u64(v64));
-        if Pos(',', metaFlags) > 0 then s := InsertThousandSep(s);
-        App(ApplyIntWidth(s, #0));
-      end;
-      'x', 'X', 'o', 'p': begin
-        { printf.c:413..526. SQL radix conversions take a full-width
-          integer. Precision pads the digits before the alternate prefix
-          and space padding. A zero flag raises precision to the width. }
-        Inc(p);
-        if pVal <> nil then v64 := sqlite3_value_int64(Psqlite3_value(pVal))
-        else v64 := 0;
-        if (Pos('0', metaFlags) > 0) and (metaPrec < metaWidth) then
-          metaPrec := metaWidth;
-        { printfTempBuf (printf.c:154..171,469..479) checks the temporary
-          allocation against the SQL length limit before zero filling. }
-        if (metaPrec >= SQLITE_PRINT_BUF_SIZE - 10 - SQLITE_PRINT_BUF_SIZE div 3)
-           and (i64(metaPrec) + 10 > str.nAlloc)
-           and (i64(metaPrec) + 10 > str.mxAlloc) then begin
-          sqlite3StrAccumSetError(@str, SQLITE_TOOBIG);
-          Break;
-        end;
-        if c = 'o' then s := OctStr(u64(v64))
-        else s := HexStr(u64(v64), c <> 'x');
-        if metaPrec > Length(s) then
-          s := StringOfChar('0', metaPrec - Length(s)) + s;
-        if (Pos('#', metaFlags) > 0) and (v64 <> 0) then
-          case c of
-            'o': s := '0' + s;
-            'X': s := '0X' + s;
-          else
-            s := '0x' + s;
-          end;
-        AppWidth(s);
+        AppInteger(v64);
       end;
       'n': begin
         { %n — etSIZE.  printf.c:740..745: under bArgList it stores nothing,
@@ -63151,55 +63122,13 @@ begin
         AppFloat(c, vDbl);
       end;
       's', 'z': begin
-        { %s — honour width / precision per printf.c et_STRING.  %z
-          (etDYNSTRING) is interchangeable with %s in the SQL printf path:
-          printf.c:794..823 takes getTextArg + sets xtype=etSTRING under
-          bArgList (R-17002-27534).  Precision
-          truncates the source string to that many bytes; width pads
-          (left-aligned with '-' flag, otherwise right-aligned with spaces).
-          The '!' alt-form-2 flag (printf.c:769..776, 838..844) treats
-          width / precision as UTF-8 character counts instead of bytes. }
+        { printf.c:794..845,1022..1029. SQL %z aliases %s. Append
+          padding separately so StrAccum grows at the same boundaries. }
         Inc(p);
-        if pVal <> nil then begin
-          zStr := sqlite3_value_text(Psqlite3_value(pVal));
-          if zStr = nil then s := '' else s := AnsiString(zStr);
-          if Pos('!', metaFlags) > 0 then begin
-            { Truncate by character count: walk UTF-8 and stop at metaPrec. }
-            if metaHavePrec then begin
-              i := 1; nOut := 0;
-              while (i <= Length(s)) and (nOut < metaPrec) do begin
-                Inc(i);
-                while (i <= Length(s)) and ((Byte(s[i]) and $C0) = $80) do Inc(i);
-                Inc(nOut);
-              end;
-              SetLength(s, i - 1);
-            end;
-            if metaHaveWidth then begin
-              { Count glyphs in s. }
-              i := 1; nOut := 0;
-              while i <= Length(s) do begin
-                Inc(nOut); Inc(i);
-                while (i <= Length(s)) and ((Byte(s[i]) and $C0) = $80) do Inc(i);
-              end;
-              if nOut < metaWidth then begin
-                if Pos('-', metaFlags) > 0 then
-                  s := s + StringOfChar(' ', metaWidth - nOut)
-                else
-                  s := StringOfChar(' ', metaWidth - nOut) + s;
-              end;
-            end;
-          end else begin
-            if metaHavePrec and (Length(s) > metaPrec) then
-              SetLength(s, metaPrec);
-            if metaHaveWidth and (Length(s) < metaWidth) then begin
-              if Pos('-', metaFlags) > 0 then
-                s := s + StringOfChar(' ', metaWidth - Length(s))
-              else
-                s := StringOfChar(' ', metaWidth - Length(s)) + s;
-            end;
-          end;
-          App(s);
-        end else AppWidth('');
+        if pVal <> nil then zStr := sqlite3_value_text(Psqlite3_value(pVal))
+        else zStr := nil;
+        if zStr = nil then AppWidth('')
+        else AppWidth(TruncText(AnsiString(zStr)));
       end;
       'c': begin
         { %c — first UTF-8 character of textified arg per printf.c:751..793
@@ -63252,11 +63181,11 @@ begin
         Inc(p);
         if pVal <> nil then begin
           if sqlite3_value_type(Psqlite3_value(pVal)) = SQLITE_NULL then
-            AppWidth('(NULL)')
+            AppWidth(TruncText('(NULL)'))
           else begin
             zStr := sqlite3_value_text(Psqlite3_value(pVal));
             if zStr = nil then zStr := '';
-            s := TruncEscSrc(AnsiString(zStr));
+            s := TruncText(AnsiString(zStr));
             body := '';
             for i := 1 to Length(s) do begin
               if s[i] = '''' then body := body + '''';
@@ -63264,7 +63193,7 @@ begin
             end;
             AppWidth(body);
           end;
-        end else AppWidth('(NULL)');
+        end else AppWidth(TruncText('(NULL)'));
       end;
       'w': begin
         { %w — escape internal `"` characters by doubling them; no outer quotes.
@@ -63272,11 +63201,11 @@ begin
         Inc(p);
         if pVal <> nil then begin
           if sqlite3_value_type(Psqlite3_value(pVal)) = SQLITE_NULL then
-            AppWidth('(NULL)')
+            AppWidth(TruncText('(NULL)'))
           else begin
             zStr := sqlite3_value_text(Psqlite3_value(pVal));
             if zStr = nil then zStr := '';
-            s := TruncEscSrc(AnsiString(zStr));
+            s := TruncText(AnsiString(zStr));
             body := '';
             for i := 1 to Length(s) do begin
               if s[i] = '"' then body := body + '"';
@@ -63284,7 +63213,7 @@ begin
             end;
             AppWidth(body);
           end;
-        end else AppWidth('(NULL)');
+        end else AppWidth(TruncText('(NULL)'));
       end;
       'Q': begin
         { %Q — wrap in single-quotes, doubling internal '.
@@ -63292,11 +63221,11 @@ begin
         Inc(p);
         if pVal <> nil then begin
           if sqlite3_value_type(Psqlite3_value(pVal)) = SQLITE_NULL then
-            AppWidth('NULL')
+            AppWidth(TruncText('NULL'))
           else begin
             zStr := sqlite3_value_text(Psqlite3_value(pVal));
             if zStr = nil then zStr := '';
-            s := TruncEscSrc(AnsiString(zStr));
+            s := TruncText(AnsiString(zStr));
             body := '''';
             for i := 1 to Length(s) do begin
               if s[i] = '''' then body := body + '''';
@@ -63305,7 +63234,7 @@ begin
             body := body + '''';
             AppWidth(body);
           end;
-        end else AppWidth('NULL');
+        end else AppWidth(TruncText('NULL'));
       end;
     else
       { Unknown specifier — printf.c:1009..1012 (default xtype==etINVALID)

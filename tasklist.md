@@ -290,9 +290,10 @@ Windows-only entry points (`sqlite3_win32_*`) and pure typedefs are excluded.
     `INSERT INTO k VALUES(1)` succeeds with the linked C library's default
     lookaside. With lookaside disabled, C reports SQLITE_TOOBIG, as do
     the C testfixture and Pascal (build.c:5480, printf.c:1084–1129).
-    At length limit 200, Pascal and C without lookaside return NULL for
-    `printf('%200X',100)` and `printf('%201X',100)`. With lookaside the C
-    fixture returns 200 bytes for the first and SQLITE_TOOBIG for the second.
+    At length limit 200, `b6c987f` matched the default C fixture for
+    `printf('%200X',100)` (200 bytes) and `printf('%201X',100)` (SQLITE_TOOBIG).
+    Since `ddf6f67`, SQL printf uses StrAccum and returns NULL for both,
+    matching C with lookaside disabled (malloc.c:355,643,699).
 
 ---
 

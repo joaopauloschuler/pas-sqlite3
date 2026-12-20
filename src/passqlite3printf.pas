@@ -947,14 +947,15 @@ end;
   Caller stitches the prefix on via emitField.  charSet is 'e' or 'E'
   for the exponent letter when xtype = etEXP.  isFloat = True for %f
   (etFLOAT), False = %e/%E (etEXP).  isGeneric = True = %g/%G. }
-procedure renderFloat(var dec: TFpDecode;
+function renderFloat(var dec: TFpDecode;
   isFloat, isGeneric: Boolean; eChar: AnsiChar;
   precision: i32; flagAlt, flagAlt2: Boolean;
-  out body: AnsiString; out usePrefix: Boolean;
-  flagThousand: Boolean = False);
+  out body: AnsiString; flagThousand: Boolean = False;
+  a: PSqlite3Str = nil; width: i32 = 0): Boolean;
 var
   flag_rtz, flag_dp: Boolean;
   exp, e2, j, nn: i32;
+  szBufNeeded: i64;
   buf: AnsiString;
   procedure Put(c: AnsiChar); inline;
   begin buf := buf + c; end;
@@ -982,8 +983,8 @@ var
     Put(AnsiChar(Byte((ex mod 10) + Ord('0'))));
   end;
 begin
+  Result := True;
   buf := '';
-  usePrefix := True;
   exp := dec.iDP - 1;
 
   if isGeneric then begin
@@ -1002,6 +1003,19 @@ begin
 
   if isFloat then e2 := dec.iDP - 1
   else            e2 := 0;
+
+  { printf.c:603..630. Reserve after resolving %g into fixed or
+    exponential notation. Only fixed notation has extra integer digits. }
+  if a <> nil then begin
+    szBufNeeded := i64(precision) + i64(width) + 10;
+    if e2 > 0 then begin
+      Inc(szBufNeeded, e2);
+      if flagThousand then Inc(szBufNeeded, (e2 + 2) div 3);
+    end;
+    if i64(a^.nChar) + szBufNeeded >= a^.nAlloc then
+      strAccumEnlarge(a, szBufNeeded);
+    if a^.accError <> 0 then Exit(False);
+  end;
 
   flag_dp := (precision > 0) or flagAlt or flagAlt2;
 
@@ -1077,7 +1091,6 @@ var
   body:     AnsiString;
   prefix:   AnsiString;
   outStr:   AnsiString;
-  usePref:  Boolean;
   mxRound:  i32;
   i, n:     i32;
 begin
@@ -1090,9 +1103,8 @@ begin
     if s.sign = '-' then outStr := '-Inf' else outStr := 'Inf';
   end else begin
     if s.sign = '-' then prefix := '-';
-    renderFloat(s, False, True, 'e', iRound, False, isAltform2, body, usePref);
-    if usePref then outStr := prefix + body
-    else            outStr := body;
+    renderFloat(s, False, True, 'e', iRound, False, isAltform2, body);
+    outStr := prefix + body;
   end;
   n := Length(outStr);
   if n > sz - 1 then n := sz - 1;
@@ -1131,9 +1143,7 @@ var
   fIsGeneric:  Boolean;
   fIRound,
   fMxRound:    i32;
-  fNeedSign:   Boolean;
   fSpecial:    Boolean;
-  szBufNeeded: i64;
   isNeg:       Boolean;
   body:        AnsiString;
   prefix:      AnsiString;
@@ -1592,23 +1602,11 @@ begin
             else if spaceFlag then prefix := ' '
             else prefix := '';
 
-            { printf.c:624..629 — szBufNeeded folds the field width in, and a
-              request that cannot fit (vs mxAlloc) sets TOOBIG and bails BEFORE
-              rendering.  Without this guard a rogue width/precision (e.g.
-              %*.*f with width 2e9) would O(n^2)-render then pad (printf-2.1.2.10).
-              MAX(iDP-1,0) bounds the integer-part digit count; doubles cap iDP
-              near 340 so this never spuriously trips. }
-            if fpDec.iDP - 1 > 0 then szBufNeeded := fpDec.iDP - 1
-            else szBufNeeded := 0;
-            szBufNeeded := szBufNeeded + i64(prec) + i64(width) + 10;
-            if (i64(a^.nChar) + szBufNeeded >= a^.nAlloc)
-               and (strAccumEnlarge(a, szBufNeeded) = 0) then begin
+            if not renderFloat(fpDec, fIsFloat, fIsGeneric, fEChar, prec,
+                               altFlag, altForm2, body, thousand, a, width) then begin
               Inc(p);
               Continue;
             end;
-
-            renderFloat(fpDec, fIsFloat, fIsGeneric, fEChar, prec,
-                        altFlag, altForm2, body, fNeedSign, thousand);
           end;
 
           { Width / pad.  emitField with isString=False handles zero-pad
