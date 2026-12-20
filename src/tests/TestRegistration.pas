@@ -330,6 +330,37 @@ begin
     'circular reference: v', -1);
   CheckError('SELECT likelihood(1,(WITH v(x,y) AS (SELECT 1) SELECT * FROM v))',
     'table v has 1 values for 2 columns', -1);
+  { 9.4.8.f.1.g. Direct C prepare probes (select.c:6369..6382,
+    resolve.c:1306,1917..1953). Expansion checks tables and CTE widths
+    before the call, but the literal first argument stops the name walk. }
+  ExpectEq(sqlite3_exec(db, 'CREATE TABLE q(x); INSERT INTO q VALUES(22)',
+    nil, nil, nil), SQLITE_OK, 'nested argument fixture');
+  CheckError('SELECT likelihood(1,(WITH v AS (SELECT missing FROM q) SELECT * FROM v))',
+    badProbability, 7);
+  CheckError('SELECT likelihood(1,(SELECT * FROM (SELECT missing FROM q)))', badProbability, 7);
+  CheckError('SELECT likelihood(1,(SELECT * FROM (SELECT missing FROM q) JOIN absent))',
+    'no such table: absent', -1);
+  CheckError('SELECT likelihood(1,(SELECT * FROM json_each((SELECT * FROM absent))))',
+    'no such table: absent', -1);
+  CheckError('SELECT likelihood(1,(WITH v(a,b) AS (SELECT missing FROM q) SELECT * FROM v))',
+    'table v has 1 values for 2 columns', -1);
+  { A visited subquery resolves the first FROM body before stopping
+    on the pending error. A nested call can also reach argument two. }
+  CheckError('SELECT likelihood((WITH v AS (SELECT missing FROM q) SELECT * FROM v),invalid)',
+    'no such column: missing', 37);
+  CheckError('SELECT likelihood(abs(0),(SELECT * FROM (SELECT missing FROM q)))',
+    'no such column: missing', 48);
+  CheckError('SELECT likelihood((SELECT * FROM (SELECT x,missing FROM q)),invalid)',
+    badProbability, 7);
+  CheckError('SELECT likelihood((SELECT * FROM (SELECT missing FROM q) LIMIT 1),invalid)',
+    badProbability, 7);
+  rc := sqlite3_prepare_v2(db,
+    'SELECT likelihood((WITH v AS (SELECT x FROM q) SELECT * FROM (SELECT * FROM v)),0.5)',
+    -1, @stmt, nil);
+  if rc = SQLITE_OK then rc := sqlite3_step(stmt);
+  Expect((rc = SQLITE_ROW) and (sqlite3_column_int(stmt, 0) = 22),
+    'valid probability preserves the nested argument');
+  sqlite3_finalize(stmt);
   ExpectEq(sqlite3_exec(db, 'CREATE VIEW bad AS SELECT * FROM absent',
     nil, nil, nil), SQLITE_OK, 'deferred view fixture');
   CheckError('SELECT likelihood(1,(SELECT * FROM bad))', 'no such table: main.absent', -1);

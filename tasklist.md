@@ -628,7 +628,7 @@ regressions without human triage.
       - [X] **9.4.8.f.1.d** Rename resolves inline window expressions (`alterqf` strict, resolve.c:1303–1326).
       - [X] **9.4.8.f.1.e** `likelihood()` validates the probability argument first (`altertab` 21.1–3, resolve.c:1130).
       - [X] **9.4.8.f.1.f** Call arguments expand CTEs and views before validation (select.c:5793–5840,6040–6073).
-      - [ ] **9.4.8.f.1.g** The Pascal expander also resolves columns inside CTE and FROM subquery bodies. With `CREATE TABLE q(x);`, both `SELECT likelihood(1,(WITH v AS (SELECT missing FROM q) SELECT * FROM v));` and `SELECT likelihood(1,(SELECT * FROM (SELECT missing FROM q)));` report `no such column: missing` as at fd3d8f1. C reports the invalid probability. Compare expansion and name resolution in select.c:6369–6382 and resolve.c:1917–1953.
+      - [X] **9.4.8.f.1.g** `likelihood()` defers CTE and FROM subquery column lookup (resolve.c:1917–1953).
     - [ ] **9.4.8.f.2** sweep shard 2/5 — rows 47–92
       - [X] **9.4.8.f.2.a** `group_concat` and `string_agg` handle empty sliding frames (`func` 24.8–14, func.c:2177).
       - [X] **9.4.8.f.2.b** VDBE halt frees cursors, registers, trigger frames and auxdata (`func` 12, vdbeaux.c:2796).

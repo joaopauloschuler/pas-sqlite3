@@ -10656,22 +10656,7 @@ begin
   Result := WRC_Continue;
 end;
 
-{ select.c:5996..6087,6369..6382 — a failed function call can leave a
-  whole argument unvisited. Expand its sources in the enclosing SELECT
-  so that referenced CTEs and views get their normal expansion checks.
-  Keep the WITH in scope for expression subqueries visited by the walker. }
-function expandFunctionSubquery(pWalker: PWalker; pSel: PSelect): i32; cdecl;
-var
-  pPrs: PParse;
-begin
-  if (pSel^.selFlags and SF_HasTypeInfo) <> 0 then Exit(WRC_Prune);
-  pPrs := pWalker^.pParse;
-  if (pSel^.selFlags and SF_Expanded) = 0 then
-    sqlite3SelectExpand(pPrs, pSel, pWalker^.u.pNC);
-  if pPrs^.nErr <> 0 then Exit(WRC_Abort);
-  if pSel^.pWith <> nil then sqlite3WithPush(pPrs, pSel^.pWith, 0);
-  Result := WRC_Continue;
-end;
+function expandExprSubquery(pWalker: PWalker; pSel: PSelect): i32; cdecl; forward;
 
 function checkExprListSources(pParse: PParse; pList: PExprList;
   pOuterNC: PNameContext = nil): i32;
@@ -10689,8 +10674,10 @@ begin
     w.xSelectCallback := @checkExprSources
   else
   begin
+    { A failed call can leave an argument unvisited. Expand its CTEs
+      and FROM subqueries without resolving their result expressions. }
     w.u.pNC := pOuterNC;
-    w.xSelectCallback := @expandFunctionSubquery;
+    w.xSelectCallback := @expandExprSubquery;
   end;
   w.xSelectCallback2 := @sqlite3SelectPopWith;
   savedWith := pParse^.pWith;
@@ -12917,13 +12904,8 @@ var
           sqlite3SelectExpand(pParse, pInner, @sSelectNC);
           Inc(pParse^.nErr, nErrBefore);
         end;
-        { misc5-6.2 — preserve a new expansion error. resolve.c:1917..1937
-          also stops on a pending error after resolving a FROM subquery,
-          before walking the result expressions. }
+        { misc5-6.2 — preserve a new expansion error. }
         if (pParse^.nErr > nErrBefore) or (pParse^.db^.mallocFailed <> 0) then Exit;
-        if (nErrBefore <> 0) and (pInner^.pSrc <> nil) then
-          for i := 0 to pInner^.pSrc^.nSrc - 1 do
-            if SrcItemIsSubquery(SrcListItems(pInner^.pSrc)[i].fg) then Exit;
         { Check bare references in every arm of a compound SELECT. }
         if p^.pSrc <> nil then
         begin
@@ -12992,7 +12974,7 @@ var
           end;
         end;
         sqlite3ResolveSelectNames(pParse, pInner, @sSelectNC);
-        sqlite3SelectAddTypeInfo(pParse, pInner);
+        if pParse^.nErr = 0 then sqlite3SelectAddTypeInfo(pParse, pInner);
         { resolve.c:1368..1391 — count only references made while resolving
           the SELECT. An IN left operand may depend on the outer row even
           when the right-hand subquery can be cached. }
@@ -13425,6 +13407,9 @@ var
 var
   pTopSel:    PSelect;
   pSavedWith: PWith;
+  pFrom:      PSrcItem;
+  pSub:       PSelect;
+  zSavedContext: PAnsiChar;
   isCompound: Boolean;
   deferOB:    Boolean;
   isAgg:      Boolean;
@@ -13435,6 +13420,31 @@ var
 begin
   if (pParse = nil) or (p = nil) then Exit;
   if pParse^.db^.mallocFailed <> 0 then Exit;
+  { resolve.c:1457,1882..1926. A call error can still allow its argument
+    walk to reach an expanded SELECT. TK_LIMIT aborts on the pending error.
+    Otherwise resolve the first FROM subquery before testing nErr,
+    recursively, so only names actually reached can replace the error. }
+  if pParse^.nErr <> 0 then
+  begin
+    if p^.pLimit <> nil then Exit;
+    if p^.pSrc <> nil then
+      for i_ := 0 to p^.pSrc^.nSrc - 1 do
+      begin
+        pFrom := @SrcListItems(p^.pSrc)[i_];
+        if not SrcItemIsSubquery(pFrom^.fg) then Continue;
+        pSub := pFrom^.u4.pSubq^.pSelect;
+        if (pSub^.selFlags and SF_HasTypeInfo) = 0 then
+        begin
+          zSavedContext := pParse^.zAuthContext;
+          if pFrom^.zName <> nil then pParse^.zAuthContext := pFrom^.zName;
+          if pOuterNC <> nil then Inc(pOuterNC^.nNestedSelect);
+          sqlite3ResolveSelectNames(pParse, pSub, pOuterNC);
+          if pOuterNC <> nil then Dec(pOuterNC^.nNestedSelect);
+          pParse^.zAuthContext := zSavedContext;
+        end;
+        Exit;
+      end;
+  end;
   pInnerNC := nil;
   { In C, selectExpander visits expression subqueries before the WITH
     stack is popped. This resolver expands them lazily in ResolveExpr.
@@ -31218,8 +31228,8 @@ begin
   end;
 end;
 
-{ When a fixed CTE width is already invalid, complete expansion but
-  do not resolve nested result expressions (select.c:5793..5831). }
+{ When a fixed CTE width is already invalid or a call error is pending,
+  complete expansion without resolving nested result expressions. }
 procedure expandSelect(pParse: PParse; pSelect: PSelect;
   pOuterNC: PNameContext; expandOnly: Boolean); forward;
 
@@ -31767,10 +31777,11 @@ begin
   Result := WRC_Continue;
 end;
 
-{ Normally the resolver visits expression subqueries. When stopping
-  after expansion, check their sources here too (walker.c:133..152). }
+{ select.c:5972..5975,6369..6382. expandSelect walks the entire compound
+  and its children with the appropriate WITH in scope. }
 function expandExprSubquery(pWalker: PWalker; pSel: PSelect): i32; cdecl;
 begin
+  if (pSel^.selFlags and (SF_Expanded or SF_HasTypeInfo)) <> 0 then Exit(WRC_Prune);
   expandSelect(pWalker^.pParse, pSel, pWalker^.u.pNC, True);
   if pWalker^.pParse^.nErr <> 0 then Exit(WRC_Abort);
   Result := WRC_Prune;
@@ -32423,6 +32434,9 @@ begin
     while pCur <> nil do
     begin
       if sqlite3WalkSelectExpr(@w, pCur) = WRC_Abort then Exit;
+      { walker.c:166..183. Prune expanded FROM subqueries but visit
+        expressions in the arguments of table-valued functions. }
+      if sqlite3WalkSelectFrom(@w, pCur) = WRC_Abort then Exit;
       pCur := pCur^.pPrior;
     end;
   end;
