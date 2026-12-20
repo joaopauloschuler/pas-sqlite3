@@ -1978,6 +1978,17 @@ end;
 procedure modeChange(p: PShellState; eMode: u8); forward;
 function  processInput(p: PShellState): i32; forward;
 
+{ shell.c.in:1571..1582 — the spec pointers borrow their storage in
+  Pascal. Keep .explain across .mode batch, tty and --reset. }
+procedure modeFree(p: PShellMode);
+var autoExplain: u8;
+begin
+  autoExplain := p^.autoExplain;
+  FillChar(p^, SizeOf(TShellMode), 0);
+  p^.spec.iVersion := 1;
+  p^.autoExplain := autoExplain;
+end;
+
 procedure modeChangeBuiltin(p: PShellState; eMode: u8);
 var
   pI: ^TModeInfo;
@@ -2011,19 +2022,13 @@ begin
   if eMode < Length(aModeInfo) then
     modeChangeBuiltin(p, eMode)
   else if eMode = MODE_BATCH then begin
-    { shell.c.in:1671..1675 — modeFree() zeroes the whole mode before
-      rebuilding from MODE_List, so stale seps/limits do not leak. }
     savedFlags := p^.mode.mFlags;
-    FillChar(p^.mode, SizeOf(p^.mode), 0);
-    p^.mode.spec.iVersion := 1;
-    p^.mode.autoExplain := 1;
+    modeFree(@p^.mode);
     modeChange(p, MODE_List);
     p^.mode.mFlags := savedFlags;
   end else if eMode = MODE_TTY then begin
     savedFlags := p^.mode.mFlags;
-    FillChar(p^.mode, SizeOf(p^.mode), 0);
-    p^.mode.spec.iVersion := 1;
-    p^.mode.autoExplain := 1;
+    modeFree(@p^.mode);
     modeChange(p, MODE_QBox);
     p^.mode.bAutoScreenWidth   := 1;
     p^.mode.spec.eText         := 7;       { QRF_TEXT_Relaxed }
@@ -3724,7 +3729,7 @@ begin
   Result := 80;
 end;
 
-{ shell_exec (shell.c.in:3244..3265, 3334..3349) formats with a local
+{ shell_exec (shell.c.in:3244..3265, 3329..3349) formats with a local
   copy of the active spec. PasQrf returns the text through pzOutput. }
 function renderQrf(p: PShellState; pStmt: PVdbe; eStyle: u8;
                    pzErr: PPAnsiChar): i32;
@@ -3763,6 +3768,13 @@ var
   rc: i32;
   isColumnar: Boolean;
 begin
+  { shell.c.in:3299,3329..3331 — explicit EXPLAIN overrides the
+    active output mode for this statement only. }
+  if p^.mode.autoExplain <> 0 then
+    case sqlite3_stmt_isexplain(pStmt) of
+      1: Exit(renderQrf(p, pStmt, QRF_STYLE_Explain, pzErr));
+      2: Exit(renderQrf(p, pStmt, QRF_STYLE_Eqp, pzErr));
+    end;
   if p^.mode.eMode = MODE_Split then
     Exit(renderQrf(p, pStmt, aModeInfo[MODE_Split].eStyle, pzErr));
 
@@ -5375,12 +5387,9 @@ begin
       end;
       chng := 1;
     end else if shOptionMatch(z, 'reset') then begin
-      { shell.c.in:8195..8198 — modeFree() then rebuild from the current
-        mode, wiping all accumulated option state. }
+      { shell.c.in:8195..8198 — rebuild the current mode's defaults. }
       savedMode := p^.mode.eMode;
-      FillChar(p^.mode, SizeOf(p^.mode), 0);
-      p^.mode.spec.iVersion := 1;
-      p^.mode.autoExplain := 1;
+      modeFree(@p^.mode);
       modeChange(p, savedMode);
     end else if shOptionMatch(z, 'screenwidth') or shOptionMatch(z, 'sw') then begin
       Inc(i);

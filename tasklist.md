@@ -1142,6 +1142,7 @@ partial landings cannot silently no-op.
   `SELECT abs(-9223372036854775808); SELECT abs(-9223372036854775808);` on one line.
   Pascal reports both SQL errors. C reports only the last SQL error, even when
   the second statement is `SELECT * FROM missing;` (shell.c.in:12316, qrf.c:129–135).
+- [X] **10.1b.2** Route explicit EXPLAIN and query plans through QRF unless `.explain off` (shell.c.in:3329).
 
 ### 10.1c Schema introspection dot-commands
 

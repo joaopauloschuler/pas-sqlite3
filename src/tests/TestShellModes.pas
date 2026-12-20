@@ -96,6 +96,53 @@ const
     'SELECT name FROM t;'#10 +
     'INSERT INTO t VALUES(NULL);'#10;
 
+  { Price lookup in demo/cli-demo.sql. The plan overrides column mode
+    and pinned headers only for the current statement. }
+  SCRIPT_PricePlan =
+    '.mode column'#10 +
+    '.headers on'#10 +
+    'CREATE TABLE books(title TEXT, usd INTEGER);'#10 +
+    'EXPLAIN QUERY PLAN SELECT title FROM books WHERE usd < 15;'#10 +
+    'CREATE INDEX by_price ON books(usd);'#10 +
+    'EXPLAIN QUERY PLAN SELECT title FROM books WHERE usd < 15;'#10 +
+    'SELECT 6 AS id, 1 AS qty;'#10;
+
+  SCRIPT_NestedPlan =
+    'CREATE TABLE t(x);'#10 +
+    '.mode json'#10 +
+    '/* plan */ EXPLAIN QUERY PLAN SELECT x FROM t UNION ALL SELECT x FROM t; ' +
+    'SELECT ''ok'' AS result;'#10 +
+    '.mode split'#10 +
+    'EXPLAIN QUERY PLAN SELECT x FROM t;'#10 +
+    'SELECT ''done'';'#10;
+
+  { shell.c.in:1572..1581 preserves autoExplain when resetting a mode. }
+  SCRIPT_ExplainModes =
+    '.explain off'#10 +
+    '.mode batch'#10 +
+    'EXPLAIN QUERY PLAN SELECT 1;'#10 +
+    '.mode tty'#10 +
+    'EXPLAIN QUERY PLAN SELECT 1;'#10 +
+    '.mode list --reset'#10 +
+    'EXPLAIN QUERY PLAN SELECT 1;'#10 +
+    '.explain on'#10 +
+    'EXPLAIN QUERY PLAN SELECT 1; SELECT 1;'#10 +
+    '.explain off'#10 +
+    '.explain auto'#10 +
+    'EXPLAIN QUERY PLAN SELECT 1; SELECT 1;'#10;
+
+  { Check the two layouts without depending on optional opcode comments
+    (SQLITE_ENABLE_EXPLAIN_COMMENTS, vdbeaux.c:2472). }
+  SCRIPT_Explain =
+    '.mode list'#10 +
+    '.testcase opcodes'#10 +
+    'EXPLAIN SELECT 1;'#10 +
+    '.check --glob "addr  opcode         p1    p2*comment*----  -------------*0     Init *ResultRow *Goto *"'#10 +
+    '.explain off'#10 +
+    '.testcase raw-opcodes'#10 +
+    'EXPLAIN SELECT 1;'#10 +
+    '.check --glob "0|Init|0|*|ResultRow|*|Goto|"'#10;
+
 var
   upstream: AnsiString;
 
@@ -111,6 +158,10 @@ begin
   DiffCase('all modes parity',  SCRIPT_AllModes,   upstream);
   DiffCase('mixed-type column', SCRIPT_MixedTypes, upstream);
   DiffCase('split mode',        SCRIPT_Split,      upstream);
+  DiffCase('indexed plans',     SCRIPT_PricePlan,    upstream);
+  DiffCase('nested plan',       SCRIPT_NestedPlan,   upstream);
+  DiffCase('explain modes',     SCRIPT_ExplainModes, upstream);
+  DiffCase('opcode layouts',    SCRIPT_Explain,      upstream);
 
   WriteLn;
   WriteLn(Format('TestShellModes: %d PASS / %d FAIL',
