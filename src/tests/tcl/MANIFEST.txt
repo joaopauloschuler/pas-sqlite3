@@ -341,7 +341,7 @@ tcl-feature	../sqlite3/test/fts3f.test
 tcl-feature	../sqlite3/test/fts3fault.test
 tcl-feature	../sqlite3/test/fts3fault2.test
 tcl-feature	../sqlite3/test/fts3fault3.test
-tcl-internal	../sqlite3/test/fts3first.test
+tcl-feature	../sqlite3/test/fts3first.test
 tcl-feature	../sqlite3/test/fts3fuzz001.test
 tcl-feature	../sqlite3/test/fts3integrity.test
 tcl-feature	../sqlite3/test/fts3join.test
@@ -353,7 +353,7 @@ tcl-feature	../sqlite3/test/fts3near.test
 tcl-feature	../sqlite3/test/fts3offsets.test
 tcl-feature	../sqlite3/test/fts3prefix.test
 tcl-feature	../sqlite3/test/fts3prefix2.test
-tcl-internal	../sqlite3/test/fts3query.test
+tcl-feature	../sqlite3/test/fts3query.test
 tcl-feature	../sqlite3/test/fts3rank.test
 tcl-internal	../sqlite3/test/fts3rnd.test
 tcl-feature	../sqlite3/test/fts3shared.test
@@ -1071,7 +1071,7 @@ tcl-feature	../sqlite3/test/vtab_alter.test
 tcl-internal	../sqlite3/test/vtab_err.test
 tcl-feature	../sqlite3/test/vtab_shared.test
 tcl-feature	../sqlite3/test/vtabdistinct.test
-tcl-internal	../sqlite3/test/vtabdrop.test
+tcl-feature	../sqlite3/test/vtabdrop.test
 tcl-feature	../sqlite3/test/vtabrhs1.test
 tcl-internal	../sqlite3/test/wal.test
 tcl-internal	../sqlite3/test/wal2.test

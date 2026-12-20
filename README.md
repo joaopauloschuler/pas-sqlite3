@@ -372,9 +372,9 @@ remains disabled, so the upstream `notify*.test` files still skip.
 
 #### Running the default feature sweep
 
-`TclTestDriver` selects all 1,005 `tcl-feature` entries in
+`TclTestDriver` selects all 1,008 `tcl-feature` entries in
 `src/tests/tcl/MANIFEST.txt` by default. All are tagged `pas-strict`.
-The 167 `tcl-internal` and 17 `tcl-perf` entries require explicit selection.
+The 164 `tcl-internal` and 17 `tcl-perf` entries require explicit selection.
 The watchdog defaults to 30 seconds per file. [Longer timeouts](src/tests/TclTestDriver.pas)
 cover slow tests, including 1,800 seconds each for `savepoint6` and `fuzz`.
 `--timeout MS` replaces every per-file limit.
@@ -383,7 +383,7 @@ Regenerate the inventory with `sh src/tests/tcl/inventory.sh`. When the
 SQLite checkout includes its Fossil manifest, only listed upstream tests
 are imported. Otherwise the script scans `test/*.test`. It also keeps the
 local `preupdate.test` port. The [generator](src/tests/tcl/inventory.sh)
-preserves 46 verified `tcl-feature` exceptions by filename, grouped by the
+preserves 49 verified `tcl-feature` exceptions by filename, grouped by the
 test controls, status counters or Tcl helpers they use. Other tests using
 the same hooks still require explicit selection.
 

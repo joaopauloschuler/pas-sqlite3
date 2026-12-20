@@ -619,9 +619,13 @@ regressions without human triage.
   - [X] **9.4.8.c** Strict gate
   - [X] **9.4.8.d** Coverage check
   - [X] **9.4.8.e** Regression archive
-  - [ ] **9.4.8.f** Complete triage of the 184 remaining deferred files in shards 1–5 (167 tcl-internal, 17 tcl-perf). Shard ranges refer to the original 229 rows. [Select each group by citation](README.md#selecting-files) with `--category all`. Each row still needs pas-strict, pas-soft with a live divbug cite, or pas-skip with a named blocker before closing its group.
+  - [ ] **9.4.8.f** Complete triage of the 181 remaining deferred files in shards 1–5 (164 tcl-internal, 17 tcl-perf).
+    Shard ranges refer to the original 229 rows. [Select each group by citation](README.md#selecting-files) with
+    `--category all`. Each row still needs pas-strict, pas-soft with a live divbug cite, or pas-skip with a named
+    blocker before closing its group.
     - [X] Promoted 18 files including `windowE` (9.4.divbug.95), leaving `autoindex1`, `in4` and `select2` opt-in.
     - [X] Promoted 19 SQL and planner files after matching 17,283 checks against the split C testfixture.
+    - [X] Promoted `fts3first`, `fts3query` and `vtabdrop` after matching 1,331 checks against the split C testfixture.
     - [ ] **9.4.8.f.1** sweep shard 1/5 — alphabetical rows 1–46. `analyze9.test` and `atomic2.test` exit cleanly with zero reported subtests on this build. Recheck with stat4 and atomic batch write support respectively.
       - [X] **9.4.8.f.1.a** `alter` is strict after fixes to functions, trigger scope, ORDER BY and STRICT defaults.
       - [X] **9.4.8.f.1.b** CTEs and subqueries derive names after `*` expansion (`autoindex1` 600a, select.c:5810).
@@ -660,6 +664,12 @@ regressions without human triage.
       - [X] **9.4.8.f.2.e** The parser and VDBE share `sqlite3ErrStr` for primary and extended codes (main.c:1648–1707).
       - [X] **9.4.8.f.2.f** Auxdata persists for constant slots 0–31 and shared negative keys (`func` 13, vdbe.c:8882).
       - [X] **9.4.8.f.2.g** `hex()`, `quote()` and `unistr_quote()` use one byte per hex pair (func.c:1120,1349).
+      - [ ] **9.4.8.f.2.h** Accept abbreviated options in `fts3_near_match` (fts3_test.c:185–189).
+        `fts3auto.test:220` passes `-p` for `-phrasecountvar`. Pascal stops after 14 checks. C passes 921.
+      - [ ] **9.4.8.f.2.i** Port FTS4 deferred token selection and evaluation (fts3.c:5192,5625,5689).
+        `fts3defer`, `fts3defer2` and `fts3defer3` skip with `fts4_deferred=0`. Recheck `fts3auto` too.
+      - [ ] **9.4.8.f.2.j** Verify allocation failures in `fts3rnd` trial 100 for both orders with node size 50.
+        The main Pascal harness lacks the fault simulator setup from tester.tcl:509–511.
     - [ ] **9.4.8.f.3** sweep shard 3/5 — rows 93–138
       - [X] **9.4.8.f.3.a** Local columns take precedence over RETURNING references (`returning1` 20–21, resolve.c:522).
       - [X] **9.4.8.f.3.b** `affinity(X)` reads affinity without evaluating X (`returning1` strict, expr.c:4666–4681).

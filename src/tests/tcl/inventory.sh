@@ -109,7 +109,8 @@ for f in "$TEST_DIR"/*.test; do
         dbstatus.test|dbstatus2.test|fkey1.test|fkey6.test|func.test|without_rowid2.test)
             tag="tcl-feature" ;; # sqlite3_db_status / sqlite3_stmt_status
         bloom1.test|countofview.test|e_expr.test|exists.test|existsexpr2.test|\
-        schema3.test|tkt-5d863f876e.test|whereM.test|withM.test)
+        fts3first.test|fts3query.test|schema3.test|tkt-5d863f876e.test|\
+        vtabdrop.test|whereM.test|withM.test)
             tag="tcl-feature" ;; # lock_common.tcl / malloc_common.tcl
     esac
 

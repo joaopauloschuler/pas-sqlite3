@@ -372,7 +372,7 @@ pas-strict	../sqlite3/test/fts3f.test	-
 pas-strict	../sqlite3/test/fts3fault.test	-
 pas-strict	../sqlite3/test/fts3fault2.test	-
 pas-strict	../sqlite3/test/fts3fault3.test	-
-pas-skip	../sqlite3/test/fts3first.test	9.4.8.f.2
+pas-strict	../sqlite3/test/fts3first.test	-
 pas-strict	../sqlite3/test/fts3fuzz001.test	-
 pas-strict	../sqlite3/test/fts3integrity.test	-
 pas-strict	../sqlite3/test/fts3join.test	-
@@ -384,7 +384,7 @@ pas-strict	../sqlite3/test/fts3near.test	-
 pas-strict	../sqlite3/test/fts3offsets.test	-
 pas-strict	../sqlite3/test/fts3prefix.test	-
 pas-strict	../sqlite3/test/fts3prefix2.test	-
-pas-skip	../sqlite3/test/fts3query.test	9.4.8.f.2
+pas-strict	../sqlite3/test/fts3query.test	-
 pas-strict	../sqlite3/test/fts3rank.test	-
 pas-skip	../sqlite3/test/fts3rnd.test	9.4.8.f.2
 pas-strict	../sqlite3/test/fts3shared.test	-
@@ -1102,7 +1102,7 @@ pas-strict	../sqlite3/test/vtab_alter.test	-
 pas-skip	../sqlite3/test/vtab_err.test	9.4.8.f.4
 pas-strict	../sqlite3/test/vtab_shared.test	-
 pas-strict	../sqlite3/test/vtabdistinct.test	-
-pas-skip	../sqlite3/test/vtabdrop.test	9.4.8.f.4
+pas-strict	../sqlite3/test/vtabdrop.test	-
 pas-strict	../sqlite3/test/vtabrhs1.test	-
 pas-skip	../sqlite3/test/wal.test	9.4.8.f.4
 pas-skip	../sqlite3/test/wal2.test	9.4.8.f.4
