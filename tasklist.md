@@ -619,13 +619,13 @@ regressions without human triage.
   - [X] **9.4.8.c** Strict gate
   - [X] **9.4.8.d** Coverage check
   - [X] **9.4.8.e** Regression archive
-  - [ ] **9.4.8.f** Complete triage of the 206 remaining deferred files in shards 1–5 (189 tcl-internal, 17 tcl-perf). Shard ranges refer to the original 229 rows. [Select each group by citation](README.md#selecting-files) with `--category all`. Each row still needs pas-strict, pas-soft with a live divbug cite, or pas-skip with a named blocker before closing its group.
+  - [ ] **9.4.8.f** Complete triage of the 205 remaining deferred files in shards 1–5 (188 tcl-internal, 17 tcl-perf). Shard ranges refer to the original 229 rows. [Select each group by citation](README.md#selecting-files) with `--category all`. Each row still needs pas-strict, pas-soft with a live divbug cite, or pas-skip with a named blocker before closing its group.
     - [X] Promoted 18 files including `windowE` (9.4.divbug.95), leaving `autoindex1`, `in4` and `select2` opt-in.
     - [ ] **9.4.8.f.1** sweep shard 1/5 — alphabetical rows 1–46. `analyze9.test` and `atomic2.test` exit cleanly with zero reported subtests on this build. Recheck with stat4 and atomic batch write support respectively.
       - [X] **9.4.8.f.1.a** `alter` is strict after fixes to functions, trigger scope, ORDER BY and STRICT defaults.
       - [X] **9.4.8.f.1.b** CTEs and subqueries derive names after `*` expansion (`autoindex1` 600a, select.c:5810).
       - [X] **9.4.8.f.1.c** `altercol` and `altertab` are strict after alias, index and WITHOUT ROWID key rename fixes.
-      - [ ] **9.4.8.f.1.d** `alterqf.test` fails 1.11 with “SQL logic error” when `sqlite_rename_quotefix` processes a trigger with a window function and a correlated subquery. C testfixture passes. The other 13 Pascal checks pass.
+      - [X] **9.4.8.f.1.d** Rename resolves inline window expressions (`alterqf` strict, resolve.c:1303–1326).
       - [X] **9.4.8.f.1.e** `likelihood()` validates the probability argument first (`altertab` 21.1–3, resolve.c:1130).
       - [X] **9.4.8.f.1.f** Call arguments expand CTEs and views before validation (select.c:5793–5840,6040–6073).
       - [ ] **9.4.8.f.1.g** The Pascal expander also resolves columns inside CTE and FROM subquery bodies. With `CREATE TABLE q(x);`, both `SELECT likelihood(1,(WITH v AS (SELECT missing FROM q) SELECT * FROM v));` and `SELECT likelihood(1,(SELECT * FROM (SELECT missing FROM q)));` report `no such column: missing` as at fd3d8f1. C reports the invalid probability. Compare expansion and name resolution in select.c:6369–6382 and resolve.c:1917–1953.

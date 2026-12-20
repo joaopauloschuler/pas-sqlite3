@@ -55,7 +55,7 @@ pas-strict	../sqlite3/test/alterlegacy.test	-
 pas-skip	../sqlite3/test/altermalloc.test	9.4.8.f.1
 pas-skip	../sqlite3/test/altermalloc2.test	9.4.8.f.1
 pas-skip	../sqlite3/test/altermalloc3.test	9.4.8.f.1
-pas-skip	../sqlite3/test/alterqf.test	9.4.8.f.1
+pas-strict	../sqlite3/test/alterqf.test	-
 pas-strict	../sqlite3/test/altertab.test	-
 pas-strict	../sqlite3/test/altertab2.test	-
 pas-strict	../sqlite3/test/altertab3.test	-

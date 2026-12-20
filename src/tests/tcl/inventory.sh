@@ -96,8 +96,8 @@ for f in "$TEST_DIR"/*.test; do
 
     # Keep verified promotions local to the files checked under 9.4.8.f.
     case "$base" in
-        alter.test|altercol.test|altertab.test|fkey2.test|returning1.test|\
-        subquery.test|without_rowid3.test)
+        alter.test|altercol.test|alterqf.test|altertab.test|fkey2.test|\
+        returning1.test|subquery.test|without_rowid3.test)
             tag="tcl-feature" ;; # SQLITE_TESTCTRL_INTERNAL_FUNCTIONS
         date.test)  tag="tcl-feature" ;; # SQLITE_TESTCTRL_LOCALTIME_FAULT
         orderby1.test|orderby2.test|selectB.test|selectD.test|\

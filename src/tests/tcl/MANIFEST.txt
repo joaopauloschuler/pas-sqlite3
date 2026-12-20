@@ -24,7 +24,7 @@ tcl-feature	../sqlite3/test/alterlegacy.test
 tcl-internal	../sqlite3/test/altermalloc.test
 tcl-internal	../sqlite3/test/altermalloc2.test
 tcl-internal	../sqlite3/test/altermalloc3.test
-tcl-internal	../sqlite3/test/alterqf.test
+tcl-feature	../sqlite3/test/alterqf.test
 tcl-feature	../sqlite3/test/altertab.test
 tcl-feature	../sqlite3/test/altertab2.test
 tcl-feature	../sqlite3/test/altertab3.test
