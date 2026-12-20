@@ -6,8 +6,8 @@
   motion, Up/Down history recall, the usual Emacs-style control
   bindings (Ctrl-A/E/U/K/L/W), and Backspace/Delete.
 
-  Falls back to plain ReadLn when stdin is not a TTY (pipes, here-docs,
-  CI runs), so non-interactive callers see no behaviour change.
+  With -interactive and redirected stdin, echo each line after its
+  prompt like shell_readline. Batch input bypasses this unit.
 
   History persists in memory for the lifetime of the process and may
   be loaded from / saved to a UTF-8 text file (one entry per line) via
@@ -27,9 +27,10 @@ uses
 
 function LineEditIsTTY: Boolean;
 
-{ Reads one line.  Prints `prompt` first.  When stdin is a TTY, runs
-  the raw-mode editor; otherwise calls ReadLn.  On EOF (Ctrl-D on
-  empty line, or end-of-file on stdin) sets atEof=True and returns ''.
+{ Reads one line.  Prints `prompt` first.  When both stdin and stdout
+  are TTYs, runs the raw-mode editor.  On EOF (Ctrl-D on an empty
+  line, or end-of-file on stdin) sets atEof=True and returns ''.
+  The caller prints the EOF newline (shell.c.in:12443–12446).
   Ctrl-C cancels the current line and returns '' with atEof=False. }
 function LineEditReadLine(const prompt: AnsiString;
                           out atEof: Boolean): AnsiString;
@@ -374,7 +375,6 @@ begin
   while not done do begin
     if not readByte(b) then begin
       atEof := True;
-      writeStr(#10);
       Exit;
     end;
     case b of
@@ -391,7 +391,6 @@ begin
       4: begin         { Ctrl-D — EOF only if buffer empty, else delete-fwd }
         if Length(st.buf) = 0 then begin
           atEof := True;
-          writeStr(#10);
           done := True;
         end else
           opDelete(st);
@@ -443,7 +442,9 @@ end;
 
 function LineEditReadLine(const prompt: AnsiString;
                           out atEof: Boolean): AnsiString;
-var line: AnsiString;
+var
+  line: AnsiString;
+  ending: AnsiChar;
 begin
   atEof := False;
   if not LineEditIsTTY then begin
@@ -454,7 +455,16 @@ begin
       Result := '';
       Exit;
     end;
-    ReadLn(Input, line);
+    if IsAtty(0) = 0 then begin
+      { Forced interactive input (shell.c.in:1061). Readline echoes
+        even blank lines and treats CR and LF as separate Enter keys.
+        Read stops before either delimiter. Consume at most one. }
+      Read(Input, line);
+      if not EOF(Input) then Read(Input, ending);
+      WriteLn(line);
+      Flush(Output);
+    end else
+      ReadLn(Input, line);
     Result := line;
     Exit;
   end;

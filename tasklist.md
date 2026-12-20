@@ -1399,6 +1399,7 @@ capped at 1000).  Optional enhancements on top of that baseline:
 - [ ] **10.3.d** Reverse-incremental search (Ctrl-R) over the in-memory
   history, matching readline's `(reverse-i-search)`'pat': hit` UX.
 - [X] **10.3.e** Preserve queued lines across TTY prompts during multiline paste (shell.c.in:1042–1068).
+- [X] **10.3.f** Echo redirected `-interactive` input and print one EOF newline (shell.c.in:1061,12445).
 
 ---
 
