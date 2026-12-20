@@ -18,7 +18,9 @@ ROOT_DIR="$SRC_DIR/.."
 BIN_DIR="$ROOT_DIR/bin"
 TCL_DIR="$SCRIPT_DIR/tcl"
 
-mkdir -p "$BIN_DIR"
+# PREUPDATE changes the connection layout. Keep each variant's .ppu/.o
+# files separate so FPC never reuses units compiled with the other layout.
+UNIT_DIR="$BIN_DIR/tcl-units"
 
 # Opt-in pre-update hook support: `PREUPDATE=1 ./build_tcl_lib.sh` adds
 # -dSQLITE_ENABLE_PREUPDATE_HOOK so the engine pre-update API and the
@@ -28,7 +30,9 @@ PREUPDATE_FLAGS=()
 if [ "${PREUPDATE:-0}" = "1" ]; then
   echo "PREUPDATE=1 — passing -dSQLITE_ENABLE_PREUPDATE_HOOK to fpc."
   PREUPDATE_FLAGS=(-dSQLITE_ENABLE_PREUPDATE_HOOK)
+  UNIT_DIR="$BIN_DIR/tcl-preupdate-units"
 fi
+mkdir -p "$UNIT_DIR"
 
 # Opt-in unlock-notify support: `UNLOCK_NOTIFY=1 ./build_tcl_lib.sh` adds
 # -dSQLITE_ENABLE_UNLOCK_NOTIFY so the engine notify.c port and the
@@ -43,7 +47,7 @@ fi
 # -Fu paths:
 #   $TCL_DIR  : PasTclBridge.pas, PasTclSqlite.pas
 #   $SRC_DIR  : passqlite3types.pas (for SQLITE_VERSION constant)
-# -FU/-FE   : .ppu/.o + final binary into bin/
+# -FU/-FE   : stage units in UNIT_DIR, output the shared library in bin/
 # -k-ltcl8.6 -k-ldl : link Tcl + dlopen runtime
 # Output .so name pinned via -o.
 # -dSQLITE_TEST enables the {$ifdef SQLITE_TEST} I/O-error injection
@@ -66,8 +70,8 @@ FPC_CMD=(fpc
   -Fu"$TCL_DIR/testmodules"
   -Fu"$SRC_DIR"
   -Fi"$SRC_DIR"
-  -FU"$BIN_DIR"
-  -FE"$BIN_DIR"
+  -FU"$UNIT_DIR"
+  -FE"$UNIT_DIR"
   -o"$BIN_DIR/libpassqlite3tcl.so"
   -k-ltcl8.6 -k-ldl -k-lm -k-lz
   "$TCL_DIR/libpassqlite3tcl.lpr")
