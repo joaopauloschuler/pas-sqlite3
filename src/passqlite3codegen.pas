@@ -31432,7 +31432,7 @@ end;
 function expandExprSubquery(pWalker: PWalker; pSel: PSelect): i32; cdecl;
 begin
   if (pSel^.selFlags and (SF_Expanded or SF_HasTypeInfo)) <> 0 then Exit(WRC_Prune);
-  sqlite3SelectExpand(pWalker^.pParse, pSel);
+  if walkSelectExpansion(pWalker^.pParse, pSel) = WRC_Abort then Exit(WRC_Abort);
   if pWalker^.pParse^.nErr <> 0 then Exit(WRC_Abort);
   Result := WRC_Prune;
 end;
@@ -31537,7 +31537,7 @@ begin
         if pSubSel <> nil then
         begin
           if db^.mallocFailed <> 0 then Exit;
-          sqlite3SelectExpand(pParse, pSubSel);
+          if walkSelectExpansion(pParse, pSubSel) = WRC_Abort then Exit;
           if (pParse^.nErr <> 0) or (db^.mallocFailed <> 0)
              or ((pItem^.pSTab = nil) and
                  (sqlite3ExpandSubquery(pParse, pItem) <> SQLITE_OK)) then Exit;
@@ -31711,7 +31711,7 @@ begin
             so searchWith() stops at the bView barrier and never reaches the
             use-site WITH.  Here the view body (pVwBody) has pWith=nil, so
             install a bView-marked With (allocate one if absent) before the
-            recursive prep; sqlite3SelectExpand pushes and pops this WITH. }
+            recursive expansion; walkSelectExpansion pushes and pops this WITH. }
           pVwWith := pVwBody^.pWith;
           if pVwWith = nil then
           begin
@@ -31723,7 +31723,7 @@ begin
           { select.c:6065..6073 — renumber CTE copies in the view while
             expanding it. The resolver supplies the view name as context. }
           Inc(gViewBodyExpandDepth);
-          sqlite3SelectExpand(pParse, pVwBody);
+          walkSelectExpansion(pParse, pVwBody);
           Dec(gViewBodyExpandDepth);
           if pParse^.nErr <> 0 then Exit;
         end;
@@ -31996,29 +31996,37 @@ var
 begin
   if (pSelect = nil) or ((pSelect^.selFlags and (SF_Expanded or SF_HasTypeInfo)) <> 0) then
     Exit(WRC_Continue);
-  FillChar(w, SizeOf(w), 0);
-  w.pParse := pParse;
-  w.xExprCallback := @sqlite3ExprWalkNoop;
-  if pParse^.parseFlags and PARSEFLAG_HasCompound <> 0 then
-  begin
-    w.xSelectCallback := @convertCompoundSelectToSubquery;
-    if sqlite3WalkSelect(@w, pSelect) = WRC_Abort then Exit(WRC_Abort);
-  end;
   if (pSelect^.pWith <> nil) and (pParse^.nErr = 0) then
   begin
     sqlite3WithPush(pParse, pSelect^.pWith, 0);
     Result := expandSelectTerms(pParse, pSelect);
     pLeft := pSelect;
     while pLeft^.pPrior <> nil do pLeft := pLeft^.pPrior;
+    FillChar(w, SizeOf(w), 0);
+    w.pParse := pParse;
     sqlite3SelectPopWith(@w, pLeft);
   end
   else
     Result := expandSelectTerms(pParse, pSelect);
 end;
 
+{ select.c:6373..6381. Rewrite compounds once, before expansion attaches
+  CTE and view bodies. In a recursive UNION the ORDER BY (even with
+  COLLATE) controls which row leaves the queue next (select.c:2710..2735). }
 procedure sqlite3SelectExpand(pParse: PParse; pSelect: PSelect;
   pOuterNC: PNameContext);
+var
+  w: TWalker;
 begin
+  if (pSelect = nil) or ((pSelect^.selFlags and (SF_Expanded or SF_HasTypeInfo)) <> 0) then Exit;
+  if pParse^.parseFlags and PARSEFLAG_HasCompound <> 0 then
+  begin
+    FillChar(w, SizeOf(w), 0);
+    w.pParse := pParse;
+    w.xExprCallback := @sqlite3ExprWalkNoop;
+    w.xSelectCallback := @convertCompoundSelectToSubquery;
+    if sqlite3WalkSelect(@w, pSelect) = WRC_Abort then Exit;
+  end;
   walkSelectExpansion(pParse, pSelect);
 end;
 

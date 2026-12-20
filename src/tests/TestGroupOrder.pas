@@ -835,6 +835,31 @@ begin
               'WHERE n<3 GROUP BY n) SELECT n FROM r',
               'recursive aggregate queries not supported');
 
+  { 9.4.8.f.1.i.8 — split SQLite rewrites compounds with ORDER BY COLLATE
+    before the expansion walk attaches CTEs and views (select.c:6373..6381). }
+  RjExpect(db, 'T183 COLLATE orders the recursive queue as rows arrive',
+           'WITH RECURSIVE r(k,d) AS (SELECT 1,0 ' +
+           'UNION SELECT k,d+1 FROM r WHERE d<1 ORDER BY 1 COLLATE BINARY,2 DESC) ' +
+           'SELECT k,d FROM r', '1|0;1|1', failures);
+  RjExpect(db, 'T184 LIMIT and OFFSET count rows leaving the grouped UNION queue',
+           'WITH RECURSIVE r(k,d) AS (SELECT grp,0 FROM g GROUP BY grp ' +
+           'UNION SELECT k,d+1 FROM r WHERE d<1 ' +
+           'ORDER BY 2 DESC,1 COLLATE NOCASE LIMIT 2 OFFSET 1) SELECT k,d FROM r',
+           'a|1;b|0', failures);
+  RjExpect(db, 'T185 only the visible FROM compound gets an outer sort',
+           'WITH c AS (SELECT * FROM (SELECT ''A'' UNION SELECT ''a'' ORDER BY 1 COLLATE NOCASE)) ' +
+           'SELECT (SELECT count(*) FROM c), (SELECT count(*) FROM ' +
+           '(SELECT ''A'' UNION SELECT ''a'' ORDER BY 1 COLLATE NOCASE))',
+           '1|2', failures);
+  RjExpect(db, 'T186 a scalar compound inside a CTE keeps its own ordering',
+           'WITH c AS (SELECT (SELECT ''A'' UNION SELECT ''a'' ' +
+           'ORDER BY 1 COLLATE NOCASE LIMIT 1 OFFSET 1) k) SELECT k FROM c',
+           'NULL', failures);
+  RjRunDdl(db, 'CREATE VIEW vc(k) AS SELECT ''A'' UNION SELECT ''a'' ' +
+               'ORDER BY 1 COLLATE NOCASE LIMIT 1 OFFSET 1');
+  RjExpect(db, 'T187 an outer UNION leaves the view compound intact',
+           'SELECT k FROM vc UNION SELECT ''z''', 'z', failures);
+
   sqlite3_close(db);
 
   if failures = 0 then begin
