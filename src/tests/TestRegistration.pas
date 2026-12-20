@@ -361,6 +361,14 @@ begin
     badProbability, 7);
   CheckError('SELECT likelihood((SELECT * FROM (SELECT missing FROM q) LIMIT 1),invalid)',
     badProbability, 7);
+  { expr.c:3495, util.c:248..252. On the same connection, each width
+    error must clear the byte offset from the preceding failed prepare. }
+  CheckError('SELECT likelihood((SELECT 1,2),invalid)', badProbability, 7);
+  CheckError('SELECT likelihood((SELECT 1,2),0.5)',
+    'sub-select returns 2 columns - expected 1', -1);
+  CheckError('SELECT missing', 'no such column: missing', 7);
+  CheckError('SELECT (1,2) IN (SELECT 3,4,5)',
+    'sub-select returns 3 columns - expected 2', -1);
   rc := sqlite3_prepare_v2(db,
     'SELECT likelihood((WITH v AS (SELECT x FROM q) SELECT * FROM (SELECT * FROM v)),0.5)',
     -1, @stmt, nil);

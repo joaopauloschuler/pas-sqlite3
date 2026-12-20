@@ -39409,28 +39409,10 @@ end;
 { sqlite3SubselectError — port of expr.c:3495.  Reports
   "sub-select returns N columns - expected M" when nErr is still 0. }
 procedure sqlite3SubselectError(pParse: PParse; nActual, nExpect: i32);
-var
-  zMsg: PAnsiChar;
-  db: PTsqlite3;
 begin
-  if pParse^.nErr <> 0 then Exit;
-  db := pParse^.db;
-  zMsg := sqlite3MPrintf(db,
-    'sub-select returns %d columns - expected %d', [nActual, nExpect]);
-  if (db <> nil) and (db^.suppressErr <> 0) then begin
-    if zMsg <> nil then sqlite3DbFree(db, zMsg);
-    if db^.mallocFailed <> 0 then begin
-      Inc(pParse^.nErr);
-      pParse^.rc := SQLITE_NOMEM;
-    end;
-    Exit;
-  end;
-  Inc(pParse^.nErr);
-  if pParse^.rc = SQLITE_OK then pParse^.rc := SQLITE_ERROR;
-  if zMsg = nil then Exit;
-  if pParse^.zErrMsg <> nil then
-    sqlite3DbFree(db, pParse^.zErrMsg);
-  pParse^.zErrMsg := zMsg;
+  if pParse^.nErr = 0 then
+    sqlite3ErrorMsgArgs(pParse,
+      'sub-select returns %d columns - expected %d', [nActual, nExpect]);
 end;
 
 { sqlite3VectorErrorMsg — port of expr.c:3514.  Sub-select operands get
