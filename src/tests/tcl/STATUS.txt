@@ -92,7 +92,7 @@ pas-strict	../sqlite3/test/autoinc.test	-
 pas-skip	../sqlite3/test/autoindex1.test	9.4.8.f.1
 pas-skip	../sqlite3/test/autoindex2.test	9.4.8.f.1
 pas-strict	../sqlite3/test/autoindex3.test	-
-pas-skip	../sqlite3/test/autoindex4.test	9.4.8.f.1
+pas-strict	../sqlite3/test/autoindex4.test	-
 pas-strict	../sqlite3/test/autoindex5.test	-
 pas-strict	../sqlite3/test/autovacuum.test	-
 pas-strict	../sqlite3/test/autovacuum2.test	-
@@ -211,8 +211,8 @@ pas-strict	../sqlite3/test/corruptM.test	-
 pas-strict	../sqlite3/test/corruptN.test	-
 pas-strict	../sqlite3/test/cost.test	-
 pas-strict	../sqlite3/test/count.test	-
-pas-skip	../sqlite3/test/countofview.test	9.4.8.f.1
-pas-skip	../sqlite3/test/coveridxscan.test	9.4.8.f.1
+pas-strict	../sqlite3/test/countofview.test	-
+pas-strict	../sqlite3/test/coveridxscan.test	-
 pas-strict	../sqlite3/test/crash.test	-
 pas-strict	../sqlite3/test/crash2.test	-
 pas-strict	../sqlite3/test/crash3.test	-
@@ -263,7 +263,7 @@ pas-strict	../sqlite3/test/e_createtable.test	-
 pas-strict	../sqlite3/test/e_delete.test	-
 pas-strict	../sqlite3/test/e_droptrigger.test	-
 pas-strict	../sqlite3/test/e_dropview.test	-
-pas-skip	../sqlite3/test/e_expr.test	9.4.8.f.1
+pas-strict	../sqlite3/test/e_expr.test	-
 pas-strict	../sqlite3/test/e_fkey.test	-
 pas-skip	../sqlite3/test/e_fts3.test	9.4.8.f.1
 pas-strict	../sqlite3/test/e_insert.test	-
@@ -292,15 +292,15 @@ pas-strict	../sqlite3/test/eval.test	-
 pas-strict	../sqlite3/test/exclusive.test	-
 pas-strict	../sqlite3/test/exclusive2.test	-
 pas-strict	../sqlite3/test/exec.test	-
-pas-skip	../sqlite3/test/exists.test	9.4.8.f.1
-pas-skip	../sqlite3/test/existsexpr.test	9.4.8.f.1
-pas-skip	../sqlite3/test/existsexpr2.test	9.4.8.f.1
+pas-strict	../sqlite3/test/exists.test	-
+pas-strict	../sqlite3/test/existsexpr.test	-
+pas-strict	../sqlite3/test/existsexpr2.test	-
 pas-skip	../sqlite3/test/existsfault.test	9.4.8.f.1
 pas-skip	../sqlite3/test/expr.test	9.4.8.f.1
 pas-strict	../sqlite3/test/expr2.test	-
 pas-strict	../sqlite3/test/exprfault.test	-
 pas-strict	../sqlite3/test/exprfault2.test	-
-pas-skip	../sqlite3/test/expridx1.test	9.4.8.f.1
+pas-strict	../sqlite3/test/expridx1.test	-
 pas-strict	../sqlite3/test/extension01.test	-
 pas-skip	../sqlite3/test/external_reader.test	9.4.8.f.1
 pas-strict	../sqlite3/test/extraquick.test	-
@@ -310,12 +310,12 @@ pas-strict	../sqlite3/test/filefmt.test	-
 pas-strict	../sqlite3/test/filter1.test	-
 pas-strict	../sqlite3/test/filter2.test	-
 pas-strict	../sqlite3/test/filterfault.test	-
-pas-skip	../sqlite3/test/fkey1.test	9.4.8.f.1
+pas-strict	../sqlite3/test/fkey1.test	-
 pas-strict	../sqlite3/test/fkey2.test	-
 pas-strict	../sqlite3/test/fkey3.test	-
 pas-strict	../sqlite3/test/fkey4.test	-
 pas-strict	../sqlite3/test/fkey5.test	-
-pas-skip	../sqlite3/test/fkey6.test	9.4.8.f.1
+pas-strict	../sqlite3/test/fkey6.test	-
 pas-strict	../sqlite3/test/fkey7.test	-
 pas-strict	../sqlite3/test/fkey8.test	-
 pas-skip	../sqlite3/test/fkey_malloc.test	9.4.8.f.2
@@ -503,7 +503,7 @@ pas-strict	../sqlite3/test/ioerr5.test	-
 pas-skip	../sqlite3/test/ioerr6.test	9.4.8.f.2
 pas-strict	../sqlite3/test/istrue.test	-
 pas-strict	../sqlite3/test/join.test	-
-pas-skip	../sqlite3/test/join2.test	9.4.8.f.2
+pas-strict	../sqlite3/test/join2.test	-
 pas-strict	../sqlite3/test/join3.test	-
 pas-strict	../sqlite3/test/join4.test	-
 pas-strict	../sqlite3/test/join5.test	-
@@ -590,7 +590,7 @@ pas-skip	../sqlite3/test/memjournal2.test	9.4.8.f.3
 pas-strict	../sqlite3/test/memleak.test	-
 pas-strict	../sqlite3/test/memsubsys1.test	-
 pas-strict	../sqlite3/test/memsubsys2.test	-
-pas-skip	../sqlite3/test/merge1.test	9.4.8.f.3
+pas-strict	../sqlite3/test/merge1.test	-
 pas-strict	../sqlite3/test/minmax.test	-
 pas-strict	../sqlite3/test/minmax2.test	-
 pas-strict	../sqlite3/test/minmax3.test	-
@@ -785,7 +785,7 @@ pas-strict	../sqlite3/test/shmlock.test	-
 pas-strict	../sqlite3/test/shortread1.test	-
 pas-strict	../sqlite3/test/shrink.test	-
 pas-strict	../sqlite3/test/sidedelete.test	-
-pas-skip	../sqlite3/test/skipscan1.test	9.4.8.f.4
+pas-strict	../sqlite3/test/skipscan1.test	-
 pas-strict	../sqlite3/test/skipscan2.test	-
 pas-strict	../sqlite3/test/skipscan3.test	-
 pas-strict	../sqlite3/test/skipscan5.test	-
@@ -865,7 +865,7 @@ pas-strict	../sqlite3/test/thread2.test	-
 pas-skip	../sqlite3/test/thread3.test	9.4.8.f.4
 pas-strict	../sqlite3/test/timediff1.test	-
 pas-strict	../sqlite3/test/tkt-02a8e81d44.test	-
-pas-skip	../sqlite3/test/tkt-18458b1a.test	9.4.8.f.4
+pas-strict	../sqlite3/test/tkt-18458b1a.test	-
 pas-strict	../sqlite3/test/tkt-26ff0c2d1e.test	-
 pas-strict	../sqlite3/test/tkt-2a5629202f.test	-
 pas-strict	../sqlite3/test/tkt-2d1a5c67d.test	-
@@ -882,7 +882,7 @@ pas-strict	../sqlite3/test/tkt-4c86b126f2.test	-
 pas-strict	../sqlite3/test/tkt-4dd95f6943.test	-
 pas-strict	../sqlite3/test/tkt-4ef7e3cfca.test	-
 pas-strict	../sqlite3/test/tkt-54844eea3f.test	-
-pas-skip	../sqlite3/test/tkt-5d863f876e.test	9.4.8.f.4
+pas-strict	../sqlite3/test/tkt-5d863f876e.test	-
 pas-strict	../sqlite3/test/tkt-5e10420e8d.test	-
 pas-strict	../sqlite3/test/tkt-5ee23731f.test	-
 pas-strict	../sqlite3/test/tkt-6bfb98dfc0.test	-
@@ -901,7 +901,7 @@ pas-strict	../sqlite3/test/tkt-9a8b09f8e6.test	-
 pas-strict	../sqlite3/test/tkt-9d68c883.test	-
 pas-skip	../sqlite3/test/tkt-9f2eb3abac.test	9.4.8.f.4
 pas-skip	../sqlite3/test/tkt-a7b7803e.test	9.4.8.f.4
-pas-skip	../sqlite3/test/tkt-a7debbe0.test	9.4.8.f.4
+pas-strict	../sqlite3/test/tkt-a7debbe0.test	-
 pas-strict	../sqlite3/test/tkt-a8a0d2996a.test	-
 pas-strict	../sqlite3/test/tkt-b1d3a2e531.test	-
 pas-skip	../sqlite3/test/tkt-b351d95f9.test	9.4.8.f.4
@@ -1148,7 +1148,7 @@ pas-skip	../sqlite3/test/walthread.test	9.4.8.f.5
 pas-skip	../sqlite3/test/walvfs.test	9.4.8.f.5
 pas-skip	../sqlite3/test/where.test	9.4.8.f.5
 pas-strict	../sqlite3/test/where2.test	-
-pas-skip	../sqlite3/test/where3.test	9.4.8.f.5
+pas-strict	../sqlite3/test/where3.test	-
 pas-strict	../sqlite3/test/where4.test	-
 pas-strict	../sqlite3/test/where5.test	-
 pas-strict	../sqlite3/test/where6.test	-
@@ -1167,7 +1167,7 @@ pas-strict	../sqlite3/test/whereI.test	-
 pas-skip	../sqlite3/test/whereJ.test	9.4.8.f.5
 pas-strict	../sqlite3/test/whereK.test	-
 pas-skip	../sqlite3/test/whereL.test	9.4.8.f.5
-pas-skip	../sqlite3/test/whereM.test	9.4.8.f.5
+pas-strict	../sqlite3/test/whereM.test	-
 pas-strict	../sqlite3/test/whereN.test	-
 pas-skip	../sqlite3/test/wherefault.test	9.4.8.f.5
 pas-skip	../sqlite3/test/wherelfault.test	9.4.8.f.5
@@ -1204,7 +1204,7 @@ pas-strict	../sqlite3/test/with5.test	-
 pas-strict	../sqlite3/test/with6.test	-
 pas-strict	../sqlite3/test/withM.test	-
 pas-strict	../sqlite3/test/without_rowid1.test	-
-pas-skip	../sqlite3/test/without_rowid2.test	9.4.8.f.5
+pas-strict	../sqlite3/test/without_rowid2.test	-
 pas-strict	../sqlite3/test/without_rowid3.test	-
 pas-strict	../sqlite3/test/without_rowid4.test	-
 pas-strict	../sqlite3/test/without_rowid5.test	-
