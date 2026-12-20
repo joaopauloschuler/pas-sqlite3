@@ -4453,7 +4453,7 @@ var
   pPgr: PPager;
   pHdr: PPgHdr;
   nPagePerSector: Pgno;
-  pg1: Pgno;
+  pg1, pg: Pgno;
   nPageCount: Pgno;
   nPage: i32;
   ii: i32;
@@ -4493,20 +4493,24 @@ begin
     ii := 0;
     while (ii < nPage) and (rc = SQLITE_OK) do
     begin
-      if (pg1 + Pgno(ii) = pHdr^.pgno) or
-         (sqlite3BitvecTest(pPgr^.pInJournal, pg1 + Pgno(ii)) = 0) then
+      pg := pg1 + Pgno(ii);
+      if (pg = pHdr^.pgno) or (sqlite3BitvecTest(pPgr^.pInJournal, pg) = 0) then
       begin
-        rc := sqlite3PagerGet(pPgr, pg1 + Pgno(ii), @pPage, 0);
-        if rc = SQLITE_OK then
+        { pager.c:6180 — the locking page shares the sector but holds no data. }
+        if pg <> pPgr^.lckPgno then
         begin
-          rc := pager_write(pPage);
-          if (pPage^.flags and PGHDR_NEED_SYNC) <> 0 then needSync := 1;
-          sqlite3PagerUnrefNotNull(pPage);
+          rc := sqlite3PagerGet(pPgr, pg, @pPage, 0);
+          if rc = SQLITE_OK then
+          begin
+            rc := pager_write(pPage);
+            if (pPage^.flags and PGHDR_NEED_SYNC) <> 0 then needSync := 1;
+            sqlite3PagerUnrefNotNull(pPage);
+          end;
         end;
       end
       else
       begin
-        pPage := sqlite3PagerLookup(pPgr, pg1 + Pgno(ii));
+        pPage := sqlite3PagerLookup(pPgr, pg);
         if pPage <> nil then
         begin
           if (pPage^.flags and PGHDR_NEED_SYNC) <> 0 then needSync := 1;

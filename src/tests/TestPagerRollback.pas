@@ -37,6 +37,7 @@ program TestPagerRollback;
     T8  Data reverted: after rollback, page 1 bytes match pre-write snapshot.
     T9  sqlite3PagerOpenSavepoint(1) → SQLITE_OK.
     T10 sqlite3PagerSavepoint RELEASE(0) → SQLITE_OK; nSavepoint drops to 0.
+    T11 A large sector containing the locking page journals only its data pages.
 
   Prints PASS/FAIL per test.  Exits 0 if ALL PASS, 1 on any failure.
 
@@ -438,6 +439,53 @@ begin
   FpUnlink(PChar(path + '-journal'));
 end;
 
+{ ---- T11: pager.c:6180 skips the locking page in a large sector ---- }
+procedure T11_LockingPageInSector;
+var
+  pPgr : PPager;
+  pPg  : PDbPage;
+  rc   : i32;
+  path : string;
+  oldPendingByte: u32;
+begin
+  path := GetTempFileName('', 'pgr');
+  oldPendingByte := PENDING_BYTE;
+  { Sector two spans pages 5..8. Place the locking byte on page 5. }
+  sqlite3SetPendingByte(4 * PAGE_SIZE);
+  pPg := nil;
+  try
+    rc := OpenWritePager(path, pPgr);
+    if rc = SQLITE_OK then rc := sqlite3OsTruncate(pPgr^.fd, 8 * PAGE_SIZE);
+    if rc = SQLITE_OK then rc := sqlite3PagerSharedLock(pPgr);
+    if rc = SQLITE_OK then rc := sqlite3PagerBegin(pPgr, 0, 0);
+    if rc = SQLITE_OK then rc := sqlite3PagerGet(pPgr, 7, @pPg, 0);
+    if rc <> SQLITE_OK then
+    begin
+      Fail('T11', 'setup returned ' + IntToStr(rc));
+      Exit;
+    end;
+
+    pPgr^.sectorSize := 4 * PAGE_SIZE;
+    rc := sqlite3PagerWrite(pPg);
+    if rc <> SQLITE_OK then
+      Fail('T11', 'PagerWrite returned ' + IntToStr(rc))
+    else if (pPgr^.nRec <> 3) or
+            (sqlite3BitvecTest(pPgr^.pInJournal, 5) <> 0) or
+            (sqlite3BitvecTest(pPgr^.pInJournal, 6) = 0) or
+            (sqlite3BitvecTest(pPgr^.pInJournal, 7) = 0) or
+            (sqlite3BitvecTest(pPgr^.pInJournal, 8) = 0) then
+      Fail('T11', 'expected only pages 6, 7 and 8 in the journal')
+    else
+      Pass('T11');
+  finally
+    sqlite3PagerUnref(pPg);
+    if pPgr <> nil then sqlite3PagerClose(pPgr, nil);
+    sqlite3SetPendingByte(oldPendingByte);
+    FpUnlink(PChar(path));
+    FpUnlink(PChar(path + '-journal'));
+  end;
+end;
+
 { ---- main ---- }
 begin
   WriteLn('=== TestPagerRollback (Phase 3.B.2b) ===');
@@ -456,6 +504,7 @@ begin
   T8_RollbackReverts;
   T9_OpenSavepoint;
   T10_SavepointRelease;
+  T11_LockingPageInSector;
 
   WriteLn;
   if gAllPass then

@@ -242,10 +242,7 @@ FPC porting traps that recur often enough to call out up-front:
   - [ ] **6.41.4.c** Implement direct overflow reads in `accessPayload`
     (btree.c:5257), then update both the registry and Tcl capability.
     The pager helper alone does not bypass the page cache.
-  - [ ] **6.41.4.d** Compare `crashsql` child setup in isolated `savepoint4.test`
-    runs (`PAS_TCL_PKG_DIR` set) with tester.tcl:1752. From delay 7, children
-    report `database disk image is malformed` while parent integrity checks pass.
-    Pascal retries until the 600 s timeout. C passes 3,174 checks.
+  - [X] **6.41.4.d** Large-sector writes skip the locking page (pager.c:6180). `savepoint4.test` passes.
 
 > NOTE (2026-05-22): securedel.test failures are NOT an engine porting gap — the
 > engine returns the correct `secure_delete` propagation when driven via the CLI;
