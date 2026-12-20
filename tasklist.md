@@ -642,6 +642,7 @@ regressions without human triage.
         - [ ] **9.4.8.f.1.i.7** Recursive CTEs omit three debug OP_Explain rows (vdbeaux.c:517–543).
           With `t(a)`, `EXPLAIN WITH RECURSIVE r(n) AS (SELECT a FROM t GROUP BY a UNION ALL SELECT n+1 FROM r WHERE n<3) SELECT n FROM r` has 80 opcodes. The split C debug build has 83, including CO-ROUTINE r, SETUP and RECURSIVE STEP.
         - [X] **9.4.8.f.1.i.8** ORDER BY COLLATE controls the recursive UNION queue (select.c:6373–6381).
+        - [X] **9.4.8.f.1.i.9** Compound ORDER BY resolves aliases without outer columns (resolve.c:1514–1549).
     - [ ] **9.4.8.f.2** sweep shard 2/5 — rows 47–92
       - [X] **9.4.8.f.2.a** `group_concat` and `string_agg` handle empty sliding frames (`func` 24.8–14, func.c:2177).
       - [X] **9.4.8.f.2.b** VDBE halt frees cursors, registers, trigger frames and auxdata (`func` 12, vdbeaux.c:2796).

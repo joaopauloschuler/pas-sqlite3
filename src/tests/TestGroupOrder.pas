@@ -860,6 +860,19 @@ begin
   RjExpect(db, 'T187 an outer UNION leaves the view compound intact',
            'SELECT k FROM vc UNION SELECT ''z''', 'z', failures);
 
+  { 9.4.8.f.1.i.9 — split C probes. The compound ORDER BY resolves
+    names in each arm, without an outer context (resolve.c:1514..1549). }
+  RjExpect(db, 'T188 a named window leaves the compound alias local',
+           'SELECT k,row_number() OVER w FROM (SELECT ''a'' k UNION ALL SELECT ''b'') ' +
+           'WINDOW w AS (ORDER BY k=(SELECT ''b'' k UNION SELECT ''a'' ' +
+           'ORDER BY k COLLATE NOCASE LIMIT 1))', 'b|1;a|2', failures);
+  RjExpect(db, 'T189 a converted compound can order by a later alias',
+           'SELECT (SELECT ''A'' UNION SELECT ''a'' k ORDER BY k COLLATE NOCASE ' +
+           'LIMIT 1 OFFSET 1) FROM (SELECT 1 k)', 'a', failures);
+  ExpectError('T190 a compound ORDER BY cannot borrow an outer column',
+              'SELECT (SELECT k UNION ALL SELECT 2 ORDER BY k) FROM (SELECT 1 k)',
+              '1st ORDER BY term does not match any column in the result set');
+
   sqlite3_close(db);
 
   if failures = 0 then begin

@@ -11124,73 +11124,15 @@ var
                             pInnerSrc: PSrcList); forward;
   procedure WalkDeepFromSubqueries(pSel: PSelect; pOuterSrc: PSrcList); forward;
 
-  { select1-6.22 — a bare-column ORDER BY term on a COMPOUND subquery hangs
-    off the top-most arm but resolves against the result-set of ANY arm of
-    the compound (resolve.c:resolveCompoundOrderBy, beginning with the
-    left-most).  When ResolveOuterIDs descends into such a subquery it must
-    treat the union of all arms' FROM clauses as the inner scope, or a name
-    that exists only in the left arm's FROM (and not the top arm's) would be
-    wrongly rebound to an outer cursor.  Returns True when zCol names a column
-    of any arm's FROM source, walking the pPrior chain. }
-  function ColInAnyCompoundArm(pTop: PSelect; zCol: PAnsiChar): Boolean;
-  var
-    pArm_: PSelect;
-    pM_:   PSrcItem;
-    ic_:   i32;
+  { resolve.c:1514..1549,1631..1649. The compound resolver tries each
+    arm's aliases and expressions with no outer name context. Do not bind
+    its ORDER BY here, even when conversion temporarily moved that list
+    to the parent SELECT (resolve.c:1898..1908,2021..2028). }
+  function OrderByForOuterIDs(pArm: PSelect): PExprList;
   begin
-    Result := False;
-    pArm_ := pTop;
-    while pArm_ <> nil do
-    begin
-      if ColumnInSrcList(pArm_^.pSrc, zCol, pM_, ic_) then
-      begin Result := True; Exit; end;
-      if BareColMaybeInner(pArm_^.pSrc, zCol) then
-      begin Result := True; Exit; end;
-      pArm_ := pArm_^.pPrior;
-    end;
-  end;
-
-  { Resolve outer bare-IDs in a compound's top-most ORDER BY list, but skip
-    any term whose bare name belongs to an arm of the compound. }
-  procedure ResolveOuterIDsInCompoundOrderBy(pList: PExprList; pTop: PSelect;
-                                             pOuterSrc: PSrcList);
-  var
-    k_: i32;
-    pT_: PExpr;
-  begin
-    if pList = nil then Exit;
-    for k_ := 0 to pList^.nExpr - 1 do
-    begin
-      pT_ := sqlite3ExprSkipCollateAndLikely(ExprListItems(pList)[k_].pExpr);
-      if (pT_ <> nil) and (pT_^.op = TK_ID) and (pT_^.u.zToken <> nil)
-         and ColInAnyCompoundArm(pTop, pT_^.u.zToken) then
-        Continue;
-      ResolveOuterIDs(ExprListItems(pList)[k_].pExpr, pOuterSrc, pTop^.pSrc);
-    end;
-  end;
-
-  { select1-6.22 — does the top-most ORDER BY of a compound reference an outer
-    column?  A bare-name term that matches any arm of the compound is NOT an
-    outer reference (resolveCompoundOrderBy binds it to an arm's result set),
-    so exclude those before deferring to the per-term ExprRefsOuterID test. }
-  function CompoundOrderByRefsOuterID(pList: PExprList; pTop: PSelect;
-                                      pOuterSrc: PSrcList): Boolean;
-  var
-    k_: i32;
-    pT_, pItm_: PExpr;
-  begin
-    Result := False;
-    if pList = nil then Exit;
-    for k_ := 0 to pList^.nExpr - 1 do
-    begin
-      pItm_ := ExprListItems(pList)[k_].pExpr;
-      pT_ := sqlite3ExprSkipCollateAndLikely(pItm_);
-      if (pT_ <> nil) and (pT_^.op = TK_ID) and (pT_^.u.zToken <> nil)
-         and ColInAnyCompoundArm(pTop, pT_^.u.zToken) then
-        Continue;
-      if ExprRefsOuterID(pItm_, pOuterSrc, pTop^.pSrc) then
-      begin Result := True; Exit; end;
-    end;
+    if (pArm^.pPrior <> nil) or ((pArm^.selFlags and SF_Converted) <> 0) then
+      Exit(nil);
+    Result := pArm^.pOrderBy;
   end;
 
   function SelectRefsOuterID(pArm: PSelect; pOuterSrc: PSrcList): Boolean;
@@ -11203,14 +11145,8 @@ var
     Result := Result
            or ExprRefsOuterID(pArm^.pWhere, pOuterSrc, pArm^.pSrc)
            or ExprRefsOuterID(pArm^.pHaving, pOuterSrc, pArm^.pSrc)
-           or ExprListRefsOuterID(pArm^.pGroupBy, pOuterSrc, pArm^.pSrc);
-    if not Result then
-    begin
-      if pArm^.pPrior <> nil then
-        Result := CompoundOrderByRefsOuterID(pArm^.pOrderBy, pArm, pOuterSrc)
-      else
-        Result := ExprListRefsOuterID(pArm^.pOrderBy, pOuterSrc, pArm^.pSrc);
-    end;
+           or ExprListRefsOuterID(pArm^.pGroupBy, pOuterSrc, pArm^.pSrc)
+           or ExprListRefsOuterID(OrderByForOuterIDs(pArm), pOuterSrc, pArm^.pSrc);
     pInnerNC := sNC.pNext;
   end;
 
@@ -11234,10 +11170,7 @@ var
     ResolveOuterIDs(pArm^.pWhere, pOuterSrc, pArm^.pSrc);
     ResolveOuterIDs(pArm^.pHaving, pOuterSrc, pArm^.pSrc);
     ResolveOuterIDsInList(pArm^.pGroupBy, pOuterSrc, pArm^.pSrc);
-    if pArm^.pPrior <> nil then
-      ResolveOuterIDsInCompoundOrderBy(pArm^.pOrderBy, pArm, pOuterSrc)
-    else
-      ResolveOuterIDsInList(pArm^.pOrderBy, pOuterSrc, pArm^.pSrc);
+    ResolveOuterIDsInList(OrderByForOuterIDs(pArm), pOuterSrc, pArm^.pSrc);
     pInnerNC := sNC.pNext;
   end;
 
@@ -11306,12 +11239,8 @@ var
         FROM-columns don't get rebound as outer.  Mirrors C's
         sqlite3WalkExpr -> sqlite3WalkSelect descent + lookupName
         pNC->pNext climb (resolve.c:341..706, 1378..1390). }
-      { select1-6.22 — when the subquery is a COMPOUND, each arm's own
-        pEList/pWHERE/etc. must be resolved against THAT arm's pSrc (the
-        clauses hang off each arm), and the ORDER BY (which hangs off the
-        top-most arm) is resolved against the union of all arms' FROM
-        scopes via ResolveOuterIDsInCompoundOrderBy.  For a singleton this
-        loop runs once on the top select, identical to the prior code. }
+      { select1-6.22 — each compound arm has its own FROM scope.
+        Leave the compound ORDER BY for ResolveCompoundOrderBy. }
       pInner := pW^.x.pSelect;
       while pInner <> nil do
       begin
@@ -11492,7 +11421,7 @@ var
     PreBindNestedExprSubqOuterRefs(pArm^.pWhere, pOuterSrc);
     PreBindNestedExprSubqOuterRefs(pArm^.pHaving, pOuterSrc);
     PreBindNestedExprSubqOuterRefsList(pArm^.pGroupBy, pOuterSrc);
-    PreBindNestedExprSubqOuterRefsList(pArm^.pOrderBy, pOuterSrc);
+    PreBindNestedExprSubqOuterRefsList(OrderByForOuterIDs(pArm), pOuterSrc);
     pInnerNC := sNC.pNext;
   end;
 
