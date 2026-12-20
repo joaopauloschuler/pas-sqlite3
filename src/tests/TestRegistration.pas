@@ -378,6 +378,15 @@ begin
     'no such table: absent2', -1);
   CheckError('SELECT (WITH v(a,b) AS (SELECT * FROM (SELECT missing FROM q)) SELECT * FROM v)',
     'table v has 1 values for 2 columns', -1);
+  { Adapt with1.test 13.3 (select.c:5796..5839). A missing setup table
+    aborts expansion. A wildcard error still allows a width check and,
+    when the width matches, lookup of the recursive term's sources. }
+  CheckError('WITH RECURSIVE v(a,b) AS (SELECT * FROM (SELECT 1 FROM absent)'
+    + ' UNION ALL SELECT * FROM v WHERE 0) SELECT * FROM v', 'no such table: absent', -1);
+  CheckError('WITH RECURSIVE v(a,b) AS (SELECT 5,* UNION ALL SELECT a+1,11 FROM v WHERE a<10)'
+    + ' SELECT a FROM v', 'table v has 1 values for 2 columns', -1);
+  CheckError('WITH RECURSIVE v(a) AS (SELECT 5,* UNION ALL SELECT 2 FROM v JOIN absent WHERE 0)'
+    + ' SELECT * FROM v', 'no such table: absent', -1);
   { expr.c:3495, util.c:248..252. On the same connection, each width
     error must clear the byte offset from the preceding failed prepare. }
   CheckError('SELECT likelihood((SELECT 1,2),invalid)', badProbability, 7);

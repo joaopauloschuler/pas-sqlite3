@@ -632,7 +632,7 @@ regressions without human triage.
       - [X] **9.4.8.f.1.h** Failed calls preserve compound order and defer view widths (walker.c:205, select.c:7773).
       - [X] **9.4.8.f.1.i** Expand SELECT trees before resolving LIMIT and FROM bodies (select.c:6463, resolve.c:1882).
         - [X] **9.4.8.f.1.i.1** Scalar and IN subquery width errors clear stale offsets (expr.c:3495, util.c:248).
-        - [ ] **9.4.8.f.1.i.2** Check recursive CTE setup sources before declared width (select.c:5796–5831).
+        - [X] **9.4.8.f.1.i.2** Recursive CTEs expand setup terms before checking their width (select.c:5796–5831).
     - [ ] **9.4.8.f.2** sweep shard 2/5 — rows 47–92
       - [X] **9.4.8.f.2.a** `group_concat` and `string_agg` handle empty sliding frames (`func` 24.8–14, func.c:2177).
       - [X] **9.4.8.f.2.b** VDBE halt frees cursors, registers, trigger frames and auxdata (`func` 12, vdbeaux.c:2796).

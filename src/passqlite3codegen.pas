@@ -31002,112 +31002,9 @@ begin
   Result := nil;
 end;
 
-{ Helpers for classifying WHERE an unmarked self-reference to a recursive CTE
-  lives, so resolveFromTermToCte can pick C's "circular reference" vs "multiple
-  recursive references" message (select.c:5793 vs 5834).  An unmarked reference
-  is a FROM SrcItem whose zName equals the CTE name and which is NOT flagged
-  isRecursive (fg.fgBits bit 7 / $80); the recursive-CTE detection loop marks
-  the legitimate per-arm self-reference, so any remaining match is an EXTRA
-  reference (typically inside a WHERE / result expression subquery). }
-
-function selectArmRefsCteName(p: PSelect; zName: PAnsiChar;
-  scanPrior: Boolean): Boolean; forward;
-function exprListRefsCteName(pList: PExprList; zName: PAnsiChar): Boolean; forward;
-
-function exprRefsCteName(pExpr: PExpr; zName: PAnsiChar): Boolean;
-begin
-  Result := False;
-  if pExpr = nil then Exit;
-  if (pExpr^.flags and EP_xIsSelect) <> 0 then
-  begin
-    if selectArmRefsCteName(pExpr^.x.pSelect, zName, True) then
-    begin Result := True; Exit; end;
-  end
-  else if pExpr^.x.pList <> nil then
-  begin
-    if exprListRefsCteName(pExpr^.x.pList, zName) then
-    begin Result := True; Exit; end;
-  end;
-  if exprRefsCteName(pExpr^.pLeft, zName) then begin Result := True; Exit; end;
-  if exprRefsCteName(pExpr^.pRight, zName) then begin Result := True; Exit; end;
-end;
-
-function exprListRefsCteName(pList: PExprList; zName: PAnsiChar): Boolean;
-var i: i32; a: PExprListItem;
-begin
-  Result := False;
-  if pList = nil then Exit;
-  a := ExprListItems(pList);
-  for i := 0 to pList^.nExpr - 1 do
-    if exprRefsCteName(a[i].pExpr, zName) then begin Result := True; Exit; end;
-end;
-
-{ True if SELECT arm p (its FROM, WHERE, result list, HAVING, GROUP/ORDER BY,
-  LIMIT — and, when scanPrior, its pPrior chain) contains an unmarked FROM
-  reference to the named CTE.  FROM subqueries and expression subqueries are
-  searched recursively. }
-function selectArmRefsCteName(p: PSelect; zName: PAnsiChar;
-  scanPrior: Boolean): Boolean;
-var
-  pSrc:   PSrcList;
-  items:  PSrcItem;
-  it:     PSrcItem;
-  i:      i32;
-begin
-  Result := False;
-  while p <> nil do
-  begin
-    pSrc := p^.pSrc;
-    if pSrc <> nil then
-    begin
-      items := SrcListItems(pSrc);
-      for i := 0 to pSrc^.nSrc - 1 do
-      begin
-        it := PSrcItem(PByte(items) + i * SizeOf(TSrcItem));
-        if (it^.fg.fgBits and u8($04)) <> 0 then            { isSubquery }
-        begin
-          if (it^.u4.pSubq <> nil)
-             and selectArmRefsCteName(it^.u4.pSubq^.pSelect, zName, True) then
-          begin Result := True; Exit; end;
-        end
-        else if (it^.zName <> nil)
-             and ((it^.fg.fgBits and u8($80)) = 0)           { not isRecursive }
-             and (sqlite3StrICmp(it^.zName, zName) = 0) then
-        begin Result := True; Exit; end;
-      end;
-    end;
-    if exprRefsCteName(p^.pWhere, zName) then begin Result := True; Exit; end;
-    if exprRefsCteName(p^.pHaving, zName) then begin Result := True; Exit; end;
-    if exprRefsCteName(p^.pLimit, zName) then begin Result := True; Exit; end;
-    if exprListRefsCteName(p^.pEList, zName) then begin Result := True; Exit; end;
-    if exprListRefsCteName(p^.pGroupBy, zName) then begin Result := True; Exit; end;
-    if exprListRefsCteName(p^.pOrderBy, zName) then begin Result := True; Exit; end;
-    if not scanPrior then Exit;
-    p := p^.pPrior;
-  end;
-end;
-
-{ True if any SETUP arm (pRecTerm and its pPrior chain) references the CTE. }
-function cteSetupChainRefsCte(pRecTerm: PSelect; zName: PAnsiChar): Boolean;
-begin
-  Result := selectArmRefsCteName(pRecTerm, zName, True);
-end;
-
-{ True if any RECURSIVE arm (pSel down to, but not including, pRecTerm) has an
-  EXTRA unmarked reference to the CTE.  Scans each recursive arm's own node
-  (scanPrior=False) so the setup chain below pRecTerm is not re-scanned. }
-function cteRecursiveArmsHaveExtraRef(pSel, pRecTerm: PSelect;
-  zName: PAnsiChar): Boolean;
-var p: PSelect;
-begin
-  Result := False;
-  p := pSel;
-  while (p <> nil) and (p <> pRecTerm) do
-  begin
-    if selectArmRefsCteName(p, zName, False) then begin Result := True; Exit; end;
-    p := p^.pPrior;
-  end;
-end;
+{ select.c:5804..5814. The CTE width check needs the expansion walk's
+  return code. Wildcard errors set nErr but can leave a result list. }
+function walkSelectExpansion(pParse: PParse; pSelect: PSelect): i32; forward;
 
 { select.c:5670 — resolveFromTermToCte. Attach an expanded copy of an
   in-scope CTE and derive its ephemeral table. Return 0 for no match,
@@ -31130,9 +31027,7 @@ var
   pSrcItems: PSrcItem;
   pRecItem:  PSrcItem;
   ii:    i32;
-  leftHasStar: Boolean;   { with1-5.6.4 early column-count check }
-  iStar:  i32;
-  pEStar: PExpr;
+  rc:    i32;
 begin
   if pParse^.pWith = nil then begin Result := 0; Exit; end;
   if pParse^.nErr <> 0 then begin Result := 0; Exit; end;
@@ -31148,11 +31043,7 @@ begin
   db := pParse^.db;
   if pCt^.zCteErr <> nil then
   begin
-    zMsg := sqlite3MPrintf(db, pCt^.zCteErr, [pCt^.zName]);
-    if zMsg <> nil then begin
-      sqlite3ErrorMsg(pParse, zMsg);
-      sqlite3DbFree(db, zMsg);
-    end;
+    sqlite3ErrorMsgArgs(pParse, pCt^.zCteErr, [pCt^.zName]);
     Result := 2;
     Exit;
   end;
@@ -31218,9 +31109,7 @@ begin
   { Recursive-CTE detection (select.c:5760..5791).  Walk the compound
     chain looking for self-references; mark each as isRecursive and
     assign the shared iRecTab cursor.  Multiple recursive references
-    on the same compound term are an error.  Codegen for SF_Recursive
-    is still pending (see 6.10 step 9(f)) — this arm only marks the
-    state so detection/error reporting matches the reference. }
+    on the same compound term are an error. }
   iRecTab := -1;
   pRecTerm := pSel;
   if (pSel^.op = TK_ALL) or (pSel^.op = TK_UNION) then bMayRecursive := 1
@@ -31264,166 +31153,61 @@ begin
     pRecTerm := pRecTerm^.pPrior;
   end;
 
-  { select.c:5793..5840. A recursive arm needs its column names before
-    expanding the whole compound. Use the explicit list or expand just
-    the setup terms to infer those names. }
-  if ((pSel^.selFlags and SF_Recursive) <> 0) and (pTab^.nCol = 0) then
-  begin
-    if pCt^.pCols <> nil then
-      sqlite3ColumnsFromExprList(pParse, pCt^.pCols, @pTab^.nCol, @pTab^.aCol)
-    else
-    begin
-      { Inferred-column form `WITH RECURSIVE r AS (...)`: derive column
-        names from the leftmost (anchor) SELECT's pEList BEFORE running
-        SelectPrep on the compound, so the recursive arm's `r.col`
-        references can resolve against pTab^.aCol.
-
-        select.c:5796..5806 — C EXPANDS the setup-term chain first
-        (sqlite3WalkSelect on pRecTerm, with pRecTerm->pWith temporarily
-        set to pSel->pWith and zCteErr armed), and only THEN derives the
-        column list from the expanded leftmost pEList (select.c:5831).
-        Without that expand, an anchor of the form `SELECT t.*, ... FROM t`
-        leaves a raw `t.*` in pEList, the inferred pTab column set is
-        wrong, and the recursive arm's `q.id` reference fails with
-        "no such column" instead of reaching the recursive-query checks
-        (window1-15.0). }
-      pSavedWith := pParse^.pWith;
-      pParse^.pWith := PWith(pWthC);
-      pCt^.zCteErr := PAnsiChar('circular reference: %s');
-      Assert(pRecTerm^.pWith = nil);
-      pRecTerm^.pWith := pSel^.pWith;
-      sqlite3SelectExpand(pParse, pRecTerm);
-      pRecTerm^.pWith := nil;
-      pCt^.zCteErr := nil;
-      pParse^.pWith := pSavedWith;
-      if pParse^.nErr <> 0 then begin Result := 2; Exit; end;
-      pLeft := pSel;
-      while pLeft^.pPrior <> nil do pLeft := pLeft^.pPrior;
-      if pLeft^.pEList <> nil then
-        sqlite3ColumnsFromExprList(pParse, pLeft^.pEList,
-                                   @pTab^.nCol, @pTab^.aCol);
-    end;
-    if pParse^.nErr <> 0 then begin Result := 2; Exit; end;
-  end;
+  { select.c:5793..5816. Expand the setup terms in the definition
+    scope. A self-reference here is circular (with1-7.4/7.6). }
   pCt^.zCteErr := PAnsiChar('circular reference: %s');
-  { select.c:5794..5841 — resolve the CTE body in its DEFINITION scope, not
-    the use-site WITH.  searchWith returned pWthC = the With clause that owns
-    pCt; install it on pParse^.pWith around the body prep so nested name
-    lookups (e.g. another CTE referenced inside this CTE's body) see the
-    CTEs visible where this CTE was DEFINED, then restore the use-site With. }
   pSavedWith := pParse^.pWith;
   pParse^.pWith := PWith(pWthC);
-  { select.c:5796..5831. A fixed width mismatch precedes resolution
-    errors, but only after expansion has checked the setup sources. }
-  if pCt^.pCols <> nil then
+  if (pSel^.selFlags and SF_Recursive) <> 0 then
+  begin
+    AssertH((pRecTerm <> nil) and ((pRecTerm^.selFlags and SF_Recursive) = 0),
+            'resolveFromTermToCte: setup term');
+    AssertH((pRecTerm^.pNext <> nil) and ((pRecTerm^.pNext^.selFlags and SF_Recursive) <> 0),
+            'resolveFromTermToCte: first recursive term');
+    AssertH(pRecTerm^.pWith = nil, 'resolveFromTermToCte: setup WITH');
+    pRecTerm^.pWith := pSel^.pWith;
+    rc := walkSelectExpansion(pParse, pRecTerm);
+    pRecTerm^.pWith := nil;
+  end
+  else
+    rc := walkSelectExpansion(pParse, pSel);
+  pParse^.pWith := PWith(pWthC);
+
+  { select.c:5818..5831. A missing source aborts expansion, whereas
+    SELECT 5,* still has a width to check (with1-13.3). }
+  if (rc <> WRC_Abort) and (db^.mallocFailed = 0) then
   begin
     pLeft := pSel;
     while pLeft^.pPrior <> nil do pLeft := pLeft^.pPrior;
-    { Determine whether the leftmost arm contains any unexpanded "*"/"tab.*". }
-    leftHasStar := False;
-    if pLeft^.pEList <> nil then
-      for iStar := 0 to pLeft^.pEList^.nExpr - 1 do
+    pEList := pLeft^.pEList;
+    if pCt^.pCols <> nil then
+    begin
+      if (pEList <> nil) and (pEList^.nExpr <> pCt^.pCols^.nExpr) then
       begin
-        pEStar := ExprListItems(pLeft^.pEList)[iStar].pExpr;
-        if pEStar = nil then Continue;
-        if pEStar^.op = TK_ASTERISK then begin leftHasStar := True; Break; end;
-        if (pEStar^.op = TK_DOT) and (pEStar^.pRight <> nil)
-           and (pEStar^.pRight^.op = TK_ASTERISK) then
-        begin leftHasStar := True; Break; end;
+        sqlite3ErrorMsgArgs(pParse, 'table %s has %d values for %d columns',
+          [pCt^.zName, pEList^.nExpr, pCt^.pCols^.nExpr]);
+        pCt^.zCteErr := nil;
+        pParse^.pWith := pSavedWith;
+        Exit(2);
       end;
-    if (pLeft^.pEList <> nil)
-       and (not leftHasStar)
-       and (pLeft^.pEList^.nExpr <> pCt^.pCols^.nExpr) then
-    begin
-      { pRecTerm is the entire body for a nonrecursive CTE. For a
-        recursive CTE, expand only its setup terms under the same WITH. }
-      if pRecTerm <> pSel then pRecTerm^.pWith := pSel^.pWith;
-      sqlite3SelectExpand(pParse, pRecTerm);
-      if pRecTerm <> pSel then pRecTerm^.pWith := nil;
-      if (pParse^.nErr = 0) and (db^.mallocFailed = 0) then
-      begin
-        zMsg := sqlite3MPrintf(db,
-          'table %s has %d values for %d columns',
-          [pCt^.zName, pLeft^.pEList^.nExpr, pCt^.pCols^.nExpr]);
-        if zMsg <> nil then begin
-          sqlite3ErrorMsg(pParse, zMsg);
-          sqlite3DbFree(db, zMsg);
-        end;
-      end;
-      pParse^.pWith := pSavedWith;
-      pCt^.zCteErr := nil;
-      Result := 2;
-      Exit;
+      pEList := pCt^.pCols;
     end;
-  end;
-  if (pSel^.selFlags and SF_Recursive) = 0 then
-  begin
-    { select.c:5810..5831. Infer names from the expanded leftmost
-      result list while its original identifier tokens are still intact. }
-    if (pSel^.selFlags and SF_HasTypeInfo) = 0 then
-      sqlite3SelectExpand(pParse, pSel);
-    if (pParse^.nErr <> 0) or (db^.mallocFailed <> 0) then
-    begin
-      pParse^.pWith := pSavedWith;
-      pCt^.zCteErr := nil;
-      Result := 2;
-      Exit;
-    end;
-  end
-  else
-  begin
-    { Recursive body (select.c:5796..5839).  C walks the body in two EXPAND
-      phases: phase 1 walks only the setup/anchor terms (a setup self-reference
-      trips "circular reference"); phase 2 walks the full compound (an extra,
-      unmarked self-reference in a RECURSIVE arm trips "multiple recursive
-      references").  This port resolves the whole body in ONE sqlite3SelectPrep
-      (separate per-arm resolution double-resolves and either hangs or corrupts
-      a valid recursive CTE — with1-7.2 / 26.x), and binds a CTE reference
-      buried in a WHERE / result expression subquery during that single resolve
-      pass — so both a setup-arm ref and a recursive-arm ref would otherwise
-      trip the SAME zCteErr.  To pick C's message we pre-classify (purely
-      structurally, on the un-expanded AST) WHERE the extra, unmarked
-      self-reference lives:
-        - if any SETUP arm references the CTE        -> "circular reference"
-          (default; with1-7.4/7.6),
-        - else if any RECURSIVE arm has an extra ref -> "multiple recursive
-          references" (with1-7.5).
-      The legitimate per-arm recursive self-reference is already isRecursive-
-      marked by the detection loop above, so it is excluded from the scan. }
-    if (not cteSetupChainRefsCte(pRecTerm, pCt^.zName))
-       and cteRecursiveArmsHaveExtraRef(pSel, pRecTerm, pCt^.zName) then
-      pCt^.zCteErr := PAnsiChar('multiple recursive references: %s');
-
-    sqlite3SelectExpand(pParse, pSel);
-    { A self-reference bound during the prep trips zCteErr (the pre-classified
-      message).  Defer the bail to AFTER the column-count check below so a
-      wrong-width anchor whose expand also raised "no tables specified"
-      (with1-13.3) is overridden by the more specific column-count message. }
-  end;
-  { Walk to leftmost SELECT for the result-set column list (select.c:5818). }
-  pLeft := pSel;
-  while pLeft^.pPrior <> nil do pLeft := pLeft^.pPrior;
-  pEList := pLeft^.pEList;
-  if pCt^.pCols <> nil then
-  begin
-    if (pEList <> nil) and (pEList^.nExpr <> pCt^.pCols^.nExpr) then
-    begin
-      zMsg := sqlite3MPrintf(db,
-        'table %s has %d values for %d columns',
-        [pCt^.zName, pEList^.nExpr, pCt^.pCols^.nExpr]);
-      if zMsg <> nil then begin
-        sqlite3ErrorMsg(pParse, zMsg);
-        sqlite3DbFree(db, zMsg);
-      end;
-    end;
-    pEList := pCt^.pCols;
-  end;
-  { select.c:5831. Recursive arms already have their column list. }
-  if (pParse^.nErr = 0) and (pTab^.nCol = 0) then
     sqlite3ColumnsFromExprList(pParse, pEList, @pTab^.nCol, @pTab^.aCol);
-  pParse^.pWith := pSavedWith;
+
+    { select.c:5832..5840. Now the recursive arms can see the columns.
+      SF_Expanded prunes the setup terms and any nonrecursive compound. }
+    if (bMayRecursive <> 0) and (db^.mallocFailed = 0) then
+    begin
+      if (pSel^.selFlags and SF_Recursive) <> 0 then
+        pCt^.zCteErr := PAnsiChar('multiple recursive references: %s')
+      else
+        pCt^.zCteErr := PAnsiChar('recursive reference in a subquery: %s');
+      rc := walkSelectExpansion(pParse, pSel);
+    end;
+  end;
   pCt^.zCteErr := nil;
-  if pParse^.nErr <> 0 then begin Result := 2; Exit; end;
+  pParse^.pWith := pSavedWith;
+  if (rc = WRC_Abort) or (pParse^.nErr <> 0) or (db^.mallocFailed <> 0) then Exit(2);
   Result := 1;
 end;
 
@@ -31654,7 +31438,7 @@ begin
 end;
 
 { Iterative equivalent of selectExpander for the terms of a compound. }
-procedure expandSelectTerms(pParse: PParse; pSelect: PSelect);
+function expandSelectTerms(pParse: PParse; pSelect: PSelect): i32;
 var
   w:        TWalker;
   pSrc:     PSrcList;
@@ -31701,6 +31485,7 @@ var
   end;
 
 begin
+  Result := WRC_Abort;
   db := pParse^.db;
   FillChar(w, SizeOf(w), 0);
   w.pParse := pParse;
@@ -31717,7 +31502,7 @@ begin
   begin
   { select.c:5972..5975. The setup terms of a recursive CTE may
     already have been expanded to derive its column names. }
-  if (pCur^.selFlags and SF_Expanded) <> 0 then Exit;
+  if (pCur^.selFlags and SF_Expanded) <> 0 then Exit(WRC_Continue);
   pCur^.selFlags := pCur^.selFlags or SF_Expanded;
   if pCur^.pSrc <> nil then
   begin
@@ -32187,6 +31972,7 @@ begin
   pCur := pCur^.pPrior;
   end;
 
+  Result := WRC_Continue;
   {$IFDEF SQLITE_DEBUG}
   { 10.1.42.a.2 — TREETRACE(0x8) "After result-set wildcard expansion"
     (select.c:6337..6341).  Lands at the tail of the star-expansion
@@ -32203,31 +31989,37 @@ end;
   FROM subqueries. Pair its push with the leftmost term's pop directly,
   even on an early return from expandSelectTerms. A separate walk with
   xSelectCallback=nil never invokes xSelectCallback2 (walker.c:205). }
-procedure sqlite3SelectExpand(pParse: PParse; pSelect: PSelect;
-  pOuterNC: PNameContext);
+function walkSelectExpansion(pParse: PParse; pSelect: PSelect): i32;
 var
   w: TWalker;
   pLeft: PSelect;
 begin
-  if (pSelect = nil) or ((pSelect^.selFlags and (SF_Expanded or SF_HasTypeInfo)) <> 0) then Exit;
+  if (pSelect = nil) or ((pSelect^.selFlags and (SF_Expanded or SF_HasTypeInfo)) <> 0) then
+    Exit(WRC_Continue);
   FillChar(w, SizeOf(w), 0);
   w.pParse := pParse;
   w.xExprCallback := @sqlite3ExprWalkNoop;
   if pParse^.parseFlags and PARSEFLAG_HasCompound <> 0 then
   begin
     w.xSelectCallback := @convertCompoundSelectToSubquery;
-    sqlite3WalkSelect(@w, pSelect);
+    if sqlite3WalkSelect(@w, pSelect) = WRC_Abort then Exit(WRC_Abort);
   end;
   if (pSelect^.pWith <> nil) and (pParse^.nErr = 0) then
   begin
     sqlite3WithPush(pParse, pSelect^.pWith, 0);
-    expandSelectTerms(pParse, pSelect);
+    Result := expandSelectTerms(pParse, pSelect);
     pLeft := pSelect;
     while pLeft^.pPrior <> nil do pLeft := pLeft^.pPrior;
     sqlite3SelectPopWith(@w, pLeft);
   end
   else
-    expandSelectTerms(pParse, pSelect);
+    Result := expandSelectTerms(pParse, pSelect);
+end;
+
+procedure sqlite3SelectExpand(pParse: PParse; pSelect: PSelect;
+  pOuterNC: PNameContext);
+begin
+  walkSelectExpansion(pParse, pSelect);
 end;
 
 { selectAddSubqueryTypeInfo — fill datatype/affinity/coll on FROM-clause
