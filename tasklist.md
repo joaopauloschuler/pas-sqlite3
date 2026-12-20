@@ -189,9 +189,7 @@ FPC porting traps that recur often enough to call out up-front:
       - [X] **6.40.1.p.2.6** Replaced libc_qsort external with `fts3Qsort`
 - [X] **6.40.2** ICU extension
 - [X] **6.40.3** preupdate_hook
-- [~] **6.40.4** Register the existing Base64/Base85 and ZIP routines as
-  `basexx` and `zipfile` in `load_static_extension` (test1.c:8409,8433).
-  Recheck `basexx1`, `zipfile` and `zipfile2` (21, 136 and 31 C checks).
+- [X] **6.40.4** Registered `basexx` and `zipfile` in `load_static_extension`. All 188 upstream checks pass.
 - [X] **6.40.5** `sqlite3_prepare_v3` Tcl trampoline
 - [~] **6.40.6** Port `sqlite3_config_heap` (test_malloc.c:1056) and finish the Tcl crash harness (9.4.8.f.6).
 - [X] **6.40.7** Kept snapshot Tcl commands disabled to match the reference build (9.4.8.g.3).

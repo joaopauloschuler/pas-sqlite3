@@ -23,7 +23,8 @@ program TestTclSqliteFunction;
        flag parser accepts -deterministic; we don't probe the
        function-flags bitmask explicitly).
     7. Check test_auxdata lifetimes, test_error messages and test_frombind masks.
-    8. db1 close.  Halt(0).
+    8. Check the basexx and zipfile static extensions.
+    9. db1 close.  Halt(0).
 }
 
 {$mode objfpc}{$H+}
@@ -163,6 +164,24 @@ begin
     '138', 'direct parameters and expressions');
   ExpectOk('db1 eval "SELECT test_frombind([join [lrepeat 64 ?] ,])"',
     '9223372036854775807', '63-bit mask');
+
+  { basexx1.test and zipfile*.test skip if extension loading fails. }
+  ExpectOk('load_static_extension db1 basexx zipfile', '', 'load basexx and zipfile');
+  ExpectOk('db1 eval {SELECT hex(base64(''AAECAw=='')), hex(base85(''##/2,'')), ' +
+    'is_base85(''##/2,'')}', '00010203 00010203 1', 'basexx functions');
+  ExpectOk('db1 eval {SELECT name, hex(data) FROM zipfile(' +
+    '(SELECT zipfile(''a.txt'', x''0041'')))}', 'a.txt 0041', 'zipfile aggregate and table');
+
+  { An active statement prevents replacing a function. basexx must still
+    install Base85 on a fresh connection when Base64 registration fails. }
+  ExpectOk('sqlite3 db2 :memory:; db2 function base64 -argcount 1 p_sq; ' +
+    'db2 eval {SELECT 1} {set status [catch {load_static_extension db2 basexx} msg]}; ' +
+    'list $status [string trimright $msg] [db2 eval {SELECT hex(base85(''##/2,''))}]',
+    '1 {initialization of basexx failed:} 00010203', 'basexx attempts both initializers');
+  ExpectOk('db2 close', '', 'close db2');
+  ExpectOk('db1 eval {SELECT 1} {set status [catch {load_static_extension db1 zipfile} msg]}; ' +
+    'list $status [string trimright $msg]',
+    '1 {initialization of zipfile failed:}', 'zipfile reports initialization failure');
 
   sRes := EvalGet('db1 close', rc);
   if rc <> TCL_OK then Die('db1 close rc=' + IntToStr(rc) + ' err=' + sRes);

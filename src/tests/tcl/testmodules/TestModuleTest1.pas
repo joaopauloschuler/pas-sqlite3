@@ -9,16 +9,8 @@
     * atomic_batch_write PATH           — test1.c:2878 test_atomic_batch_write
     * load_static_extension DB NAME ... — test1.c:8369 tclLoadStaticExtensionCmd
 
-  The `load_static_extension` command knows two extensions: `ieee754`
-  (the already-ported passqlite3ieee754 unit — the only static extension
-  referenced by the affected tests, atof2.test) and `real2hex` (a thin
-  wrapper exposing the test_func.c:432 real2hex scalar, which the
-  atof1.test error-display paths invoke).  Additional extensions can be
-  added as they are ported.
-
-  real2hex itself is registered through load_static_extension rather than
-  via the full autoinstall_test_functions machinery (task 9.4.6.l.4);
-  the test1.c subset above is self-contained.
+  The `load_static_extension` command exposes the test1.c extensions
+  and a thin wrapper for the test_func.c:432 real2hex scalar.
 
   Public entry:
     Sqlitetest1_Init(interp) — register the four Tcl commands.
@@ -63,6 +55,9 @@ uses
   passqlite3nextchar,
   passqlite3remember,
   passqlite3unionvtab,
+  passqlite3base64,
+  passqlite3base85,
+  passqlite3zipfile,
   passqlite3printf,
   passqlite3normalize,
   passqlite3cksumvfs,
@@ -809,12 +804,32 @@ begin
   Result := sqlite3UnionvtabInit(db);
 end;
 
+{ ext/misc/basexx.c calls both initializers even if the first fails. }
+function basexx_ext_init(db: PTsqlite3; pzErrMsg: PPAnsiChar;
+  pApi: Pointer): cint; cdecl;
+var
+  rc64, rc85: cint;
+begin
+  rc64 := sqlite3Base64Init(db);
+  rc85 := sqlite3Base85Init(db);
+  if (rc64 = SQLITE_OK) and (rc85 = SQLITE_OK) then
+    Result := SQLITE_OK
+  else
+    Result := SQLITE_ERROR;
+end;
+
+function zipfile_ext_init(db: PTsqlite3; pzErrMsg: PPAnsiChar;
+  pApi: Pointer): cint; cdecl;
+begin
+  Result := sqlite3ZipfileInit(db);
+end;
+
 function tclLoadStaticExtensionCmd(clientData: TClientData;
   interp: PTclInterp; objc: cint; objv: PPTclObj): cint; cdecl;
 const
   SQLITE_OK_LOAD_PERMANENTLY = 256;  { sqlite3.h — SQLITE_OK | (8<<8) }
 var
-  aExtension: array[0..22] of TStaticExt;
+  aExtension: array[0..24] of TStaticExt;
   db:         PTsqlite3;
   zName:      PAnsiChar;
   i, j, rc:   cint;
@@ -843,6 +858,8 @@ begin
   aExtension[20].zExtName := 'nextchar';   aExtension[20].pInit := @nextchar_ext_init;
   aExtension[21].zExtName := 'remember';   aExtension[21].pInit := @remember_ext_init;
   aExtension[22].zExtName := 'unionvtab';  aExtension[22].pInit := @unionvtab_ext_init;
+  aExtension[23].zExtName := 'basexx';     aExtension[23].pInit := @basexx_ext_init;
+  aExtension[24].zExtName := 'zipfile';    aExtension[24].pInit := @zipfile_ext_init;
   zErrMsg := nil;
   if objc < 3 then
   begin
