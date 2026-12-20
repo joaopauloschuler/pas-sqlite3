@@ -18,31 +18,8 @@ ROOT_DIR="$SRC_DIR/.."
 BIN_DIR="$ROOT_DIR/bin"
 TCL_DIR="$SCRIPT_DIR/tcl"
 
-# PREUPDATE changes the connection layout. Keep each variant's .ppu/.o
-# files separate so FPC never reuses units compiled with the other layout.
-UNIT_DIR="$BIN_DIR/tcl-units"
-
-# Opt-in pre-update hook support: `PREUPDATE=1 ./build_tcl_lib.sh` adds
-# -dSQLITE_ENABLE_PREUPDATE_HOOK so the engine pre-update API and the
-# `db preupdate` Tcl subcommand are compiled in.  Off by default
-# (matches build.sh and the upstream oracle build).
-PREUPDATE_FLAGS=()
-if [ "${PREUPDATE:-0}" = "1" ]; then
-  echo "PREUPDATE=1 — passing -dSQLITE_ENABLE_PREUPDATE_HOOK to fpc."
-  PREUPDATE_FLAGS=(-dSQLITE_ENABLE_PREUPDATE_HOOK)
-  UNIT_DIR="$BIN_DIR/tcl-preupdate-units"
-fi
-mkdir -p "$UNIT_DIR"
-
-# Opt-in unlock-notify support: `UNLOCK_NOTIFY=1 ./build_tcl_lib.sh` adds
-# -dSQLITE_ENABLE_UNLOCK_NOTIFY so the engine notify.c port and the
-# `db unlock_notify` Tcl subcommand are compiled in.  Off by default
-# (matches build.sh and the upstream oracle build).
-UNLOCK_NOTIFY_FLAGS=()
-if [ "${UNLOCK_NOTIFY:-0}" = "1" ]; then
-  echo "UNLOCK_NOTIFY=1 — passing -dSQLITE_ENABLE_UNLOCK_NOTIFY to fpc."
-  UNLOCK_NOTIFY_FLAGS=(-dSQLITE_ENABLE_UNLOCK_NOTIFY)
-fi
+# PREUPDATE=1 and UNLOCK_NOTIFY=1 enable the corresponding db subcommands.
+source "$SCRIPT_DIR/tcl_build_options.sh" default
 
 # -Fu paths:
 #   $TCL_DIR  : PasTclBridge.pas, PasTclSqlite.pas
@@ -64,8 +41,7 @@ FPC_CMD=(fpc
   -Cg
   -dSQLITE_TEST
   -dSQLITE_NO_SYNC
-  "${PREUPDATE_FLAGS[@]}"
-  "${UNLOCK_NOTIFY_FLAGS[@]}"
+  "${TCL_FEATURE_FLAGS[@]}"
   -Fu"$TCL_DIR"
   -Fu"$TCL_DIR/testmodules"
   -Fu"$SRC_DIR"

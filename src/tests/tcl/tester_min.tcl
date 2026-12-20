@@ -452,13 +452,12 @@ set ::sqlite_options(null_trim) 0
 set ::sqlite_options(ordered_set_aggregates) 0
 # The oracle build (../sqlite3, verified via pragma_compile_options) does NOT
 # define these compile flags, so its test_config.c writes each capability = 0.
-# Our harness defaults unset caps to 1. Probe preupdate after reset_db below.
+# Sqlite3_Init sets unlock_notify. Probe preupdate after reset_db below.
 set ::sqlite_options(snapshot) 0       ;# no SQLITE_ENABLE_SNAPSHOT
 set ::sqlite_options(session) 0        ;# no SQLITE_ENABLE_SESSION
 set ::sqlite_options(memorymanage) 0   ;# no SQLITE_ENABLE_MEMORY_MANAGEMENT
 set ::sqlite_options(scanstatus) 0     ;# no SQLITE_ENABLE_STMT_SCANSTATUS
 set ::sqlite_options(mmap) 0           ;# port treats SQLITE_MAX_MMAP_SIZE as 0 (mmap I/O not ported)
-set ::sqlite_options(unlock_notify) 0  ;# no SQLITE_ENABLE_UNLOCK_NOTIFY
 set ::sqlite_options(icu) 0            ;# no SQLITE_ENABLE_ICU (oracle lacks libicu)
 set ::sqlite_options(icu_collations) 0 ;# no SQLITE_ENABLE_ICU_COLLATIONS
 # pas-sqlite3's unixSync_impl (passqlite3os.pas) now ports the os_unix.c

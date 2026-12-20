@@ -364,6 +364,12 @@ The minimal build → run → gate sequence:
 bin/TclTestDriver --filter select1 --gate strict
 ```
 
+The default, memdebug and threadsafe Tcl builds accept `PREUPDATE=1` and
+`UNLOCK_NOTIFY=1`, separately or together. Both options default to off.
+Run `src/tests/tcl/test_build_options.sh` to check incremental builds and
+the immediate unlock callback in a temporary directory. Shared cache
+remains disabled, so the upstream `notify*.test` files still skip.
+
 #### Running the default feature sweep
 
 `TclTestDriver` selects all 984 `tcl-feature` entries in

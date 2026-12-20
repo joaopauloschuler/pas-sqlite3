@@ -27,32 +27,14 @@ ROOT_DIR="$SRC_DIR/.."
 BIN_DIR="$ROOT_DIR/bin"
 TCL_DIR="$SCRIPT_DIR/tcl"
 
-# PREUPDATE changes the connection layout. Isolate both variants from the
-# former shared memdebug-units cache and from the other Tcl profiles.
-UNIT_DIR="$BIN_DIR/tcl-memdebug-units"
-
-PREUPDATE_FLAGS=()
-if [ "${PREUPDATE:-0}" = "1" ]; then
-  echo "PREUPDATE=1 — passing -dSQLITE_ENABLE_PREUPDATE_HOOK to fpc."
-  PREUPDATE_FLAGS=(-dSQLITE_ENABLE_PREUPDATE_HOOK)
-  UNIT_DIR="$BIN_DIR/tcl-memdebug-preupdate-units"
-fi
-
-UNLOCK_NOTIFY_FLAGS=()
-if [ "${UNLOCK_NOTIFY:-0}" = "1" ]; then
-  echo "UNLOCK_NOTIFY=1 — passing -dSQLITE_ENABLE_UNLOCK_NOTIFY to fpc."
-  UNLOCK_NOTIFY_FLAGS=(-dSQLITE_ENABLE_UNLOCK_NOTIFY)
-fi
-
-mkdir -p "$UNIT_DIR"
+source "$SCRIPT_DIR/tcl_build_options.sh" memdebug
 
 FPC_CMD=(fpc
   -MObjFPC -Scghi -O1
   -Cg
   -dSQLITE_MEMDEBUG
   -dSQLITE_TEST
-  "${PREUPDATE_FLAGS[@]}"
-  "${UNLOCK_NOTIFY_FLAGS[@]}"
+  "${TCL_FEATURE_FLAGS[@]}"
   -Fu"$TCL_DIR"
   -Fu"$TCL_DIR/testmodules"
   -Fu"$SRC_DIR"

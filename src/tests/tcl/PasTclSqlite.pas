@@ -2908,6 +2908,14 @@ begin
   for i := 0 to nArg - 1 do
   begin
     pDb := PSqliteDb(apArg[i]);
+{$IFDEF SQLITE_TEST}
+    { setTestUnlockNotifyVars, tclsqlite.c:883..890. }
+    Tcl_SetVar(pDb^.interp, PChar('sqlite_unlock_notify_arg'),
+      PChar(IntToStr(i)), TCL_GLOBAL_ONLY);
+    Tcl_SetVar(pDb^.interp, PChar('sqlite_unlock_notify_argcount'),
+      PChar(IntToStr(nArg)), TCL_GLOBAL_ONLY);
+{$ENDIF}
+    Assert(pDb^.pUnlockNotify <> nil);
     Tcl_EvalObjEx(pDb^.interp, pDb^.pUnlockNotify,
       TCL_EVAL_GLOBAL or TCL_EVAL_DIRECT);
     Tcl_DecrRefCount(pDb^.pUnlockNotify);
@@ -5565,6 +5573,12 @@ begin
     deterministic. }
   Tcl_LinkVar(interp, PChar('sqlite_current_time'),
               @sqlite3_current_time, TCL_LINK_INT);
+  { test_config.c:744..748 — report the loaded bridge's build option. }
+{$IFDEF SQLITE_ENABLE_UNLOCK_NOTIFY}
+  Tcl_SetVar2(interp, 'sqlite_options', 'unlock_notify', '1', TCL_GLOBAL_ONLY);
+{$ELSE}
+  Tcl_SetVar2(interp, 'sqlite_options', 'unlock_notify', '0', TCL_GLOBAL_ONLY);
+{$ENDIF}
   { Shard 0 fix 2 — attach4.test / attach.test / sqllimits1.test / wal.test
     read $SQLITE_MAX_ATTACHED.  Mirror the C test_config.c:827 LINKVAR
     so the Tcl side sees the same compiled-in limit.  TCL_LINK_READ_ONLY
