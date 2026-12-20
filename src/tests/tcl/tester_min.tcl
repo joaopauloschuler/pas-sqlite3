@@ -452,10 +452,7 @@ set ::sqlite_options(null_trim) 0
 set ::sqlite_options(ordered_set_aggregates) 0
 # The oracle build (../sqlite3, verified via pragma_compile_options) does NOT
 # define these compile flags, so its test_config.c writes each capability = 0.
-# Our harness otherwise defaults unset caps to 1 (below), making ifcapable-gated
-# tests RUN feature paths the engine lacks (e.g. "preupdate_hook was omitted at
-# compile-time") instead of skipping as on the oracle.  Pin them to match.
-set ::sqlite_options(preupdate) 0      ;# no SQLITE_ENABLE_PREUPDATE_HOOK
+# Our harness defaults unset caps to 1. Probe preupdate after reset_db below.
 set ::sqlite_options(snapshot) 0       ;# no SQLITE_ENABLE_SNAPSHOT
 set ::sqlite_options(session) 0        ;# no SQLITE_ENABLE_SESSION
 set ::sqlite_options(memorymanage) 0   ;# no SQLITE_ENABLE_MEMORY_MANAGEMENT
@@ -2318,3 +2315,7 @@ catch { autoinstall_test_functions }
 # upstream tester.tcl:553..556.  The driver no longer issues its own
 # `sqlite3 db :memory:`.
 reset_db
+
+# The preupdate subcommand exists in both builds. Only the enabled bridge
+# accepts "count". Probe the loaded library without preparing any SQL.
+set ::sqlite_options(preupdate) [expr {![catch {db preupdate count}]}]

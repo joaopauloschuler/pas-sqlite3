@@ -4890,6 +4890,8 @@ end;
     * sqlite3_bind_blob            test1.c:4235..4281 (test_bind_blob)
     * sqlite3_bind_zeroblob        test1.c:3723..3750 (test_bind_zeroblob)
     * sqlite3_bind_zeroblob64      test1.c:3759..3787 (test_bind_zeroblob64)
+    * sqlite3_bind_value_from_preupdate
+                                   test1.c:4284..4330
     * sqlite3_bind_value_from_select
                                    test1.c:4338..4379
     * sqlite3_bind_parameter_count test1.c:4736..4751
@@ -5327,6 +5329,39 @@ begin
   end;
   Result := TCL_OK;
 end;
+
+{$IFDEF SQLITE_ENABLE_PREUPDATE_HOOK}
+{ test1.c:4284..4330 — sqlite3_bind_value_from_preupdate STMT N NEW|OLD IDX. }
+function tcl_bind_value_from_preupdate(clientData: TClientData;
+  interp: PTclInterp; objc: cint; objv: PPTclObj): cint; cdecl;
+var
+  pStmt: PVdbe;
+  idx, bidx: cint;
+  z3: PAnsiChar;
+  db: PTsqlite3;
+  pVal: Psqlite3_value;
+begin
+  if objc <> 5 then begin
+    Tcl_WrongNumArgs(interp, 1, objv, PChar('STMT N NEW|OLD IDX'));
+    Exit(TCL_ERROR);
+  end;
+  pStmt := PVdbe(sqlite3TestTextToPtr(Tcl_GetString(objv[1])));
+  if Tcl_GetIntFromObj(interp, objv[2], @idx) <> TCL_OK then Exit(TCL_ERROR);
+  if Tcl_GetIntFromObj(interp, objv[4], @bidx) <> TCL_OK then Exit(TCL_ERROR);
+  z3 := Tcl_GetString(objv[3]);
+  db := sqlite3_db_handle(pStmt);
+  pVal := nil;
+  case z3[0] of
+    'n': sqlite3_preupdate_new(db, bidx, @pVal);
+    'o': sqlite3_preupdate_old(db, bidx, @pVal);
+  else
+    Tcl_AppendResult(interp, PChar('expected new or old, got: '), z3, Pointer(nil));
+    Exit(TCL_ERROR);
+  end;
+  sqlite3_bind_value(pStmt, idx, pVal);
+  Result := TCL_OK;
+end;
+{$ENDIF}
 
 { test1.c:4338..4379 — sqlite3_bind_value_from_select STMT N SELECT. }
 function tcl_bind_value_from_select(clientData: TClientData;
@@ -11414,6 +11449,10 @@ begin
     @tcl_bind_zeroblob, nil, nil);
   Tcl_CreateObjCommand(interp, PChar('sqlite3_bind_zeroblob64'),
     @tcl_bind_zeroblob64, nil, nil);
+{$IFDEF SQLITE_ENABLE_PREUPDATE_HOOK}
+  Tcl_CreateObjCommand(interp, PChar('sqlite3_bind_value_from_preupdate'),
+    @tcl_bind_value_from_preupdate, nil, nil);
+{$ENDIF}
   Tcl_CreateObjCommand(interp, PChar('sqlite3_bind_value_from_select'),
     @tcl_bind_value_from_select, nil, nil);
   Tcl_CreateObjCommand(interp, PChar('sqlite3_bind_parameter_count'),

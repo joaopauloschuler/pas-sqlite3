@@ -14,14 +14,22 @@
 #   * preupdate old/new column values, preupdate count
 #   * preupdate depth (callbacks fired from within a trigger)
 #
-# The shim's `ifcapable` stub always runs the body, so this file must
-# only be swept against the PREUPDATE=1 lib — see tcl/STATUS.txt.
-#
 # C ref: ../sqlite3/test/hook.test lines 442..865.
 
 set testdir [file dirname $argv0]
 source $testdir/tester.tcl
 set testprefix preupdate
+
+# Check both builds before the skip so a broken capability probe cannot
+# silently disable this file and the matching upstream tests.
+if {$::sqlite_options(preupdate) !=
+    [db onecolumn {SELECT sqlite_compileoption_used('ENABLE_PREUPDATE_HOOK')}]} {
+  error "preupdate capability disagrees with the loaded SQLite library"
+}
+ifcapable !preupdate {
+  finish_test
+  return
+}
 
 #--------------------------------------------------------------------------
 # do_preupdate_test / preupdate_hook — verbatim from hook.test:477..511.
@@ -52,21 +60,9 @@ proc preupdate_hook {args} {
   }
 }
 
-# The oracle build (../sqlite3) does NOT define SQLITE_ENABLE_PREUPDATE_HOOK
-# (verified via pragma_compile_options), so tester_min.tcl pins
-# ::sqlite_options(preupdate)=0 and the default (oracle-matching) lib's
-# `db preupdate ...` shim returns "omitted at compile-time".  Detect the
-# feature at runtime — `db preupdate count` succeeds only on a PREUPDATE=1
-# lib (-dSQLITE_ENABLE_PREUPDATE_HOOK) — and skip cleanly otherwise, exactly
-# as upstream bind2.test / sessionfault.test skip via `ifcapable !preupdate`.
-# See the file header and tcl/STATUS.txt.
 db close
 forcedelete test.db
 sqlite3 db test.db
-if {[catch {db preupdate count}]} {
-  finish_test
-  return
-}
 db preupdate hook preupdate_hook
 
 # Schema for tests 1.* .. 3.* — hook.test:519..530.

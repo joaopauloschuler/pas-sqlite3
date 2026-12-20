@@ -44274,9 +44274,7 @@ function autoIncBegin(pParse: PParse; iDb: i32; pTab: PTable2): i32; forward;
   emptyDestTest was emitted the optimised arm jumps over it on a non-empty
   destination).  Mirrors the C reference 1:1; SQLITE_OMIT_VIRTUALTABLE,
   SQLITE_OMIT_GENERATED_COLUMNS, SQLITE_OMIT_CHECK, SQLITE_OMIT_FOREIGN_KEY
-  and SQLITE_OMIT_AUTOVACUUM are all not omitted in this build.  The
-  PREUPDATE_HOOK alternative arm (insert.c:3301..3307) is gated on
-  SQLITE_ENABLE_PREUPDATE_HOOK (not in default build) so it is skipped. }
+  and SQLITE_OMIT_AUTOVACUUM are all not omitted in this build. }
 function xferOptimization(pParse: PParse; pTab: PTable2; pSelect: PSelect;
   onError: i32; iDbDest: i32): i32; forward;
 
@@ -45183,6 +45181,24 @@ begin
   Result := memId;
 end;
 
+{$IFDEF SQLITE_ENABLE_PREUPDATE_HOOK}
+{ insert.c:2753..2769. OP_IdxInsert writes the primary key. Use a no-op
+  OP_Insert to expose its packed record to the pre-update hook first. }
+procedure codeWithoutRowidPreupdate(pParse: PParse; pTab: PTable2;
+  iCur, regData: i32);
+var
+  v: PVdbe;
+  r: i32;
+begin
+  v := pParse^.pVdbe;
+  r := sqlite3GetTempReg(pParse);
+  sqlite3VdbeAddOp2(v, OP_Integer, 0, r);
+  sqlite3VdbeAddOp4(v, OP_Insert, iCur, regData, r, Pointer(pTab), P4_TABLE);
+  sqlite3VdbeChangeP5(v, OPFLAG_ISNOOP);
+  sqlite3ReleaseTempReg(pParse, r);
+end;
+{$ENDIF}
+
 function xferOptimization(pParse: PParse; pTab: PTable2; pSelect: PSelect;
   onError: i32; iDbDest: i32): i32;
 var
@@ -45468,8 +45484,11 @@ begin
     if idxInsFlags <> (OPFLAG_USESEEKRESULT or OPFLAG_PREFORMAT) then
     begin
       sqlite3VdbeAddOp3(v, OP_RowData, iSrc, regData, 1);
-      { codeWithoutRowidPreupdate gated on SQLITE_ENABLE_PREUPDATE_HOOK
-        (off in default build) — skipped. }
+{$IFDEF SQLITE_ENABLE_PREUPDATE_HOOK}
+      if ((db^.mDbFlags and DBFLAG_Vacuum) = 0) and (not HasRowid(pDest))
+         and ((pDestIdx^.idxFlags and 3) = SQLITE_IDXTYPE_PRIMARYKEY) then
+        codeWithoutRowidPreupdate(pParse, pDest, iDest, regData);
+{$ENDIF}
     end;
     sqlite3VdbeAddOp2(v, OP_IdxInsert, iDest, regData);
     sqlite3VdbeChangeP5(v, idxInsFlags or OPFLAG_APPEND);
@@ -46369,11 +46388,7 @@ end;
 { sqlite3CompleteInsertion — port of insert.c:2782..2847.
   Generates code to finish the INSERT or UPDATE that was started by a prior
   call to sqlite3GenerateConstraintChecks.  A consecutive range of registers
-  starting at regNewData contains the rowid and the content to be inserted.
-
-  codeWithoutRowidPreupdate is gated on SQLITE_ENABLE_PREUPDATE_HOOK in C
-  (insert.c:2753..2771); the default upstream build leaves it as a no-op
-  macro, so this port omits it (matches the default oracle build). }
+  starting at regNewData contains the rowid and the content to be inserted. }
 procedure sqlite3CompleteInsertion(pParse: PParse; pTab: PTable2;
   iDataCur: i32; iIdxCur: i32; regNewData: i32; aRegIdx: Pi32;
   update_flags: i32; appendBias: i32; useSeekResult: i32);
@@ -46419,8 +46434,10 @@ begin
     begin
       pik_flags := pik_flags or OPFLAG_NCHANGE;
       pik_flags := pik_flags or u8(update_flags and OPFLAG_SAVEPOSITION);
-      { codeWithoutRowidPreupdate is a no-op without
-        SQLITE_ENABLE_PREUPDATE_HOOK — see header comment. }
+{$IFDEF SQLITE_ENABLE_PREUPDATE_HOOK}
+      if update_flags = 0 then
+        codeWithoutRowidPreupdate(pParse, pTab, iIdxCur + i, (aRegIdx + i)^);
+{$ENDIF}
     end;
     if ((pIdx^.idxFlags shr 3) and 1) <> 0 then
       nIdxCol := i32(pIdx^.nKeyCol)
@@ -55688,14 +55705,8 @@ end;
 //   * analyzeTable       (analyze.c:1426..1443)
 //   * sqlite3Analyze     (analyze.c:1457..1503)
 //
-// analyzeOneTable (analyze.c:977..1378) is now ported in full (non-STAT4
-// non-PREUPDATE_HOOK build) — the leaf emits the per-index OP_OpenRead /
-// stat_init / stat_push / stat_get / sqlite_stat1 INSERT chain.  Runtime
-// stat collection still depends on the StatAccum SQL function triplet
-// (statInit / statPush / statGet) which is registered in a follow-up
-// sub-step; callStatGet hands sqlite3VdbeAddFunctionCall a nil pFuncDef
-// today (mirroring the pragma-only path), so the bytecode shape lands
-// but the resulting sqlite_stat1 rows are empty until the SQL funcs land.
+// analyzeOneTable emits the per-index OP_OpenRead / stat_init /
+// stat_push / stat_get / sqlite_stat1 INSERT chain.
 
 { Forward — analyze.c:977 leaf code generator. }
 procedure analyzeOneTable(pParse: PParse; pTab: PTable2; pOnlyIdx: PIndex2;
@@ -56365,6 +56376,11 @@ begin
       begin
         sqlite3NestedParse(pParse, 'DELETE FROM %Q.%s WHERE %s=%Q',
                            [pDb^.zDbSName, zTab, zWhereType, zWhere]);
+{$IFDEF SQLITE_ENABLE_PREUPDATE_HOOK}
+      end else if db^.xPreUpdateCallback <> nil then begin
+        { analyze.c:233..236. Visit each row so the hook sees deletions. }
+        sqlite3NestedParse(pParse, 'DELETE FROM %Q.%s', [pDb^.zDbSName, zTab]);
+{$ENDIF}
       end else begin
         sqlite3VdbeAddOp2(v, OP_Clear, i32(aRoot[i]), iDb);
       end;
@@ -56576,17 +56592,7 @@ end;
 
 { STAT_GET_* function selectors (analyze.c:793..797).  Non-STAT4 build
   only references STAT_GET_STAT1; the others land for shape-parity. }
-{ analyzeOneTable — port of analyze.c:977..1378.  1:1 body (non-STAT4,
-  non-PREUPDATE_HOOK build) — emits the per-index OP_OpenRead /
-  stat_init / Rewind / next-row distinct-test / stat_push / Next /
-  stat_get / sqlite_stat1 INSERT chain.
-
-  Runtime ANALYZE remains a no-op until the StatAccum SQL function
-  triplet (statInit / statPush / statGet) is registered (callStatGet
-  hands sqlite3VdbeAddFunctionCall a nil pFuncDef today, mirroring the
-  pragma-only path).  Bytecode shape now matches C exactly so the
-  EXPLAIN gate surfaces the StatAccum gap as a runtime divergence,
-  not a structural one. }
+{ analyzeOneTable — port of analyze.c:977..1378. }
 procedure analyzeOneTable(pParse: PParse; pTab: PTable2; pOnlyIdx: PIndex2;
                           iStatCur, iMem, iTab: i32);
 var
@@ -56622,6 +56628,9 @@ var
   uniqNN:       u32;
   azCollPP:     PPAnsiChar;
   j1, j2, j3:   i32;
+  {$IFDEF SQLITE_ENABLE_PREUPDATE_HOOK}
+  pStat1:       PTable2;
+  {$ENDIF}
   {$IFDEF SQLITE_ENABLE_STAT4}
   pPk:          PIndex2;
   pX:           PIndex2;
@@ -56665,6 +56674,22 @@ begin
   if sqlite3AuthCheck(pParse, SQLITE_ANALYZE_AUTH, pTab^.zName, nil,
        db^.aDb[iDb].zDbSName) <> 0 then
     Exit;
+
+  {$IFDEF SQLITE_ENABLE_PREUPDATE_HOOK}
+  { analyze.c:1036..1046. The first ANALYZE may create sqlite_stat1.
+    OP_Noop owns the descriptor borrowed by each OP_Insert. A nil
+    aCol suppresses the ordinary update hook for this system table. }
+  pStat1 := nil;
+  if db^.xPreUpdateCallback <> nil then
+  begin
+    pStat1 := PTable2(sqlite3DbMallocZero(db, SizeOf(TTable)));
+    if pStat1 = nil then Exit;
+    pStat1^.zName := 'sqlite_stat1';
+    pStat1^.nCol := 3;
+    pStat1^.iPKey := -1;
+    sqlite3VdbeAddOp4(v, OP_Noop, 0, 0, 0, Pointer(pStat1), P4_DYNAMIC);
+  end;
+  {$ENDIF}
 
   { sqlite3TableLock — no-op under SQLITE_OMIT_SHARED_CACHE. }
   iTabCur := iTabLocal; Inc(iTabLocal);
@@ -56823,6 +56848,9 @@ begin
                       PAnsiChar('BBB'), 0);
     sqlite3VdbeAddOp2(v, OP_NewRowid, iStatCur, regNewRowid);
     sqlite3VdbeAddOp3(v, OP_Insert, iStatCur, regTemp, regNewRowid);
+    {$IFDEF SQLITE_ENABLE_PREUPDATE_HOOK}
+    sqlite3VdbeChangeP4(v, -1, PAnsiChar(pStat1), P4_TABLE);
+    {$ENDIF}
     sqlite3VdbeChangeP5(v, OPFLAG_APPEND);
 
     {$IFDEF SQLITE_ENABLE_STAT4}
@@ -56897,6 +56925,9 @@ begin
                       PAnsiChar('BBB'), 0);
     sqlite3VdbeAddOp2(v, OP_NewRowid, iStatCur, regNewRowid);
     sqlite3VdbeAddOp3(v, OP_Insert, iStatCur, regTemp, regNewRowid);
+    {$IFDEF SQLITE_ENABLE_PREUPDATE_HOOK}
+    sqlite3VdbeChangeP4(v, -1, PAnsiChar(pStat1), P4_TABLE);
+    {$ENDIF}
     sqlite3VdbeChangeP5(v, OPFLAG_APPEND);
     sqlite3VdbeJumpHere(v, jZeroRows);
   end;
