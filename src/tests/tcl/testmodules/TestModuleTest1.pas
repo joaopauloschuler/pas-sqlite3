@@ -5330,16 +5330,18 @@ begin
   Result := TCL_OK;
 end;
 
-{$IFDEF SQLITE_ENABLE_PREUPDATE_HOOK}
-{ test1.c:4284..4330 — sqlite3_bind_value_from_preupdate STMT N NEW|OLD IDX. }
+{ test1.c:4284..4330,9124. Both builds register the command and parse
+  arguments. Only a preupdate build reads a value and binds it. }
 function tcl_bind_value_from_preupdate(clientData: TClientData;
   interp: PTclInterp; objc: cint; objv: PPTclObj): cint; cdecl;
 var
   pStmt: PVdbe;
   idx, bidx: cint;
+{$IFDEF SQLITE_ENABLE_PREUPDATE_HOOK}
   z3: PAnsiChar;
   db: PTsqlite3;
   pVal: Psqlite3_value;
+{$ENDIF}
 begin
   if objc <> 5 then begin
     Tcl_WrongNumArgs(interp, 1, objv, PChar('STMT N NEW|OLD IDX'));
@@ -5348,6 +5350,7 @@ begin
   pStmt := PVdbe(sqlite3TestTextToPtr(Tcl_GetString(objv[1])));
   if Tcl_GetIntFromObj(interp, objv[2], @idx) <> TCL_OK then Exit(TCL_ERROR);
   if Tcl_GetIntFromObj(interp, objv[4], @bidx) <> TCL_OK then Exit(TCL_ERROR);
+{$IFDEF SQLITE_ENABLE_PREUPDATE_HOOK}
   z3 := Tcl_GetString(objv[3]);
   db := sqlite3_db_handle(pStmt);
   pVal := nil;
@@ -5359,9 +5362,9 @@ begin
     Exit(TCL_ERROR);
   end;
   sqlite3_bind_value(pStmt, idx, pVal);
+{$ENDIF}
   Result := TCL_OK;
 end;
-{$ENDIF}
 
 { test1.c:4338..4379 — sqlite3_bind_value_from_select STMT N SELECT. }
 function tcl_bind_value_from_select(clientData: TClientData;
@@ -11449,10 +11452,8 @@ begin
     @tcl_bind_zeroblob, nil, nil);
   Tcl_CreateObjCommand(interp, PChar('sqlite3_bind_zeroblob64'),
     @tcl_bind_zeroblob64, nil, nil);
-{$IFDEF SQLITE_ENABLE_PREUPDATE_HOOK}
   Tcl_CreateObjCommand(interp, PChar('sqlite3_bind_value_from_preupdate'),
     @tcl_bind_value_from_preupdate, nil, nil);
-{$ENDIF}
   Tcl_CreateObjCommand(interp, PChar('sqlite3_bind_value_from_select'),
     @tcl_bind_value_from_select, nil, nil);
   Tcl_CreateObjCommand(interp, PChar('sqlite3_bind_parameter_count'),
