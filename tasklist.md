@@ -449,6 +449,9 @@ regressions without human triage.
   - [X] **9.4.2.g.11** `crashsql` Tcl proc
   - [X] **9.4.2.g.12** Ported `db_save_and_close`, `db_restore_and_reopen` and `forcecopy`.
   - [X] **9.4.2.g.13** `*_common.tcl` source-include shims
+    - [ ] **9.4.2.g.13.a** Port fault selection and injection loops for `do_faultsim_test`
+      (malloc_common.tcl:121,326). The shim at tester_min.tcl:2068 runs each body
+      once without faults. `alterfault.test` passes 9 checks in Pascal and 4,452 in C.
   - [X] **9.4.2.g.14** `tester_min.tcl` config vars
   - [X] **9.4.2.h** `db eval` 3-arg form
   - [X] **9.4.2.i** `db trace` / `db trace_v2` / `db profile`
@@ -695,8 +698,8 @@ regressions without human triage.
       - `writecrash.test` needs the Tcl `crash_on_write` wrapper (tester.tcl:1844)
         around the existing `sqlite3_crash_on_write`. Both runs timed out at 600 s.
         Pascal repeated the missing-command error and C reached iteration 276.
-      - `securedel2.test` [passed 12 checks in 348 s](tcl-failed-tests.md).
-        Confirm on the current build under its 900 s default budget.
+      - Review `securedel2.test` for `pas-strict` with its existing 900 s budget.
+        Both fixtures passed 12 checks under the 600 s limit (Pascal 50 s).
   - [ ] **9.4.8.g** PORTED-but-UNTESTED features. The historical `tcl-failed-tests.md` includes 91 pas-strict files with zero reported subtests, now counted as SKIP. Some exit before their first `do_test` because `tester_min.tcl` mirrors an oracle without the matching `ENABLE_*` option. Build oracle and port variants with the option, enable the capability, sweep the gated tests and review their STATUS.txt rows. Engine gaps where the current oracle already has the feature are tracked under **6.41**.
     - [ ] **9.4.8.g.1** **stat4** — opt in with `STAT4=1` in build.sh (10.1.42.b.7). The planner sets SQLITE_BLDF2_2NDPASS when STAT4 revises an equality estimate. sqlite3WhereBegin still needs to rebuild the candidate loops in that case (where.c:3518–3524,7083–7102). Build a `-DSQLITE_ENABLE_STAT4` oracle, flip `stat4=1`, sweep analyze3/5/6/8/D/E/F/G, skipscan5/6, tkt-cbd054fa6b (11 currently-empty files).
     - [ ] **9.4.8.g.2** **icu** — ported (6.40.2 DONE) but `icu=0` / `icu_collations=0` because the oracle lacks libicu.  Build an `-DSQLITE_ENABLE_ICU` oracle linked against libicu, flip the flags, sweep icu.test (449 subtests) + fts3expr4.test (881).
@@ -848,7 +851,7 @@ regressions without human triage.
 - [X] **9.4.divbug.84** Triaged driver timeouts for `select4`, `writecrash` and `securedel2` (see 9.4.8.f.6).
 - [X] **9.4.divbug.85** Isolated the `collate5.test` failure to `collate5-1.12`.
 - [X] **9.4.divbug.86** Triaged `pragma4`, `printf` and `securedel` driver timeouts.
-- [X] **9.4.divbug.87** Resolved result differences including `mmapwarm` (.056). `savepoint6` still times out (.065).
+- [X] **9.4.divbug.87** Resolved result differences including `mmapwarm` (.056). See .065 for the `savepoint6` budget.
   - [X] **9.4.divbug.87.001** `backup4`
   - [X] **9.4.divbug.87.002** `backup5`
   - [X] **9.4.divbug.87.003** `badutf`
@@ -913,7 +916,9 @@ regressions without human triage.
   - [X] **9.4.divbug.87.062** `quickcheck`
   - [X] **9.4.divbug.87.063** `resolver01` 5.1
   - [X] **9.4.divbug.87.064** `rowhash`
-  - [ ] **9.4.divbug.87.065** savepoint6 live FAIL — TIMEOUT (~60s watchdog), 0 real subtest failures; perf/timeout class, not correctness.
+  - [ ] **9.4.divbug.87.065** Give `savepoint6.test` a per-file budget above the
+    30 s default and recheck without `--timeout`. With a 600 s limit both fixtures
+    pass 8,006 checks (Pascal 489 s, C 445 s).
   - [X] **9.4.divbug.87.066** `securedel`
   - [X] **9.4.divbug.87.067** `tkt2920`
   - [X] **9.4.divbug.87.068** `tkt3442` `no such column: 5000`
