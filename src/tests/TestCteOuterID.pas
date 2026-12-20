@@ -117,6 +117,17 @@ begin
   OracleCheckScalar(db,
     'SELECT 9 AS a WHERE (SELECT 1 FROM (SELECT a AS y FROM (SELECT * FROM T)) WHERE y=2)',
     '9', 'expanded star supplies local column');
+  { 9.4.8.f.1.i. Direct split C probes (select.c:6463..6467,
+    resolve.c:1917..1953). With a real outer column named a, the
+    unexpanded star used to make the inner a bind to the outer T. }
+  OracleCheckScalar(db,
+    'SELECT sum(a) FROM T WHERE (SELECT 1 FROM (SELECT a AS y FROM'
+    + ' (SELECT * FROM T)) WHERE y=2)',
+    '3', 'expanded local a shadows outer column in both rows');
+  OracleCheckScalar(db,
+    'SELECT sum((WITH k AS (SELECT a AS y FROM (SELECT * FROM T) WHERE b=20)'
+    + ' SELECT y FROM k)) FROM T',
+    '4', 'CTE reads inner a and b after wildcard expansion');
   OracleCheckScalar(db,
     'SELECT 9 AS a WHERE (SELECT 1 FROM (SELECT a AS y FROM'
     + ' (SELECT a FROM T UNION ALL SELECT 1 AS c)) WHERE y=2)',

@@ -6313,7 +6313,8 @@ begin
   { vdbeapi.c:1882..1885. Preserve the value's own text encoding. }
   case sqlite3_value_type(pValue) of
     SQLITE_INTEGER: Result := sqlite3_bind_int64(pStmt, i, pValue^.u.i);
-    SQLITE_FLOAT:   Result := sqlite3_bind_double(pStmt, i, pValue^.u.r);
+    { vdbeapi.c:1867..1872. MEM_IntReal stores a REAL in the integer field. }
+    SQLITE_FLOAT:   Result := sqlite3_bind_double(pStmt, i, sqlite3VdbeRealValue(pValue));
     SQLITE_TEXT:    Result := bindText(pStmt, i, pValue^.z, pValue^.n,
                                 SQLITE_TRANSIENT, pValue^.enc);
     SQLITE_BLOB:    Result := sqlite3_bind_blob(pStmt, i,
@@ -6875,9 +6876,7 @@ end;
   blob_write.  xCall is either sqlite3BtreePayloadChecked (read) or
   sqlite3BtreePutData (write).  Faithful port: takes the db mutex, brackets
   the b-tree cursor access, and on SQLITE_ABORT finalises the held
-  statement so the handle is permanently invalidated.  The
-  SQLITE_ENABLE_PREUPDATE_HOOK arm is omitted (not compiled in this build;
-  preupdate engine is a separate task). }
+  statement so the handle is permanently invalidated. }
 type
   TBlobRWCall = function(pCur: PBtCursor; offset: u32; amt: u32;
                          pBuf: Pointer): i32;
@@ -6889,6 +6888,9 @@ var
   v:  PVdbe;
   db: PTsqlite3;
   rc: i32;
+{$IFDEF SQLITE_ENABLE_PREUPDATE_HOOK}
+  bDiff: i32;
+{$ENDIF}
 begin
   p := pBlob;
   if p = nil then begin Result := SQLITE_MISUSE; Exit; end;
@@ -6905,7 +6907,23 @@ begin
     rc := SQLITE_ABORT
   else begin
     sqlite3BtreeEnterCursor(p^.pCsr);
-    rc := xCall(p^.pCsr, u32(iOffset + p^.iOffset), u32(n), z);
+{$IFDEF SQLITE_ENABLE_PREUPDATE_HOOK}
+    rc := SQLITE_OK;
+    if (Pointer(xCall) = Pointer(@sqlite3BtreePutData))
+       and (db^.xPreUpdateCallback <> nil) and Assigned(gVdbePreUpdateHook) then
+    begin
+      { vdbeblob.c:413..448. Restore a displaced cursor before reading
+        its rowid. An invalidated row must not generate a callback.
+        Blob writes report DELETE since only the old row is available. }
+      if sqlite3BtreeCursorIsValidNN(p^.pCsr) = 0 then
+        rc := sqlite3BtreeCursorRestore(p^.pCsr, @bDiff);
+      if sqlite3BtreeCursorIsValidNN(p^.pCsr) <> 0 then
+        gVdbePreUpdateHook(v, v^.apCsr[0], SQLITE_DELETE_AUTH,
+          p^.zDb, p^.pTab, sqlite3BtreeIntegerKey(p^.pCsr), -1, p^.iCol);
+    end;
+    if rc = SQLITE_OK then
+{$ENDIF}
+      rc := xCall(p^.pCsr, u32(iOffset + p^.iOffset), u32(n), z);
     sqlite3BtreeLeaveCursor(p^.pCsr);
     if rc = SQLITE_ABORT then begin
       sqlite3VdbeFinalize(v);

@@ -96,17 +96,21 @@ for f in "$TEST_DIR"/*.test; do
 
     # Keep verified promotions local to the files checked under 9.4.8.f.
     case "$base" in
-        alter.test|altercol.test|altertab.test|fkey2.test|returning1.test|\
-        subquery.test|without_rowid3.test)
+        alter.test|altercol.test|alterqf.test|altertab.test|expr.test|fkey2.test|\
+        returning1.test|subquery.test|without_rowid3.test)
             tag="tcl-feature" ;; # SQLITE_TESTCTRL_INTERNAL_FUNCTIONS
         date.test)  tag="tcl-feature" ;; # SQLITE_TESTCTRL_LOCALTIME_FAULT
+        expridx1.test) tag="tcl-feature" ;; # SQLITE_TESTCTRL_IMPOSTER
+        autoindex4.test|coveridxscan.test|eqp.test|existsexpr.test|join2.test|merge1.test|\
         orderby1.test|orderby2.test|selectB.test|selectD.test|\
-        tkt-80ba201079.test|triggerC.test|unionall.test|window1.test|\
-        windowpushd.test|with6.test)
+        skipscan1.test|tkt-18458b1a.test|tkt-80ba201079.test|tkt-a7debbe0.test|\
+        triggerC.test|unionall.test|where3.test|window1.test|windowpushd.test|with6.test)
             tag="tcl-feature" ;; # optimization_control
-        dbstatus.test|dbstatus2.test|func.test)
+        dbstatus.test|dbstatus2.test|fkey1.test|fkey6.test|func.test|without_rowid2.test)
             tag="tcl-feature" ;; # sqlite3_db_status / sqlite3_stmt_status
-        bloom1.test|schema3.test|withM.test)
+        bloom1.test|countofview.test|e_expr.test|exists.test|existsexpr2.test|\
+        fts3auto.test|fts3first.test|fts3query.test|schema3.test|tkt-5d863f876e.test|\
+        vtabdrop.test|whereM.test|withM.test)
             tag="tcl-feature" ;; # lock_common.tcl / malloc_common.tcl
     esac
 

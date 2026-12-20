@@ -18,32 +18,13 @@ ROOT_DIR="$SRC_DIR/.."
 BIN_DIR="$ROOT_DIR/bin"
 TCL_DIR="$SCRIPT_DIR/tcl"
 
-mkdir -p "$BIN_DIR"
-
-# Opt-in pre-update hook support: `PREUPDATE=1 ./build_tcl_lib.sh` adds
-# -dSQLITE_ENABLE_PREUPDATE_HOOK so the engine pre-update API and the
-# `db preupdate` Tcl subcommand are compiled in.  Off by default
-# (matches build.sh and the upstream oracle build).
-PREUPDATE_FLAGS=()
-if [ "${PREUPDATE:-0}" = "1" ]; then
-  echo "PREUPDATE=1 — passing -dSQLITE_ENABLE_PREUPDATE_HOOK to fpc."
-  PREUPDATE_FLAGS=(-dSQLITE_ENABLE_PREUPDATE_HOOK)
-fi
-
-# Opt-in unlock-notify support: `UNLOCK_NOTIFY=1 ./build_tcl_lib.sh` adds
-# -dSQLITE_ENABLE_UNLOCK_NOTIFY so the engine notify.c port and the
-# `db unlock_notify` Tcl subcommand are compiled in.  Off by default
-# (matches build.sh and the upstream oracle build).
-UNLOCK_NOTIFY_FLAGS=()
-if [ "${UNLOCK_NOTIFY:-0}" = "1" ]; then
-  echo "UNLOCK_NOTIFY=1 — passing -dSQLITE_ENABLE_UNLOCK_NOTIFY to fpc."
-  UNLOCK_NOTIFY_FLAGS=(-dSQLITE_ENABLE_UNLOCK_NOTIFY)
-fi
+# PREUPDATE=1 and UNLOCK_NOTIFY=1 enable the corresponding db subcommands.
+source "$SCRIPT_DIR/tcl_build_options.sh" default
 
 # -Fu paths:
 #   $TCL_DIR  : PasTclBridge.pas, PasTclSqlite.pas
 #   $SRC_DIR  : passqlite3types.pas (for SQLITE_VERSION constant)
-# -FU/-FE   : .ppu/.o + final binary into bin/
+# -FU/-FE   : stage units in UNIT_DIR, output the shared library in bin/
 # -k-ltcl8.6 -k-ldl : link Tcl + dlopen runtime
 # Output .so name pinned via -o.
 # -dSQLITE_TEST enables the {$ifdef SQLITE_TEST} I/O-error injection
@@ -60,20 +41,20 @@ FPC_CMD=(fpc
   -Cg
   -dSQLITE_TEST
   -dSQLITE_NO_SYNC
-  "${PREUPDATE_FLAGS[@]}"
-  "${UNLOCK_NOTIFY_FLAGS[@]}"
+  "${TCL_FEATURE_FLAGS[@]}"
   -Fu"$TCL_DIR"
   -Fu"$TCL_DIR/testmodules"
   -Fu"$SRC_DIR"
   -Fi"$SRC_DIR"
-  -FU"$BIN_DIR"
-  -FE"$BIN_DIR"
+  -FU"$UNIT_DIR"
+  -FE"$UNIT_DIR"
   -o"$BIN_DIR/libpassqlite3tcl.so"
   -k-ltcl8.6 -k-ldl -k-lm -k-lz
   "$TCL_DIR/libpassqlite3tcl.lpr")
 
 echo "+ ${FPC_CMD[*]}"
-"${FPC_CMD[@]}"
+# FPC searches the working directory before -FU, even when run from bin/.
+(cd "$UNIT_DIR" && "${FPC_CMD[@]}")
 
 echo "+ file $BIN_DIR/libpassqlite3tcl.so"
 file "$BIN_DIR/libpassqlite3tcl.so"

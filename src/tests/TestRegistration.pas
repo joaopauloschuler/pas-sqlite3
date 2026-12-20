@@ -330,9 +330,99 @@ begin
     'circular reference: v', -1);
   CheckError('SELECT likelihood(1,(WITH v(x,y) AS (SELECT 1) SELECT * FROM v))',
     'table v has 1 values for 2 columns', -1);
+  { 9.4.8.f.1.g. Direct C prepare probes (select.c:6369..6382,
+    resolve.c:1306,1917..1953). Expansion checks tables and CTE widths
+    before the call, but the literal first argument stops the name walk. }
+  ExpectEq(sqlite3_exec(db, 'CREATE TABLE q(x); INSERT INTO q VALUES(22)',
+    nil, nil, nil), SQLITE_OK, 'nested argument fixture');
+  CheckError('SELECT likelihood(1,(WITH v AS (SELECT missing FROM q) SELECT * FROM v))',
+    badProbability, 7);
+  CheckError('SELECT likelihood(1,(SELECT * FROM (SELECT missing FROM q)))', badProbability, 7);
+  CheckError('SELECT likelihood(1,(SELECT * FROM (SELECT missing FROM q) JOIN absent))',
+    'no such table: absent', -1);
+  CheckError('SELECT likelihood(1,(SELECT * FROM json_each((SELECT * FROM absent))))',
+    'no such table: absent', -1);
+  { walker.c:205..219 — expand the rightmost term's expressions before
+    visiting the FROM clause of the next compound term. }
+  CheckError('SELECT likelihood(1,(SELECT 1 FROM absent1 UNION ALL SELECT (SELECT 1 FROM absent2)))',
+    'no such table: absent2', -1);
+  { select.c:6316..6333 — a wildcard error still allows the next lookup. }
+  CheckError('SELECT likelihood(1,(SELECT 1 FROM absent1 UNION ALL SELECT *))',
+    'no such table: absent1', -1);
+  CheckError('SELECT likelihood(1,(WITH v(a,b) AS (SELECT missing FROM q) SELECT * FROM v))',
+    'table v has 1 values for 2 columns', -1);
+  { A visited subquery resolves the first FROM body before stopping
+    on the pending error. A nested call can also reach argument two. }
+  CheckError('SELECT likelihood((WITH v AS (SELECT missing FROM q) SELECT * FROM v),invalid)',
+    'no such column: missing', 37);
+  CheckError('SELECT likelihood(abs(0),(SELECT * FROM (SELECT missing FROM q)))',
+    'no such column: missing', 48);
+  CheckError('SELECT likelihood((SELECT * FROM (SELECT x,missing FROM q)),invalid)',
+    badProbability, 7);
+  CheckError('SELECT likelihood((SELECT * FROM (SELECT missing FROM q) LIMIT 1),invalid)',
+    badProbability, 7);
+  { 9.4.8.f.1.i. Direct C prepare probes (select.c:6369..6382,
+    resolve.c:1882..1953). Expand every source before resolving LIMIT,
+    then resolve the FROM bodies before the result list. }
+  CheckError('SELECT likelihood((SELECT * FROM (SELECT z) LIMIT y),0.5)',
+    'no such column: y', 50);
+  CheckError('SELECT * FROM (SELECT missing FROM q) LIMIT 1 OFFSET wrong',
+    'no such column: wrong', 53);
+  CheckError('SELECT * FROM (SELECT missing FROM q) WHERE (SELECT 1 FROM absent)',
+    'no such table: absent', -1);
+  CheckError('SELECT * FROM (SELECT missing FROM q) JOIN q USING(y)',
+    'cannot join using column y - column not present in both tables', -1);
+  CheckError('SELECT abs((WITH v AS (SELECT missing FROM q) SELECT * FROM v JOIN absent))',
+    'no such table: absent', -1);
+  CheckError('SELECT likelihood((SELECT 1 FROM absent1 UNION ALL SELECT (SELECT 1 FROM absent2)),0.5)',
+    'no such table: absent2', -1);
+  CheckError('SELECT (WITH v(a,b) AS (SELECT * FROM (SELECT missing FROM q)) SELECT * FROM v)',
+    'table v has 1 values for 2 columns', -1);
+  { Adapt with1.test 13.3 (select.c:5796..5839). A missing setup table
+    aborts expansion. A wildcard error still allows a width check and,
+    when the width matches, lookup of the recursive term's sources. }
+  CheckError('WITH RECURSIVE v(a,b) AS (SELECT * FROM (SELECT 1 FROM absent)'
+    + ' UNION ALL SELECT * FROM v WHERE 0) SELECT * FROM v', 'no such table: absent', -1);
+  CheckError('WITH RECURSIVE v(a,b) AS (SELECT 5,* UNION ALL SELECT a+1,11 FROM v WHERE a<10)'
+    + ' SELECT a FROM v', 'table v has 1 values for 2 columns', -1);
+  CheckError('WITH RECURSIVE v(a) AS (SELECT 5,* UNION ALL SELECT 2 FROM v JOIN absent WHERE 0)'
+    + ' SELECT * FROM v', 'no such table: absent', -1);
+  { expr.c:3495, util.c:248..252. On the same connection, each width
+    error must clear the byte offset from the preceding failed prepare. }
+  CheckError('SELECT likelihood((SELECT 1,2),invalid)', badProbability, 7);
+  CheckError('SELECT likelihood((SELECT 1,2),0.5)',
+    'sub-select returns 2 columns - expected 1', -1);
+  CheckError('SELECT missing', 'no such column: missing', 7);
+  CheckError('SELECT (1,2) IN (SELECT 3,4,5)',
+    'sub-select returns 3 columns - expected 2', -1);
+  rc := sqlite3_prepare_v2(db,
+    'SELECT likelihood((WITH v AS (SELECT x FROM q) SELECT * FROM (SELECT * FROM v)),0.5)',
+    -1, @stmt, nil);
+  if rc = SQLITE_OK then rc := sqlite3_step(stmt);
+  Expect((rc = SQLITE_ROW) and (sqlite3_column_int(stmt, 0) = 22),
+    'valid probability preserves the nested argument');
+  sqlite3_finalize(stmt);
   ExpectEq(sqlite3_exec(db, 'CREATE VIEW bad AS SELECT * FROM absent',
     nil, nil, nil), SQLITE_OK, 'deferred view fixture');
   CheckError('SELECT likelihood(1,(SELECT * FROM bad))', 'no such table: main.absent', -1);
+  { Adapt view.test 3.3.6 to a failed call. The declared column count is
+    checked during code generation (select.c:7773..7779). }
+  ExpectEq(sqlite3_exec(db, 'CREATE VIEW v_err(a,b) AS SELECT x FROM q',
+    nil, nil, nil), SQLITE_OK, 'view width fixture');
+  CheckError('SELECT likelihood(1,(SELECT * FROM v_err))', badProbability, 7);
+  CheckError('SELECT likelihood((SELECT * FROM v_err JOIN (SELECT missing FROM q)),invalid)',
+    badProbability, 7);
+  CheckError('SELECT abs((SELECT * FROM v_err))',
+    'sub-select returns 2 columns - expected 1', -1);
+  CheckError('SELECT (SELECT * FROM v_err LIMIT 1)',
+    'sub-select returns 2 columns - expected 1', -1);
+  CheckError('SELECT * FROM v_err', 'expected 2 columns for ''v_err'' but got 1', -1);
+  ExpectEq(sqlite3_exec(db, 'CREATE VIEW v_outer AS SELECT b FROM v_err;'
+    + 'CREATE VIEW "v%s"(a,b) AS SELECT x FROM q',
+    nil, nil, nil), SQLITE_OK, 'nested and quoted views');
+  CheckError('SELECT * FROM q JOIN v_outer ON q.x=v_outer.a', 'no such column: v_outer.a', -1);
+  CheckError('SELECT * FROM v_outer WHERE a=1', 'no such column: a', 28);
+  CheckError('SELECT * FROM q JOIN "v%s"', 'expected 2 columns for ''v%s'' but got 1', -1);
   CheckError('SELECT likely(1, missing)', 'wrong number of arguments to function likely()', 7);
   CheckError('SELECT likelihood(1, missing, 0)',
     'wrong number of arguments to function likelihood()', 7);

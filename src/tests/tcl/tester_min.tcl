@@ -452,16 +452,12 @@ set ::sqlite_options(null_trim) 0
 set ::sqlite_options(ordered_set_aggregates) 0
 # The oracle build (../sqlite3, verified via pragma_compile_options) does NOT
 # define these compile flags, so its test_config.c writes each capability = 0.
-# Our harness otherwise defaults unset caps to 1 (below), making ifcapable-gated
-# tests RUN feature paths the engine lacks (e.g. "preupdate_hook was omitted at
-# compile-time") instead of skipping as on the oracle.  Pin them to match.
-set ::sqlite_options(preupdate) 0      ;# no SQLITE_ENABLE_PREUPDATE_HOOK
+# Sqlite3_Init sets unlock_notify. Probe preupdate after reset_db below.
 set ::sqlite_options(snapshot) 0       ;# no SQLITE_ENABLE_SNAPSHOT
 set ::sqlite_options(session) 0        ;# no SQLITE_ENABLE_SESSION
 set ::sqlite_options(memorymanage) 0   ;# no SQLITE_ENABLE_MEMORY_MANAGEMENT
 set ::sqlite_options(scanstatus) 0     ;# no SQLITE_ENABLE_STMT_SCANSTATUS
 set ::sqlite_options(mmap) 0           ;# port treats SQLITE_MAX_MMAP_SIZE as 0 (mmap I/O not ported)
-set ::sqlite_options(unlock_notify) 0  ;# no SQLITE_ENABLE_UNLOCK_NOTIFY
 set ::sqlite_options(icu) 0            ;# no SQLITE_ENABLE_ICU (oracle lacks libicu)
 set ::sqlite_options(icu_collations) 0 ;# no SQLITE_ENABLE_ICU_COLLATIONS
 # pas-sqlite3's unixSync_impl (passqlite3os.pas) now ports the os_unix.c
@@ -1025,6 +1021,65 @@ proc crashsql {args} {
     set msg "child process exited abnormally"
   }
 
+  lappend r $msg
+}
+
+# tester.tcl:1844..1886 — crash on the Nth xWrite, in a fresh interpreter.
+proc crash_on_write {args} {
+  set nArg [llength $args]
+  if {$nArg<2 || $nArg%2} {
+    error "bad args: $args"
+  }
+  set zSql [lindex $args end]
+  set nDelay [lindex $args end-1]
+
+  # Upstream accepts -devchar but writecrash uses the real device flags.
+  for {set ii 0} {$ii < $nArg-2} {incr ii 2} {
+    set opt [lindex $args $ii]
+    if {$opt ne "-devchar"} { error "unrecognized option: $opt" }
+  }
+
+  set f [open crash.tcl w]
+  # A bare tclsh needs the same SQLite package as the parent, including
+  # an explicitly loaded --build profile. Honour crashsql's override.
+  if {[info exists ::env(PAS_TCL_PKG_DIR)]} {
+    # TclTestDriver puts bin/ on TCLLIBPATH. Search the override first
+    # when both directories advertise the same sqlite3 version.
+    puts $f {set ::auto_path [linsert $::auto_path 0 $::env(PAS_TCL_PKG_DIR)]}
+  } else {
+    foreach pkg [info loaded {}] {
+      lassign $pkg path name
+      if {$name eq "Sqlite3" && $path ne ""} {
+        puts $f [list load $path $name]
+        break
+      }
+    }
+  }
+  puts $f {package require sqlite3}
+  puts $f [list sqlite3_crash_on_write $nDelay]
+  puts $f [list sqlite3_test_control_pending_byte $::sqlite_pending_byte]
+  puts $f {sqlite3 db test.db -vfs writecrash}
+  puts $f [list db eval $zSql]
+  puts $f {set {} {}}
+  close $f
+
+  set r [catch {
+    exec [info nameofexecutable] crash.tcl >@stdout
+  } msg opts]
+  if {$r} {
+    # writecrash.test:48 retries every "child killed:*". Only the tagged
+    # Halt(134) from writecrashWrite corresponds to the C VFS's abort().
+    set ec [dict get $opts -errorcode]
+    if {[lindex $ec 0] eq "CHILDSTATUS" && [lindex $ec 2] eq "134"
+        && $msg eq "writecrash: simulated crash in xWrite"} {
+      set msg "child killed: simulated crash in xWrite"
+    } elseif {$::tcl_platform(platform) eq "windows"
+              && $msg eq "child killed: unknown signal"} {
+      set msg "child process exited abnormally"
+    } elseif {[string match {child killed:*} $msg]} {
+      set msg "unexpected $msg"
+    }
+  }
   lappend r $msg
 }
 
@@ -2259,3 +2314,7 @@ catch { autoinstall_test_functions }
 # upstream tester.tcl:553..556.  The driver no longer issues its own
 # `sqlite3 db :memory:`.
 reset_db
+
+# The preupdate subcommand exists in both builds. Only the enabled bridge
+# accepts "count". Probe the loaded library without preparing any SQL.
+set ::sqlite_options(preupdate) [expr {![catch {db preupdate count}]}]

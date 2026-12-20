@@ -3,19 +3,21 @@
 A faithful **AI made** port of **SQLite 3.53.0** (D. Richard Hipp et al.)
 from C to **Free Pascal (FPC 3.2.2+)** targeting x86-64 Linux.
 
-> **Phases 0–5 are complete. Phases 6–8 are ported and in testing.**
+> **Phases 0–5 are complete.** All listed tasks for the parser (Phase 7)
+> and benchmarks (Phase 11) are also complete.
+> The [porting phases](#porting-phases) table lists the remaining work.
+>
 > The Pascal port opens databases, parses SQL, generates VDBE bytecode,
 > and runs queries using its own pager, B-tree and VDBE. In the native
-> regression run at `63db8a9` on 2026-12-19, all **114 `Test*` binaries exited
+> regression run at `94f31ed` on 2026-12-19, all **114 `Test*` binaries exited
 > successfully** and **all 5,903 reported assertions passed**. The seven
 > `TestTcl*` programs required separate builds. The gate supplied no input
 > to `TestFuzzDiff`. In a separate run, **392 of 392 inputs** matched C on
 > stdout, stderr, exit code and database bytes after the [header mask](src/tests/corpus/MASK.md).
 > `TestExplainParity` matched C on the opcode and P1, P2, P3 and P5 operands
 > for **all 1,030 SQL statements**. Separately, `DiagPubApi` passed **487 of
-> 487** checks. Differential probes (`DiagOps`, `DiagCast`,
-> `DiagDate`, `DiagFunctions`, `DiagMoreFunc`, `DiagFeatureProbe`, ...)
-> drive the remaining runtime gaps.
+> 487** checks. Differential probes such as `DiagOps` and `DiagCast`
+> track remaining runtime differences.
 
 ---
 
@@ -51,16 +53,118 @@ Run the dependency checker:
 
 ---
 
-## Build
+## Build and test quick start
+
+Choose a command to run from the project root. Run one test suite at a
+time to limit RAM use.
+
+**Rebuild and run the native tests**
 
 ```bash
-src/tests/build.sh
+./src/tests/build.sh
 ```
 
-The script prepares the C reference library, compiles the Pascal programs
-into `bin/` and runs the regression gate. Use `SKIP_REGRESSION=1` for a
-build only. Some specialized tests also launch an existing upstream shell
-at `../sqlite3/sqlite3`.
+**Rerun the existing native test binaries**
+
+```bash
+./src/tests/run_regression.sh
+```
+
+**Build the Tcl library and driver, then run the default feature tests**
+
+After engine changes, rebuild the Tcl library with `build_tcl_lib.sh`.
+The native `build.sh` leaves it unchanged.
+
+```bash
+./src/tests/build_tcl_lib.sh && ./src/tests/build_tcl_driver.sh && ./bin/TclTestDriver --gate strict
+```
+
+**Run the recommended strict gate with default timeouts and failure logs**
+
+```bash
+./bin/TclTestDriver --gate strict --fail-log-dir bin/tcl-failure-logs
+```
+
+**Run general tcl tests**
+
+This example sets a uniform ten-minute limit per file. It shortens longer
+defaults, including those for `savepoint6` and `walcrash3`.
+
+```bash
+./bin/TclTestDriver --timeout 600000 --fail-log-dir bin/tcl-failure-logs
+```
+
+With `--gate strict`, only failures in files marked `pas-strict` in
+[`STATUS.txt`](src/tests/tcl/STATUS.txt) count as regressions. The driver
+still reports `pas-soft` and `pas-skip` failures without failing the gate.
+
+---
+
+## Project layout
+
+<pre>
+pas-sqlite3/
+├── <a href="src/">src/</a>
+│   ├── <a href="src/passqlite3.inc">passqlite3.inc</a>          # compiler directives (included first in every unit)
+│   ├── <a href="src/passqlite3types.pas">passqlite3types.pas</a>     # primitive types, result codes, open flags, limits
+│   ├── <a href="src/passqlite3internal.pas">passqlite3internal.pas</a>  # shared constants from sqliteInt.h
+│   ├── <a href="src/passqlite3util.pas">passqlite3util.pas</a>      # hash, varint, printf glue, mprintf, UTF helpers
+│   ├── <a href="src/passqlite3printf.pas">passqlite3printf.pas</a>    # sqlite3_snprintf / %!.*g / sqlite3RenderNumF
+│   ├── <a href="src/passqlite3os.pas">passqlite3os.pas</a>        # VFS, POSIX file locks, mutexes
+│   ├── <a href="src/passqlite3pcache.pas">passqlite3pcache.pas</a>    # page cache
+│   ├── <a href="src/passqlite3pager.pas">passqlite3pager.pas</a>     # pager + journal
+│   ├── <a href="src/passqlite3wal.pas">passqlite3wal.pas</a>       # write-ahead log
+│   ├── <a href="src/passqlite3btree.pas">passqlite3btree.pas</a>     # B-tree
+│   ├── <a href="src/passqlite3vdbe.pas">passqlite3vdbe.pas</a>      # VDBE bytecode interpreter
+│   ├── <a href="src/passqlite3codegen.pas">passqlite3codegen.pas</a>   # SQL → VDBE code generators (build/select/expr/where/...)
+│   ├── <a href="src/passqlite3parser.pas">passqlite3parser.pas</a>    # tokenizer + Lemon grammar
+│   ├── <a href="src/passqlite3main.pas">passqlite3main.pas</a>      # public sqlite3_* API surface
+│   ├── <a href="src/passqlite3backup.pas">passqlite3backup.pas</a>    # online backup API
+│   ├── <a href="src/passqlite3vtab.pas">passqlite3vtab.pas</a>      # virtual-table interface
+│   ├── <a href="src/passqlite3json.pas">passqlite3json.pas</a>      # JSON1 extension
+│   ├── <a href="src/passqlite3jsoneach.pas">passqlite3jsoneach.pas</a>  # json_each / json_tree table-valued fns
+│   ├── <a href="src/passqlite3carray.pas">passqlite3carray.pas</a>    # carray() table-valued function
+│   ├── <a href="src/passqlite3dbpage.pas">passqlite3dbpage.pas</a>    # sqlite_dbpage virtual table
+│   ├── <a href="src/passqlite3dbstat.pas">passqlite3dbstat.pas</a>    # sqlite_dbstat virtual table
+│   ├── <a href="src/csqlite3.pas">csqlite3.pas</a>            # cdecl bindings to libsqlite3.so (tests only)
+│   ├── <a href="src/passqlite3shell.pas">passqlite3shell.pas</a>     # command-line shell
+│   ├── <a href="src/bench/">bench/</a>                  # speedtest1 port and benchmark drivers
+│   └── <a href="src/tests/">tests/</a>
+│       ├── <a href="src/tests/build.sh">build.sh</a>                  # build and run native tests
+│       ├── <a href="src/tests/run_regression.sh">run_regression.sh</a>         # rerun compiled native tests
+│       ├── <a href="src/tests/build_tcl_lib.sh">build_tcl_lib.sh</a>          # build the Tcl bridge
+│       ├── <a href="src/tests/build_tcl_driver.sh">build_tcl_driver.sh</a>       # build the Tcl test driver
+│       ├── <a href="src/tests/TclTestDriver.pas">TclTestDriver.pas</a>         # run upstream Tcl tests
+│       ├── <a href="src/tests/tcl/">tcl/</a>                      # Tcl bridge, test harness and file selection
+│       ├── <a href="src/tests/TestFuzzDiff.pas">TestFuzzDiff.pas</a>          # compare a single input against SQLite
+│       ├── <a href="src/tests/fuzz/">fuzz/</a>                     # seeds and AFL scripts
+│       ├── <a href="src/tests/vectors/">vectors/</a>                  # canonical .db files and .sql scripts
+│       ├── <a href="src/tests/TestSmoke.pas">TestSmoke.pas</a>             # build-system health check
+│       ├── <a href="src/tests/TestExplainParity.pas">TestExplainParity.pas</a>     # primary VDBE-bytecode parity gate
+│       ├── <a href="src/tests/TestParser.pas">TestParser.pas</a> / <a href="src/tests/TestSelectBasic.pas">TestSelectBasic.pas</a> / <a href="src/tests/TestDMLBasic.pas">TestDMLBasic.pas</a> /
+│       │   <a href="src/tests/TestWhereBasic.pas">TestWhereBasic.pas</a> / <a href="src/tests/TestVdbeAgg.pas">TestVdbeAgg.pas</a> / <a href="src/tests/TestSchemaBasic.pas">TestSchemaBasic.pas</a> /
+│       │   <a href="src/tests/TestVdbeRecord.pas">TestVdbeRecord.pas</a> / <a href="src/tests/TestBtreeCompat.pas">TestBtreeCompat.pas</a> / <a href="src/tests/TestPager.pas">TestPager*.pas</a> /
+│       │   <a href="src/tests/TestPCache.pas">TestPCache.pas</a> / <a href="src/tests/TestOSLayer.pas">TestOSLayer.pas</a> / <a href="src/tests/TestPrepareBasic.pas">TestPrepareBasic.pas</a> / ...
+│       │     per-layer differential tests
+│       └── <a href="src/tests/DiagOps.pas">Diag*.pas</a>                 # focused runtime-divergence probes
+│                                     (<a href="src/tests/DiagOps.pas">DiagOps</a>, <a href="src/tests/DiagCast.pas">DiagCast</a>, <a href="src/tests/DiagDate.pas">DiagDate</a>, <a href="src/tests/DiagFunctions.pas">DiagFunctions</a>,
+│                                      <a href="src/tests/DiagMoreFunc.pas">DiagMoreFunc</a>, <a href="src/tests/DiagFeatureProbe.pas">DiagFeatureProbe</a>, ...)
+├── <a href="bench/">bench/</a>                       # benchmark scripts and baselines
+├── bin/                         # compiled programs and libraries (git-ignored)
+├── <a href="install_dependencies.sh">install_dependencies.sh</a>
+├── <a href="LICENSE">LICENSE</a>                      # public domain (matching upstream SQLite)
+├── <a href="README.md">README.md</a>                    # this file
+└── <a href="tasklist.md">tasklist.md</a>                  # detailed phase-by-phase task list
+</pre>
+
+---
+
+## Build
+
+`src/tests/build.sh` prepares the C reference library, compiles the Pascal
+programs into `bin/` and runs the regression gate. Use `SKIP_REGRESSION=1`
+for a build only. Some specialized tests also launch an existing upstream
+shell at `../sqlite3/sqlite3`.
 
 ### C reference library
 
@@ -180,48 +284,32 @@ cannot be silently ignored.
 
 ### Full SQL corpus differential (`TestSQLCorpus`)
 
-`TestSQLCorpus` harvests SQL string literals embedded in every
-`Diag*.pas` / `Test*.pas` source file (the existing
-differential probes), then runs each statement through both pascal and C oracles in
-isolated workdirs and byte-compares stdout, stderr, rc, and the on-disk
-db blob (with documented non-deterministic bytes masked).
+[`TestSQLCorpus`](src/tests/TestSQLCorpus.pas) extracts SQL scripts from
+selected `Diag*.pas` and `Test*.pas` files. It runs each script against the
+Pascal and C engines in separate working directories and compares the return
+codes, stdout, stderr and database bytes after masking the documented
+header fields.
 
 ```bash
 LD_LIBRARY_PATH=src/ bin/TestSQLCorpus
 ```
 
-The summary line reports `scripts run / ok / diverge`.  Any divergence is
-catalogued in `src/tests/DIVERGENCES.md` (per-file rollup + first 16-byte
-window for db-blob mismatches) so each one is bisectable against the C
-oracle — see Phase 9.1 in `tasklist.md` for the workflow.  Supporting
-artefacts:
+The summary reports how many scripts ran, matched or diverged. For each
+source file with differences, `src/tests/DIVERGENCES.md` records the count,
+the first mismatched channel and an excerpt of the corresponding SQL.
+The console shows up to 16 bytes of each engine's output for that mismatch.
+See Phase 9.1 in [`tasklist.md`](tasklist.md) for the workflow.
 
 - [`src/tests/corpus/MANIFEST.txt`](src/tests/corpus/MANIFEST.txt) — tier-1 / tier-2 source-file inventory
 - [`src/tests/corpus/MASK.md`](src/tests/corpus/MASK.md) — masked db-header byte ranges + C cites
 - [`src/tests/SQLLiteralExtractor.pas`](src/tests/SQLLiteralExtractor.pas) — the literal-extraction scanner
 - [`src/tests/CorpusOracle.pas`](src/tests/CorpusOracle.pas) — Pascal-port + libsqlite3 oracle plumbing
 
-The harness exits rc=0 even when divergences exist (catalogue-only by
-design); promotion to a hard CI gate is tracked under `9.1.5`.
+A divergence in a `pas-strict` file makes the harness exit with code 1.
+It also records `pas-soft` and `pas-skip` divergences without failing the
+gate. See the [corpus status tags](src/tests/corpus/STATUS.txt).
 
 ### Upstream Tcl test suite (`bin/TclTestDriver`)
-
-#### Reading results
-
-The driver writes one `PASS|FAIL|SKIP <path> <subtests> <duration_ms>` line
-per selected file to stdout. **PASS requires at least one reported subtest.**
-A clean exit with zero subtests or no summary is a `SKIP`, as can happen
-when `ifcapable` disables the file. Errors and timeouts remain `FAIL` even
-when the final subtest count is unavailable. Counts and diagnostics go to
-stderr.
-
-The selected sweep at `63db8a9` on 2026-12-19 covered 720 strict files
-(679 PASS, 41 SKIP) and 20 additional files (20 PASS). It reported 241,873
-subtests and no failures. These figures predate the latest promotions.
-
-The [historical run](tcl-failed-tests.md) recorded 948 passes in 959 files.
-Of those, 857 reported subtests and 91 reported zero. The log checker
-counts those 91 as skips. A full rerun is still pending.
 
 #### How the integration works
 
@@ -276,42 +364,89 @@ The minimal build → run → gate sequence:
 bin/TclTestDriver --filter select1 --gate strict
 ```
 
+The default, memdebug and threadsafe Tcl builds accept `PREUPDATE=1` and
+`UNLOCK_NOTIFY=1`, separately or together. Both options default to off.
+Run `src/tests/tcl/test_build_options.sh` to check incremental builds and
+the immediate unlock callback in a temporary directory. Shared cache
+remains disabled, so the upstream `notify*.test` files still skip.
+
 #### Running the default feature sweep
 
-`TclTestDriver` selects the 983 `tcl-feature` entries in
-`src/tests/tcl/MANIFEST.txt` by default. They include 970 `pas-strict`,
-11 `pas-soft` and 2 `pas-skip` files. The other 189 `tcl-internal` and
-17 `tcl-perf` entries require explicit selection. The per-file watchdog
-defaults to 30 seconds with longer budgets for designated tests.
-`--timeout MS` overrides all budgets.
+`TclTestDriver` selects all 1,009 `tcl-feature` entries in
+`src/tests/tcl/MANIFEST.txt` by default. All are tagged `pas-strict`.
+The 163 `tcl-internal` and 17 `tcl-perf` entries require explicit selection.
+The watchdog defaults to 30 seconds per file. [Longer timeouts](src/tests/TclTestDriver.pas)
+cover slow tests, including 1,800 seconds each for `savepoint6` and `fuzz`.
+`--timeout MS` replaces every per-file limit.
 
 Regenerate the inventory with `sh src/tests/tcl/inventory.sh`. When the
 SQLite checkout includes its Fossil manifest, only listed upstream tests
 are imported. Otherwise the script scans `test/*.test`. It also keeps the
 local `preupdate.test` port. The [generator](src/tests/tcl/inventory.sh)
-preserves 24 verified `tcl-feature` exceptions by filename, grouped by the
+preserves 50 verified `tcl-feature` exceptions by filename, grouped by the
 test controls, status counters or Tcl helpers they use. Other tests using
 the same hooks still require explicit selection.
 
-- **Run the shards sequentially — never in parallel.**
-  Running shards (or multiple `Test*` binaries) concurrently exhausts
-  RAM on a typical workstation: each driver loads its own `libpassqlite3tcl.so`
-  + tclsh and many tests allocate multi-MB page caches.  Run one shard
-  at a time:
+**Run the shards sequentially.** Concurrent runs can exhaust RAM. Allow the
+driver to enforce its per-file limits. A one-hour limit on an entire shard
+can interrupt `walcrash3`, which has a two-hour budget by itself. This
+example keeps each sweep's logs together and checks for missing results.
 
 ```bash
-rm bin/shard-*.log
-rm bin/shard-*.err
-./src/tests/build_tcl_lib.sh
-./src/tests/build_tcl_driver.sh
-for s in 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
-  echo "=== shard $s/16 ==="
-  timeout 3600 bin/TclTestDriver --gate strict \
-    --shard $s/16 --fail-log-dir bin/tcl-failure-logs \
-    > bin/shard-$s.log 2> bin/shard-$s.err
-done
-src/tests/tcl/check_status_regression.sh bin/shard-*.log
+(
+  set -e
+  ./src/tests/build_tcl_lib.sh
+  ./src/tests/build_tcl_driver.sh
+  logs=$(mktemp -d bin/tcl-shards-XXXXXXXX)
+  echo "Writing logs to $logs"
+  rc=0
+  for s in 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
+    echo "=== shard $s/16 ==="
+    bin/TclTestDriver --gate strict --shard "$s/16" --fail-log-dir "$logs/failures" \
+      > "$logs/shard-$s.log" 2> "$logs/shard-$s.err" || rc=1
+  done
+  expected=$(grep -c '^tcl-feature[[:space:]]' src/tests/tcl/MANIFEST.txt)
+  reported=$(awk '/^(PASS|FAIL|SKIP) / {n++} END {print n+0}' "$logs"/shard-*.log)
+  echo "$reported of $expected files reported"
+  src/tests/tcl/check_status_regression.sh "$logs"/shard-*.log || rc=1
+  if [ "$reported" -ne "$expected" ]; then
+    echo "Incomplete sweep. Check shard logs in $logs" >&2
+    exit 1
+  fi
+  exit "$rc"
+)
 ```
+
+#### Comparing with SQLite's C testfixture
+
+Use Python 3.7+ on POSIX and a built `../sqlite3/testfixture`. Run each
+command separately, waiting for the previous sweep to finish. Reuse an
+existing Pascal stdout log if it covers the same manifest.
+
+```bash
+bin/TclTestDriver --timeout 600000 --fail-log-dir bin/tcl-pas-logs > bin/tcl-pas.log
+python3 src/tests/tcl/c_baseline.py run --timeout 600000 --log-dir bin/tcl-c-logs > bin/tcl-c.log
+python3 src/tests/tcl/c_baseline.py compare bin/tcl-c.log bin/tcl-pas.log
+```
+
+For a subset, pass the same `--manifest PATH` to all three commands.
+The [C runner](src/tests/tcl/c_baseline.py) uses the original scripts and
+`tester.tcl` in a fresh working directory per file. Use `run --sqlite-dir PATH`
+to point it at a scratch copy of the built SQLite tree. The log directory
+holds per-file output and `build.txt` with C versions, compile options and
+capabilities. Check those flags when one side skips a file.
+
+C rows give the outcome, manifest path, subtest count, milliseconds and
+optional reason. Counts exclude the extra increment in `finalize_testing`.
+A clean exit with zero checks or no summary is a `SKIP`. The nine suite
+launchers and local `preupdate.test` are `INCOMPARABLE`. Both drivers pass
+`-timeout 1` to `soak.test`.
+
+The C run exits 1 on failure, including timeouts. Compare even if either
+sweep exits 1. Comparison lists outcome differences and same-outcome count
+differences separately, returning 1 for either difference or any failure.
+Missing, duplicate or unexpected result paths return 2. Run the tooling
+tests with `python3 -B src/tests/tcl/test_c_baseline.py`.
 
 #### Selecting files
 
@@ -324,14 +459,11 @@ Selection then applies `--pct P` (an evenly spaced sample rounded up),
 zero-based slice). A shard can legitimately be empty.
 
 ```bash
-bin/TclTestDriver --filter autoindex5.test
-bin/TclTestDriver --category tcl-internal --filter alterqf.test --gate strict
+bin/TclTestDriver --filter eqp.test --gate strict
+bin/TclTestDriver --category tcl-internal --filter sort.test
 bin/TclTestDriver --category tcl-perf --filter autoindex1.test
 bin/TclTestDriver --category all --filter autoindex --limit 2
 ```
-
-The `alterqf.test` example reports a known failure in 1.11 (task
-**9.4.8.f.1.d**). The command exits 0 because the file is tagged `pas-skip`.
 
 For a backlog group in task **9.4.8.f**, select the exact paths by their
 status citation. These groups span both opt-in categories. The following
@@ -428,8 +560,8 @@ For a prepared-statement / bind / step variant, see
 ### 2. From the CLI
 
 `src/tests/build.sh` produces `bin/passqlite3`, the Pascal port of
-SQLite's `shell.c` (Phase 10 — basic skeleton; meta-commands beyond
-`-help` / `-version` are still being landed):
+SQLite's command-line shell. Run `bin/passqlite3 :memory: ".help"`
+to list its dot-commands.
 
 ```bash
 # Run a one-shot SQL string against an on-disk database:
@@ -455,55 +587,6 @@ echo "SELECT 1+1, 'hello';" | bin/passqlite3 :memory:
 
 ---
 
-## Project layout
-
-<pre>
-pas-sqlite3/
-├── <a href="src/">src/</a>
-│   ├── <a href="src/passqlite3.inc">passqlite3.inc</a>          # compiler directives (included first in every unit)
-│   ├── <a href="src/passqlite3types.pas">passqlite3types.pas</a>     # primitive types, result codes, open flags, limits
-│   ├── <a href="src/passqlite3internal.pas">passqlite3internal.pas</a>  # shared constants from sqliteInt.h
-│   ├── <a href="src/passqlite3util.pas">passqlite3util.pas</a>      # hash, varint, printf glue, mprintf, UTF helpers
-│   ├── <a href="src/passqlite3printf.pas">passqlite3printf.pas</a>    # sqlite3_snprintf / %!.*g / sqlite3RenderNumF
-│   ├── <a href="src/passqlite3os.pas">passqlite3os.pas</a>        # VFS, POSIX file locks, mutexes
-│   ├── <a href="src/passqlite3pcache.pas">passqlite3pcache.pas</a>    # page cache
-│   ├── <a href="src/passqlite3pager.pas">passqlite3pager.pas</a>     # pager + journal
-│   ├── <a href="src/passqlite3wal.pas">passqlite3wal.pas</a>       # write-ahead log
-│   ├── <a href="src/passqlite3btree.pas">passqlite3btree.pas</a>     # B-tree
-│   ├── <a href="src/passqlite3vdbe.pas">passqlite3vdbe.pas</a>      # VDBE bytecode interpreter
-│   ├── <a href="src/passqlite3codegen.pas">passqlite3codegen.pas</a>   # SQL → VDBE code generators (build/select/expr/where/...)
-│   ├── <a href="src/passqlite3parser.pas">passqlite3parser.pas</a>    # tokenizer + Lemon grammar
-│   ├── <a href="src/passqlite3main.pas">passqlite3main.pas</a>      # public sqlite3_* API surface
-│   ├── <a href="src/passqlite3backup.pas">passqlite3backup.pas</a>    # online backup API
-│   ├── <a href="src/passqlite3vtab.pas">passqlite3vtab.pas</a>      # virtual-table interface
-│   ├── <a href="src/passqlite3json.pas">passqlite3json.pas</a>      # JSON1 extension
-│   ├── <a href="src/passqlite3jsoneach.pas">passqlite3jsoneach.pas</a>  # json_each / json_tree table-valued fns
-│   ├── <a href="src/passqlite3carray.pas">passqlite3carray.pas</a>    # carray() table-valued function
-│   ├── <a href="src/passqlite3dbpage.pas">passqlite3dbpage.pas</a>    # sqlite_dbpage virtual table
-│   ├── <a href="src/passqlite3dbstat.pas">passqlite3dbstat.pas</a>    # sqlite_dbstat virtual table
-│   ├── <a href="src/csqlite3.pas">csqlite3.pas</a>            # cdecl bindings to libsqlite3.so (tests only)
-│   └── <a href="src/tests/">tests/</a>
-│       ├── <a href="src/tests/build.sh">build.sh</a>                  # build script
-│       ├── <a href="src/tests/vectors/">vectors/</a>                  # canonical .db files and .sql scripts
-│       ├── <a href="src/tests/TestSmoke.pas">TestSmoke.pas</a>             # build-system health check
-│       ├── <a href="src/tests/TestExplainParity.pas">TestExplainParity.pas</a>     # primary VDBE-bytecode parity gate
-│       ├── <a href="src/tests/TestParser.pas">TestParser.pas</a> / <a href="src/tests/TestSelectBasic.pas">TestSelectBasic.pas</a> / <a href="src/tests/TestDMLBasic.pas">TestDMLBasic.pas</a> /
-│       │   <a href="src/tests/TestWhereBasic.pas">TestWhereBasic.pas</a> / <a href="src/tests/TestVdbeAgg.pas">TestVdbeAgg.pas</a> / <a href="src/tests/TestSchemaBasic.pas">TestSchemaBasic.pas</a> /
-│       │   <a href="src/tests/TestVdbeRecord.pas">TestVdbeRecord.pas</a> / <a href="src/tests/TestBtreeCompat.pas">TestBtreeCompat.pas</a> / <a href="src/tests/TestPager.pas">TestPager*.pas</a> /
-│       │   <a href="src/tests/TestPCache.pas">TestPCache.pas</a> / <a href="src/tests/TestOSLayer.pas">TestOSLayer.pas</a> / <a href="src/tests/TestPrepareBasic.pas">TestPrepareBasic.pas</a> / ...
-│       │     per-layer differential tests
-│       └── <a href="src/tests/DiagOps.pas">Diag*.pas</a>                 # focused runtime-divergence probes
-│                                     (<a href="src/tests/DiagOps.pas">DiagOps</a>, <a href="src/tests/DiagCast.pas">DiagCast</a>, <a href="src/tests/DiagDate.pas">DiagDate</a>, <a href="src/tests/DiagFunctions.pas">DiagFunctions</a>,
-│                                      <a href="src/tests/DiagMoreFunc.pas">DiagMoreFunc</a>, <a href="src/tests/DiagFeatureProbe.pas">DiagFeatureProbe</a>, ...)
-├── bin/                        # compiled test binaries (git-ignored)
-├── <a href="install_dependencies.sh">install_dependencies.sh</a>
-├── <a href="LICENSE">LICENSE</a>                      # public domain (matching upstream SQLite)
-├── <a href="README.md">README.md</a>                    # this file
-└── <a href="tasklist.md">tasklist.md</a>                  # detailed phase-by-phase task list
-</pre>
-
----
-
 ## Porting phases
 
 | Phase | Contents | Status |
@@ -514,15 +597,16 @@ pas-sqlite3/
 | 3 | Page cache + Pager + WAL | ✅ Done |
 | 4 | B-tree | ✅ Done |
 | 5 | VDBE bytecode interpreter | ✅ Done |
-| 6 | Code generators (SQL → VDBE) | 🧪 Ported — in testing |
-| 7 | Parser (tokenizer + Lemon grammar) | 🧪 Ported — in testing |
-| 8 | Public API | 🧪 Ported — in testing |
-| 9 | Acceptance: differential + fuzz testing | 🚧 In progress |
-| 10 | CLI tool (`shell.c` → `passqlite3shell.pas`) | 🚧 In progress |
-| 11 | Benchmarks (Pascal `speedtest1` port) | 🧪 Coded — in testing |
-| 12 | Performance optimisation | 🚧 In progress |
+| 6 | Code generators (SQL → VDBE) | 🚧 All 1,030 EXPLAIN checks pass. Feature gaps remain. |
+| 7 | Parser (tokenizer + Lemon grammar) | ✅ All listed tasks complete |
+| 8 | Public API | 🚧 Allocator size reporting and lookaside handling still differ from C. |
+| 9 | Differential testing and fuzzing | 🚧 The selected Tcl sweep had 41 skips. A full rerun is pending. |
+| 10 | CLI (`passqlite3shell.pas`) | 🚧 Dot-command parity and line editing need follow-up. |
+| 11 | Benchmarks (Pascal `speedtest1` port) | ✅ All listed tasks complete |
+| 12 | Performance optimisation | 🚧 Initial profiling is complete. Further VDBE optimisations remain. |
+| 13 | Coverage-guided fuzzing (AFL) | 🚧 Driver and scripts added. AFL verification and a 24-hour run are pending. |
 
-See `tasklist.md` for the full per-task breakdown.
+See [`tasklist.md`](tasklist.md) for individual tasks and known differences from SQLite.
 
 ---
 

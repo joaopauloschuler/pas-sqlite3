@@ -27,9 +27,8 @@
 # `path`   matches a MANIFEST.txt entry (relative to repo root).
 # `cite`   non-empty for pas-soft / pas-skip; `-` for pas-strict.
 #
-# Skeleton seeded under 9.4.8.a: every entry defaults to
-# `pas-skip <path> unswept`.  9.4.8.b seeds the first 50 tcl-feature
-# tests from the 9.4.4.c sweep.  Subsequent sweeps flip more rows.
+# Tags control the strict gate only. All selected files run, including
+# those tagged pas-skip. Watchdog timeouts count as FAIL.
 pas-strict	../sqlite3/test/8_3_names.test	-
 pas-strict	../sqlite3/test/affinity2.test	-
 pas-strict	../sqlite3/test/affinity3.test	-
@@ -56,7 +55,7 @@ pas-strict	../sqlite3/test/alterlegacy.test	-
 pas-skip	../sqlite3/test/altermalloc.test	9.4.8.f.1
 pas-skip	../sqlite3/test/altermalloc2.test	9.4.8.f.1
 pas-skip	../sqlite3/test/altermalloc3.test	9.4.8.f.1
-pas-skip	../sqlite3/test/alterqf.test	9.4.8.f.1
+pas-strict	../sqlite3/test/alterqf.test	-
 pas-strict	../sqlite3/test/altertab.test	-
 pas-strict	../sqlite3/test/altertab2.test	-
 pas-strict	../sqlite3/test/altertab3.test	-
@@ -93,19 +92,19 @@ pas-strict	../sqlite3/test/autoinc.test	-
 pas-skip	../sqlite3/test/autoindex1.test	9.4.8.f.1
 pas-skip	../sqlite3/test/autoindex2.test	9.4.8.f.1
 pas-strict	../sqlite3/test/autoindex3.test	-
-pas-skip	../sqlite3/test/autoindex4.test	9.4.8.f.1
+pas-strict	../sqlite3/test/autoindex4.test	-
 pas-strict	../sqlite3/test/autoindex5.test	-
 pas-strict	../sqlite3/test/autovacuum.test	-
 pas-strict	../sqlite3/test/autovacuum2.test	-
 pas-strict	../sqlite3/test/autovacuum_ioerr2.test	-
 pas-strict	../sqlite3/test/avfs.test	-
-pas-soft	../sqlite3/test/avtrans.test	9.4.divbug.91
+pas-strict	../sqlite3/test/avtrans.test	-
 pas-skip	../sqlite3/test/backcompat.test	9.4.8.f.1
-pas-soft	../sqlite3/test/backup.test	9.4.divbug.91
+pas-strict	../sqlite3/test/backup.test	-
 pas-strict	../sqlite3/test/backup2.test	-
 pas-strict	../sqlite3/test/backup4.test	-
 pas-strict	../sqlite3/test/backup5.test	-
-pas-soft	../sqlite3/test/backup_ioerr.test	9.4.divbug.91
+pas-strict	../sqlite3/test/backup_ioerr.test	-
 pas-skip	../sqlite3/test/backup_malloc.test	9.4.8.f.1
 pas-strict	../sqlite3/test/badutf.test	-
 pas-strict	../sqlite3/test/badutf2.test	-
@@ -212,8 +211,8 @@ pas-strict	../sqlite3/test/corruptM.test	-
 pas-strict	../sqlite3/test/corruptN.test	-
 pas-strict	../sqlite3/test/cost.test	-
 pas-strict	../sqlite3/test/count.test	-
-pas-skip	../sqlite3/test/countofview.test	9.4.8.f.1
-pas-skip	../sqlite3/test/coveridxscan.test	9.4.8.f.1
+pas-strict	../sqlite3/test/countofview.test	-
+pas-strict	../sqlite3/test/coveridxscan.test	-
 pas-strict	../sqlite3/test/crash.test	-
 pas-strict	../sqlite3/test/crash2.test	-
 pas-strict	../sqlite3/test/crash3.test	-
@@ -264,7 +263,7 @@ pas-strict	../sqlite3/test/e_createtable.test	-
 pas-strict	../sqlite3/test/e_delete.test	-
 pas-strict	../sqlite3/test/e_droptrigger.test	-
 pas-strict	../sqlite3/test/e_dropview.test	-
-pas-skip	../sqlite3/test/e_expr.test	9.4.8.f.1
+pas-strict	../sqlite3/test/e_expr.test	-
 pas-strict	../sqlite3/test/e_fkey.test	-
 pas-skip	../sqlite3/test/e_fts3.test	9.4.8.f.1
 pas-strict	../sqlite3/test/e_insert.test	-
@@ -285,7 +284,7 @@ pas-strict	../sqlite3/test/enc.test	-
 pas-strict	../sqlite3/test/enc2.test	-
 pas-strict	../sqlite3/test/enc3.test	-
 pas-strict	../sqlite3/test/enc4.test	-
-pas-skip	../sqlite3/test/eqp.test	9.4.8.f.1
+pas-strict	../sqlite3/test/eqp.test	-
 pas-strict	../sqlite3/test/eqp2.test	-
 pas-strict	../sqlite3/test/errmsg.test	-
 pas-strict	../sqlite3/test/errofst1.test	-
@@ -293,15 +292,15 @@ pas-strict	../sqlite3/test/eval.test	-
 pas-strict	../sqlite3/test/exclusive.test	-
 pas-strict	../sqlite3/test/exclusive2.test	-
 pas-strict	../sqlite3/test/exec.test	-
-pas-skip	../sqlite3/test/exists.test	9.4.8.f.1
-pas-skip	../sqlite3/test/existsexpr.test	9.4.8.f.1
-pas-skip	../sqlite3/test/existsexpr2.test	9.4.8.f.1
+pas-strict	../sqlite3/test/exists.test	-
+pas-strict	../sqlite3/test/existsexpr.test	-
+pas-strict	../sqlite3/test/existsexpr2.test	-
 pas-skip	../sqlite3/test/existsfault.test	9.4.8.f.1
-pas-skip	../sqlite3/test/expr.test	9.4.8.f.1
+pas-strict	../sqlite3/test/expr.test	-
 pas-strict	../sqlite3/test/expr2.test	-
 pas-strict	../sqlite3/test/exprfault.test	-
 pas-strict	../sqlite3/test/exprfault2.test	-
-pas-skip	../sqlite3/test/expridx1.test	9.4.8.f.1
+pas-strict	../sqlite3/test/expridx1.test	-
 pas-strict	../sqlite3/test/extension01.test	-
 pas-skip	../sqlite3/test/external_reader.test	9.4.8.f.1
 pas-strict	../sqlite3/test/extraquick.test	-
@@ -311,12 +310,12 @@ pas-strict	../sqlite3/test/filefmt.test	-
 pas-strict	../sqlite3/test/filter1.test	-
 pas-strict	../sqlite3/test/filter2.test	-
 pas-strict	../sqlite3/test/filterfault.test	-
-pas-skip	../sqlite3/test/fkey1.test	9.4.8.f.1
+pas-strict	../sqlite3/test/fkey1.test	-
 pas-strict	../sqlite3/test/fkey2.test	-
 pas-strict	../sqlite3/test/fkey3.test	-
 pas-strict	../sqlite3/test/fkey4.test	-
 pas-strict	../sqlite3/test/fkey5.test	-
-pas-skip	../sqlite3/test/fkey6.test	9.4.8.f.1
+pas-strict	../sqlite3/test/fkey6.test	-
 pas-strict	../sqlite3/test/fkey7.test	-
 pas-strict	../sqlite3/test/fkey8.test	-
 pas-skip	../sqlite3/test/fkey_malloc.test	9.4.8.f.2
@@ -342,7 +341,7 @@ pas-strict	../sqlite3/test/fts3an.test	-
 pas-strict	../sqlite3/test/fts3ao.test	-
 pas-strict	../sqlite3/test/fts3atoken.test	-
 pas-strict	../sqlite3/test/fts3atoken2.test	-
-pas-skip	../sqlite3/test/fts3auto.test	9.4.8.f.2
+pas-strict	../sqlite3/test/fts3auto.test	-
 pas-strict	../sqlite3/test/fts3aux1.test	-
 pas-strict	../sqlite3/test/fts3aux2.test	-
 pas-strict	../sqlite3/test/fts3b.test	-
@@ -354,7 +353,7 @@ pas-strict	../sqlite3/test/fts3corrupt2.test	-
 pas-strict	../sqlite3/test/fts3corrupt3.test	-
 pas-strict	../sqlite3/test/fts3corrupt4.test	-
 pas-strict	../sqlite3/test/fts3corrupt5.test	-
-pas-soft	../sqlite3/test/fts3corrupt6.test	12.4: timeout-only (30001ms, 0 correctness errors); fsync/autocommit-bound heavy build, oracle equally slow (1533-row prefix build oracle 109s vs port 120s ~1.1x; 30040-row build both >200s) — not a port perf bug (port <=3x oracle per TestFts3BuildPerf), needs txn/sync change not engine fix
+pas-strict	../sqlite3/test/fts3corrupt6.test	-
 pas-strict	../sqlite3/test/fts3corrupt7.test	-
 pas-skip	../sqlite3/test/fts3cov.test	9.4.8.f.2
 pas-strict	../sqlite3/test/fts3d.test	-
@@ -373,7 +372,7 @@ pas-strict	../sqlite3/test/fts3f.test	-
 pas-strict	../sqlite3/test/fts3fault.test	-
 pas-strict	../sqlite3/test/fts3fault2.test	-
 pas-strict	../sqlite3/test/fts3fault3.test	-
-pas-skip	../sqlite3/test/fts3first.test	9.4.8.f.2
+pas-strict	../sqlite3/test/fts3first.test	-
 pas-strict	../sqlite3/test/fts3fuzz001.test	-
 pas-strict	../sqlite3/test/fts3integrity.test	-
 pas-strict	../sqlite3/test/fts3join.test	-
@@ -385,7 +384,7 @@ pas-strict	../sqlite3/test/fts3near.test	-
 pas-strict	../sqlite3/test/fts3offsets.test	-
 pas-strict	../sqlite3/test/fts3prefix.test	-
 pas-strict	../sqlite3/test/fts3prefix2.test	-
-pas-skip	../sqlite3/test/fts3query.test	9.4.8.f.2
+pas-strict	../sqlite3/test/fts3query.test	-
 pas-strict	../sqlite3/test/fts3rank.test	-
 pas-skip	../sqlite3/test/fts3rnd.test	9.4.8.f.2
 pas-strict	../sqlite3/test/fts3shared.test	-
@@ -396,16 +395,16 @@ pas-strict	../sqlite3/test/fts3tok1.test	-
 pas-skip	../sqlite3/test/fts3tok_err.test	9.4.8.f.2
 pas-strict	../sqlite3/test/fts3varint.test	-
 pas-strict	../sqlite3/test/fts4aa.test	-
-pas-soft	../sqlite3/test/fts4check.test	12.4: timeout-only (30001ms, 0 correctness errors); fsync/autocommit-bound heavy build, oracle equally slow (1533-row prefix build oracle 109s vs port 120s ~1.1x; 30040-row build both >200s) — not a port perf bug (port <=3x oracle per TestFts3BuildPerf), needs txn/sync change not engine fix
+pas-strict	../sqlite3/test/fts4check.test	-
 pas-strict	../sqlite3/test/fts4content.test	-
 pas-strict	../sqlite3/test/fts4docid.test	-
 pas-strict	../sqlite3/test/fts4growth.test	-
-pas-soft	../sqlite3/test/fts4growth2.test	12.4: timeout-only (30001ms, 0 correctness errors); fsync/autocommit-bound heavy build, oracle equally slow (1533-row prefix build oracle 109s vs port 120s ~1.1x; 30040-row build both >200s) — not a port perf bug (port <=3x oracle per TestFts3BuildPerf), needs txn/sync change not engine fix
+pas-strict	../sqlite3/test/fts4growth2.test	-
 pas-strict	../sqlite3/test/fts4incr.test	-
 pas-strict	../sqlite3/test/fts4intck1.test	-
 pas-strict	../sqlite3/test/fts4langid.test	-
 pas-strict	../sqlite3/test/fts4lastrowid.test	-
-pas-soft	../sqlite3/test/fts4merge.test	12.4: timeout-only (30001ms, 0 correctness errors); fsync/autocommit-bound heavy build, oracle equally slow (1533-row prefix build oracle 109s vs port 120s ~1.1x; 30040-row build both >200s) — not a port perf bug (port <=3x oracle per TestFts3BuildPerf), needs txn/sync change not engine fix
+pas-strict	../sqlite3/test/fts4merge.test	-
 pas-skip	../sqlite3/test/fts4merge2.test	9.4.8.f.2
 pas-skip	../sqlite3/test/fts4merge3.test	9.4.8.f.2
 pas-strict	../sqlite3/test/fts4merge4.test	-
@@ -430,7 +429,7 @@ pas-strict	../sqlite3/test/func7.test	-
 pas-strict	../sqlite3/test/func8.test	-
 pas-strict	../sqlite3/test/func9.test	-
 pas-strict	../sqlite3/test/fuzz-oss1.test	-
-pas-soft	../sqlite3/test/fuzz.test	9.4.divbug.94
+pas-strict	../sqlite3/test/fuzz.test	-
 pas-strict	../sqlite3/test/fuzz2.test	-
 pas-strict	../sqlite3/test/fuzz3.test	-
 pas-strict	../sqlite3/test/fuzz4.test	-
@@ -496,7 +495,7 @@ pas-strict	../sqlite3/test/interrupt2.test	-
 pas-strict	../sqlite3/test/intpkey.test	-
 pas-strict	../sqlite3/test/intreal.test	-
 pas-strict	../sqlite3/test/io.test	-
-pas-soft	../sqlite3/test/ioerr.test	9.4.divbug.96
+pas-strict	../sqlite3/test/ioerr.test	-
 pas-strict	../sqlite3/test/ioerr2.test	-
 pas-strict	../sqlite3/test/ioerr3.test	-
 pas-strict	../sqlite3/test/ioerr4.test	-
@@ -504,7 +503,7 @@ pas-strict	../sqlite3/test/ioerr5.test	-
 pas-skip	../sqlite3/test/ioerr6.test	9.4.8.f.2
 pas-strict	../sqlite3/test/istrue.test	-
 pas-strict	../sqlite3/test/join.test	-
-pas-skip	../sqlite3/test/join2.test	9.4.8.f.2
+pas-strict	../sqlite3/test/join2.test	-
 pas-strict	../sqlite3/test/join3.test	-
 pas-strict	../sqlite3/test/join4.test	-
 pas-strict	../sqlite3/test/join5.test	-
@@ -591,7 +590,7 @@ pas-skip	../sqlite3/test/memjournal2.test	9.4.8.f.3
 pas-strict	../sqlite3/test/memleak.test	-
 pas-strict	../sqlite3/test/memsubsys1.test	-
 pas-strict	../sqlite3/test/memsubsys2.test	-
-pas-skip	../sqlite3/test/merge1.test	9.4.8.f.3
+pas-strict	../sqlite3/test/merge1.test	-
 pas-strict	../sqlite3/test/minmax.test	-
 pas-strict	../sqlite3/test/minmax2.test	-
 pas-strict	../sqlite3/test/minmax3.test	-
@@ -726,7 +725,7 @@ pas-skip	../sqlite3/test/savepoint.test	9.4.8.f.3
 pas-strict	../sqlite3/test/savepoint2.test	-
 pas-strict	../sqlite3/test/savepoint4.test	-
 pas-strict	../sqlite3/test/savepoint5.test	-
-pas-soft	../sqlite3/test/savepoint6.test	9.4.divbug.87.065
+pas-strict	../sqlite3/test/savepoint6.test	-
 pas-strict	../sqlite3/test/savepoint7.test	-
 pas-skip	../sqlite3/test/savepointfault.test	9.4.8.f.3
 pas-strict	../sqlite3/test/scanstatus.test	-
@@ -739,7 +738,7 @@ pas-strict	../sqlite3/test/schema5.test	-
 pas-strict	../sqlite3/test/schema6.test	-
 pas-skip	../sqlite3/test/schemafault.test	9.4.8.f.3
 pas-strict	../sqlite3/test/securedel.test	-
-pas-skip	../sqlite3/test/securedel2.test	9.4.8.f.6
+pas-strict	../sqlite3/test/securedel2.test	-
 pas-strict	../sqlite3/test/seekscan1.test	-
 pas-strict	../sqlite3/test/select1.test	-
 pas-skip	../sqlite3/test/select2.test	9.4.8.f.3
@@ -786,7 +785,7 @@ pas-strict	../sqlite3/test/shmlock.test	-
 pas-strict	../sqlite3/test/shortread1.test	-
 pas-strict	../sqlite3/test/shrink.test	-
 pas-strict	../sqlite3/test/sidedelete.test	-
-pas-skip	../sqlite3/test/skipscan1.test	9.4.8.f.4
+pas-strict	../sqlite3/test/skipscan1.test	-
 pas-strict	../sqlite3/test/skipscan2.test	-
 pas-strict	../sqlite3/test/skipscan3.test	-
 pas-strict	../sqlite3/test/skipscan5.test	-
@@ -802,7 +801,7 @@ pas-strict	../sqlite3/test/softheap1.test	-
 pas-skip	../sqlite3/test/sort.test	9.4.8.f.4
 pas-strict	../sqlite3/test/sort2.test	-
 pas-skip	../sqlite3/test/sort3.test	9.4.8.f.4
-pas-soft	../sqlite3/test/sort4.test	9.4.divbug.94
+pas-strict	../sqlite3/test/sort4.test	-
 pas-strict	../sqlite3/test/sort5.test	-
 pas-strict	../sqlite3/test/sorterref.test	-
 pas-skip	../sqlite3/test/sortfault.test	9.4.8.f.4
@@ -866,7 +865,7 @@ pas-strict	../sqlite3/test/thread2.test	-
 pas-skip	../sqlite3/test/thread3.test	9.4.8.f.4
 pas-strict	../sqlite3/test/timediff1.test	-
 pas-strict	../sqlite3/test/tkt-02a8e81d44.test	-
-pas-skip	../sqlite3/test/tkt-18458b1a.test	9.4.8.f.4
+pas-strict	../sqlite3/test/tkt-18458b1a.test	-
 pas-strict	../sqlite3/test/tkt-26ff0c2d1e.test	-
 pas-strict	../sqlite3/test/tkt-2a5629202f.test	-
 pas-strict	../sqlite3/test/tkt-2d1a5c67d.test	-
@@ -883,7 +882,7 @@ pas-strict	../sqlite3/test/tkt-4c86b126f2.test	-
 pas-strict	../sqlite3/test/tkt-4dd95f6943.test	-
 pas-strict	../sqlite3/test/tkt-4ef7e3cfca.test	-
 pas-strict	../sqlite3/test/tkt-54844eea3f.test	-
-pas-skip	../sqlite3/test/tkt-5d863f876e.test	9.4.8.f.4
+pas-strict	../sqlite3/test/tkt-5d863f876e.test	-
 pas-strict	../sqlite3/test/tkt-5e10420e8d.test	-
 pas-strict	../sqlite3/test/tkt-5ee23731f.test	-
 pas-strict	../sqlite3/test/tkt-6bfb98dfc0.test	-
@@ -902,7 +901,7 @@ pas-strict	../sqlite3/test/tkt-9a8b09f8e6.test	-
 pas-strict	../sqlite3/test/tkt-9d68c883.test	-
 pas-skip	../sqlite3/test/tkt-9f2eb3abac.test	9.4.8.f.4
 pas-skip	../sqlite3/test/tkt-a7b7803e.test	9.4.8.f.4
-pas-skip	../sqlite3/test/tkt-a7debbe0.test	9.4.8.f.4
+pas-strict	../sqlite3/test/tkt-a7debbe0.test	-
 pas-strict	../sqlite3/test/tkt-a8a0d2996a.test	-
 pas-strict	../sqlite3/test/tkt-b1d3a2e531.test	-
 pas-skip	../sqlite3/test/tkt-b351d95f9.test	9.4.8.f.4
@@ -1103,7 +1102,7 @@ pas-strict	../sqlite3/test/vtab_alter.test	-
 pas-skip	../sqlite3/test/vtab_err.test	9.4.8.f.4
 pas-strict	../sqlite3/test/vtab_shared.test	-
 pas-strict	../sqlite3/test/vtabdistinct.test	-
-pas-skip	../sqlite3/test/vtabdrop.test	9.4.8.f.4
+pas-strict	../sqlite3/test/vtabdrop.test	-
 pas-strict	../sqlite3/test/vtabrhs1.test	-
 pas-skip	../sqlite3/test/wal.test	9.4.8.f.4
 pas-skip	../sqlite3/test/wal2.test	9.4.8.f.4
@@ -1149,7 +1148,7 @@ pas-skip	../sqlite3/test/walthread.test	9.4.8.f.5
 pas-skip	../sqlite3/test/walvfs.test	9.4.8.f.5
 pas-skip	../sqlite3/test/where.test	9.4.8.f.5
 pas-strict	../sqlite3/test/where2.test	-
-pas-skip	../sqlite3/test/where3.test	9.4.8.f.5
+pas-strict	../sqlite3/test/where3.test	-
 pas-strict	../sqlite3/test/where4.test	-
 pas-strict	../sqlite3/test/where5.test	-
 pas-strict	../sqlite3/test/where6.test	-
@@ -1168,7 +1167,7 @@ pas-strict	../sqlite3/test/whereI.test	-
 pas-skip	../sqlite3/test/whereJ.test	9.4.8.f.5
 pas-strict	../sqlite3/test/whereK.test	-
 pas-skip	../sqlite3/test/whereL.test	9.4.8.f.5
-pas-skip	../sqlite3/test/whereM.test	9.4.8.f.5
+pas-strict	../sqlite3/test/whereM.test	-
 pas-strict	../sqlite3/test/whereN.test	-
 pas-skip	../sqlite3/test/wherefault.test	9.4.8.f.5
 pas-skip	../sqlite3/test/wherelfault.test	9.4.8.f.5
@@ -1205,13 +1204,13 @@ pas-strict	../sqlite3/test/with5.test	-
 pas-strict	../sqlite3/test/with6.test	-
 pas-strict	../sqlite3/test/withM.test	-
 pas-strict	../sqlite3/test/without_rowid1.test	-
-pas-skip	../sqlite3/test/without_rowid2.test	9.4.8.f.5
+pas-strict	../sqlite3/test/without_rowid2.test	-
 pas-strict	../sqlite3/test/without_rowid3.test	-
 pas-strict	../sqlite3/test/without_rowid4.test	-
 pas-strict	../sqlite3/test/without_rowid5.test	-
 pas-strict	../sqlite3/test/without_rowid6.test	-
 pas-strict	../sqlite3/test/without_rowid7.test	-
-pas-skip	../sqlite3/test/writecrash.test	9.4.8.f.6
+pas-strict	../sqlite3/test/writecrash.test	-
 pas-strict	../sqlite3/test/zeroblob.test	-
 pas-strict	../sqlite3/test/zeroblobfault.test	-
 pas-strict	../sqlite3/test/zerodamage.test	-

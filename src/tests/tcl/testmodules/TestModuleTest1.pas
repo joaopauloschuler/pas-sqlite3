@@ -9,16 +9,8 @@
     * atomic_batch_write PATH           — test1.c:2878 test_atomic_batch_write
     * load_static_extension DB NAME ... — test1.c:8369 tclLoadStaticExtensionCmd
 
-  The `load_static_extension` command knows two extensions: `ieee754`
-  (the already-ported passqlite3ieee754 unit — the only static extension
-  referenced by the affected tests, atof2.test) and `real2hex` (a thin
-  wrapper exposing the test_func.c:432 real2hex scalar, which the
-  atof1.test error-display paths invoke).  Additional extensions can be
-  added as they are ported.
-
-  real2hex itself is registered through load_static_extension rather than
-  via the full autoinstall_test_functions machinery (task 9.4.6.l.4);
-  the test1.c subset above is self-contained.
+  The `load_static_extension` command exposes the test1.c extensions
+  and a thin wrapper for the test_func.c:432 real2hex scalar.
 
   Public entry:
     Sqlitetest1_Init(interp) — register the four Tcl commands.
@@ -63,6 +55,9 @@ uses
   passqlite3nextchar,
   passqlite3remember,
   passqlite3unionvtab,
+  passqlite3base64,
+  passqlite3base85,
+  passqlite3zipfile,
   passqlite3printf,
   passqlite3normalize,
   passqlite3cksumvfs,
@@ -809,12 +804,32 @@ begin
   Result := sqlite3UnionvtabInit(db);
 end;
 
+{ ext/misc/basexx.c calls both initializers even if the first fails. }
+function basexx_ext_init(db: PTsqlite3; pzErrMsg: PPAnsiChar;
+  pApi: Pointer): cint; cdecl;
+var
+  rc64, rc85: cint;
+begin
+  rc64 := sqlite3Base64Init(db);
+  rc85 := sqlite3Base85Init(db);
+  if (rc64 = SQLITE_OK) and (rc85 = SQLITE_OK) then
+    Result := SQLITE_OK
+  else
+    Result := SQLITE_ERROR;
+end;
+
+function zipfile_ext_init(db: PTsqlite3; pzErrMsg: PPAnsiChar;
+  pApi: Pointer): cint; cdecl;
+begin
+  Result := sqlite3ZipfileInit(db);
+end;
+
 function tclLoadStaticExtensionCmd(clientData: TClientData;
   interp: PTclInterp; objc: cint; objv: PPTclObj): cint; cdecl;
 const
   SQLITE_OK_LOAD_PERMANENTLY = 256;  { sqlite3.h — SQLITE_OK | (8<<8) }
 var
-  aExtension: array[0..22] of TStaticExt;
+  aExtension: array[0..24] of TStaticExt;
   db:         PTsqlite3;
   zName:      PAnsiChar;
   i, j, rc:   cint;
@@ -843,6 +858,8 @@ begin
   aExtension[20].zExtName := 'nextchar';   aExtension[20].pInit := @nextchar_ext_init;
   aExtension[21].zExtName := 'remember';   aExtension[21].pInit := @remember_ext_init;
   aExtension[22].zExtName := 'unionvtab';  aExtension[22].pInit := @unionvtab_ext_init;
+  aExtension[23].zExtName := 'basexx';     aExtension[23].pInit := @basexx_ext_init;
+  aExtension[24].zExtName := 'zipfile';    aExtension[24].pInit := @zipfile_ext_init;
   zErrMsg := nil;
   if objc < 3 then
   begin
@@ -4873,6 +4890,8 @@ end;
     * sqlite3_bind_blob            test1.c:4235..4281 (test_bind_blob)
     * sqlite3_bind_zeroblob        test1.c:3723..3750 (test_bind_zeroblob)
     * sqlite3_bind_zeroblob64      test1.c:3759..3787 (test_bind_zeroblob64)
+    * sqlite3_bind_value_from_preupdate
+                                   test1.c:4284..4330
     * sqlite3_bind_value_from_select
                                    test1.c:4338..4379
     * sqlite3_bind_parameter_count test1.c:4736..4751
@@ -5308,6 +5327,42 @@ begin
     Tcl_AppendResult(interp, t1ErrName(rc), Pointer(nil));
     Result := TCL_ERROR; Exit;
   end;
+  Result := TCL_OK;
+end;
+
+{ test1.c:4284..4330,9124. Both builds register the command and parse
+  arguments. Only a preupdate build reads a value and binds it. }
+function tcl_bind_value_from_preupdate(clientData: TClientData;
+  interp: PTclInterp; objc: cint; objv: PPTclObj): cint; cdecl;
+var
+  pStmt: PVdbe;
+  idx, bidx: cint;
+{$IFDEF SQLITE_ENABLE_PREUPDATE_HOOK}
+  z3: PAnsiChar;
+  db: PTsqlite3;
+  pVal: Psqlite3_value;
+{$ENDIF}
+begin
+  if objc <> 5 then begin
+    Tcl_WrongNumArgs(interp, 1, objv, PChar('STMT N NEW|OLD IDX'));
+    Exit(TCL_ERROR);
+  end;
+  pStmt := PVdbe(sqlite3TestTextToPtr(Tcl_GetString(objv[1])));
+  if Tcl_GetIntFromObj(interp, objv[2], @idx) <> TCL_OK then Exit(TCL_ERROR);
+  if Tcl_GetIntFromObj(interp, objv[4], @bidx) <> TCL_OK then Exit(TCL_ERROR);
+{$IFDEF SQLITE_ENABLE_PREUPDATE_HOOK}
+  z3 := Tcl_GetString(objv[3]);
+  db := sqlite3_db_handle(pStmt);
+  pVal := nil;
+  case z3[0] of
+    'n': sqlite3_preupdate_new(db, bidx, @pVal);
+    'o': sqlite3_preupdate_old(db, bidx, @pVal);
+  else
+    Tcl_AppendResult(interp, PChar('expected new or old, got: '), z3, Pointer(nil));
+    Exit(TCL_ERROR);
+  end;
+  sqlite3_bind_value(pStmt, idx, pVal);
+{$ENDIF}
   Result := TCL_OK;
 end;
 
@@ -8555,7 +8610,13 @@ function writecrashWrite(pFile: Psqlite3_file; zBuf: Pointer; iAmt: cint; iOfst:
 begin
   if devsym_g.nWriteCrash > 0 then begin
     Dec(devsym_g.nWriteCrash);
-    if devsym_g.nWriteCrash = 0 then Halt(134);  { C calls abort() }
+    if devsym_g.nWriteCrash = 0 then begin
+      { test_devsym.c:376 calls abort(). Identify this deliberate exit for
+        crash_on_write without generating a core or hiding other failures. }
+      WriteLn(StdErr, 'writecrash: simulated crash in xWrite');
+      Flush(StdErr);
+      Halt(134);
+    end;
   end;
   Result := sqlite3OsWrite(Pdevsym_file(pFile)^.pReal, zBuf, iAmt, iOfst);
 end;
@@ -11391,6 +11452,8 @@ begin
     @tcl_bind_zeroblob, nil, nil);
   Tcl_CreateObjCommand(interp, PChar('sqlite3_bind_zeroblob64'),
     @tcl_bind_zeroblob64, nil, nil);
+  Tcl_CreateObjCommand(interp, PChar('sqlite3_bind_value_from_preupdate'),
+    @tcl_bind_value_from_preupdate, nil, nil);
   Tcl_CreateObjCommand(interp, PChar('sqlite3_bind_value_from_select'),
     @tcl_bind_value_from_select, nil, nil);
   Tcl_CreateObjCommand(interp, PChar('sqlite3_bind_parameter_count'),

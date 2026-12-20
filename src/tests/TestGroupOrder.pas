@@ -806,6 +806,73 @@ begin
   RjExpect(db, 'T176 trigger sees the ordered aggregate results',
            'SELECT v FROM audit ORDER BY rowid', '2:1;[2,1];[20,10];[100]', failures);
 
+  { 9.4.8.f.1.i.4 — grouped setup rows feed the recursive queue.
+    Expected rows and order from split SQLite (select.c:2779..2783,8736). }
+  RjExpect(db, 'T177 each group seeds the recursive FIFO',
+           'WITH RECURSIVE r(n) AS (SELECT val FROM g WHERE grp=''a'' GROUP BY val ' +
+           'UNION ALL SELECT n+1 FROM r WHERE n<3) SELECT n FROM r',
+           '1;2;2;3;3', failures);
+  RjExpect(db, 'T178 UNION skips duplicate groups and recursive rows',
+           'WITH RECURSIVE r(n) AS (SELECT count(*) FROM g GROUP BY grp ' +
+           'UNION SELECT n+1 FROM r WHERE n<3) SELECT n FROM r',
+           '2;1;3', failures);
+  RjExpect(db, 'T179 LIMIT and OFFSET apply when ordered groups leave the queue',
+           'WITH RECURSIVE r(k,n) AS (SELECT grp,count(*) FROM g GROUP BY grp ' +
+           'HAVING sum(val)<100 UNION ALL SELECT k,n+1 FROM r WHERE n<4 ' +
+           'ORDER BY 2 DESC LIMIT 4 OFFSET 1) SELECT k,n FROM r',
+           'a|3;a|4;b|2;b|3', failures);
+  RjExpect(db, 'T180 ordered UNION shares the distinct index with the setup groups',
+           'WITH RECURSIVE r(n) AS (SELECT count(*) FROM g GROUP BY grp ' +
+           'UNION SELECT n+1 FROM r WHERE n<3 ORDER BY 1 DESC) SELECT n FROM r',
+           '2;3;1', failures);
+  RjExpect(db, 'T181 correlated grouping rebuilds the queue for each outer row',
+           'SELECT val,(WITH RECURSIVE r(n) AS (' +
+           'SELECT i.val FROM g i WHERE i.val<=o.val GROUP BY i.val ' +
+           'UNION ALL SELECT n+1 FROM r WHERE n<3) SELECT sum(n) FROM r) ' +
+           'FROM g o WHERE grp=''a''', '1|6;2|11', failures);
+  ExpectError('T182 the recursive term still rejects grouping',
+              'WITH RECURSIVE r(n) AS (SELECT 1 UNION SELECT n+1 FROM r ' +
+              'WHERE n<3 GROUP BY n) SELECT n FROM r',
+              'recursive aggregate queries not supported');
+
+  { 9.4.8.f.1.i.8 — split SQLite rewrites compounds with ORDER BY COLLATE
+    before the expansion walk attaches CTEs and views (select.c:6373..6381). }
+  RjExpect(db, 'T183 COLLATE orders the recursive queue as rows arrive',
+           'WITH RECURSIVE r(k,d) AS (SELECT 1,0 ' +
+           'UNION SELECT k,d+1 FROM r WHERE d<1 ORDER BY 1 COLLATE BINARY,2 DESC) ' +
+           'SELECT k,d FROM r', '1|0;1|1', failures);
+  RjExpect(db, 'T184 LIMIT and OFFSET count rows leaving the grouped UNION queue',
+           'WITH RECURSIVE r(k,d) AS (SELECT grp,0 FROM g GROUP BY grp ' +
+           'UNION SELECT k,d+1 FROM r WHERE d<1 ' +
+           'ORDER BY 2 DESC,1 COLLATE NOCASE LIMIT 2 OFFSET 1) SELECT k,d FROM r',
+           'a|1;b|0', failures);
+  RjExpect(db, 'T185 only the visible FROM compound gets an outer sort',
+           'WITH c AS (SELECT * FROM (SELECT ''A'' UNION SELECT ''a'' ORDER BY 1 COLLATE NOCASE)) ' +
+           'SELECT (SELECT count(*) FROM c), (SELECT count(*) FROM ' +
+           '(SELECT ''A'' UNION SELECT ''a'' ORDER BY 1 COLLATE NOCASE))',
+           '1|2', failures);
+  RjExpect(db, 'T186 a scalar compound inside a CTE keeps its own ordering',
+           'WITH c AS (SELECT (SELECT ''A'' UNION SELECT ''a'' ' +
+           'ORDER BY 1 COLLATE NOCASE LIMIT 1 OFFSET 1) k) SELECT k FROM c',
+           'NULL', failures);
+  RjRunDdl(db, 'CREATE VIEW vc(k) AS SELECT ''A'' UNION SELECT ''a'' ' +
+               'ORDER BY 1 COLLATE NOCASE LIMIT 1 OFFSET 1');
+  RjExpect(db, 'T187 an outer UNION leaves the view compound intact',
+           'SELECT k FROM vc UNION SELECT ''z''', 'z', failures);
+
+  { 9.4.8.f.1.i.9 — split C probes. The compound ORDER BY resolves
+    names in each arm, without an outer context (resolve.c:1514..1549). }
+  RjExpect(db, 'T188 a named window leaves the compound alias local',
+           'SELECT k,row_number() OVER w FROM (SELECT ''a'' k UNION ALL SELECT ''b'') ' +
+           'WINDOW w AS (ORDER BY k=(SELECT ''b'' k UNION SELECT ''a'' ' +
+           'ORDER BY k COLLATE NOCASE LIMIT 1))', 'b|1;a|2', failures);
+  RjExpect(db, 'T189 a converted compound can order by a later alias',
+           'SELECT (SELECT ''A'' UNION SELECT ''a'' k ORDER BY k COLLATE NOCASE ' +
+           'LIMIT 1 OFFSET 1) FROM (SELECT 1 k)', 'a', failures);
+  ExpectError('T190 a compound ORDER BY cannot borrow an outer column',
+              'SELECT (SELECT k UNION ALL SELECT 2 ORDER BY k) FROM (SELECT 1 k)',
+              '1st ORDER BY term does not match any column in the result set');
+
   sqlite3_close(db);
 
   if failures = 0 then begin

@@ -27,32 +27,14 @@ ROOT_DIR="$SRC_DIR/.."
 BIN_DIR="$ROOT_DIR/bin"
 TCL_DIR="$SCRIPT_DIR/tcl"
 
-mkdir -p "$BIN_DIR"
-
-PREUPDATE_FLAGS=()
-if [ "${PREUPDATE:-0}" = "1" ]; then
-  echo "PREUPDATE=1 — passing -dSQLITE_ENABLE_PREUPDATE_HOOK to fpc."
-  PREUPDATE_FLAGS=(-dSQLITE_ENABLE_PREUPDATE_HOOK)
-fi
-
-UNLOCK_NOTIFY_FLAGS=()
-if [ "${UNLOCK_NOTIFY:-0}" = "1" ]; then
-  echo "UNLOCK_NOTIFY=1 — passing -dSQLITE_ENABLE_UNLOCK_NOTIFY to fpc."
-  UNLOCK_NOTIFY_FLAGS=(-dSQLITE_ENABLE_UNLOCK_NOTIFY)
-fi
-
-# A private .ppu/.o staging dir keeps the memdebug objects from clobbering
-# the default-build artifacts in bin/ (the -dSQLITE_MEMDEBUG units differ).
-UNIT_DIR="$BIN_DIR/memdebug-units"
-mkdir -p "$UNIT_DIR"
+source "$SCRIPT_DIR/tcl_build_options.sh" memdebug
 
 FPC_CMD=(fpc
   -MObjFPC -Scghi -O1
   -Cg
   -dSQLITE_MEMDEBUG
   -dSQLITE_TEST
-  "${PREUPDATE_FLAGS[@]}"
-  "${UNLOCK_NOTIFY_FLAGS[@]}"
+  "${TCL_FEATURE_FLAGS[@]}"
   -Fu"$TCL_DIR"
   -Fu"$TCL_DIR/testmodules"
   -Fu"$SRC_DIR"
@@ -64,7 +46,8 @@ FPC_CMD=(fpc
   "$TCL_DIR/libpassqlite3tcl.lpr")
 
 echo "+ ${FPC_CMD[*]}"
-"${FPC_CMD[@]}"
+# FPC searches the working directory before -FU, even when run from bin/.
+(cd "$UNIT_DIR" && "${FPC_CMD[@]}")
 
 echo "+ file $BIN_DIR/libpassqlite3tcl-memdebug.so"
 file "$BIN_DIR/libpassqlite3tcl-memdebug.so"

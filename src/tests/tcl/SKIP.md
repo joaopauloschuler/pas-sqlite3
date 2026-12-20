@@ -1,9 +1,15 @@
-# SKIP.md — tcl-feature tests gated out of the 9.4 sweep
+# Tcl test deferrals and harness coverage
 
-Tests listed here fail not because of an engine divergence but because
-`tester_min.tcl` lacks a helper, or because the test reaches for an
-unported test-only C API (`sqlite3_test_control`, `optimization_control`,
-private pragmas, `db_save`, vfs-injection harness, etc.).
+See [STATUS.txt](STATUS.txt) for current gate tags. The driver attempts
+every selected file. A clean run without reported checks is a `SKIP`,
+even for a `pas-strict` file. A watchdog timeout is a `FAIL`.
+
+All `tcl-feature` files are tagged `pas-strict`. The
+[driver](../TclTestDriver.pas) gives slow files individual timeouts based
+on measured runs. Omit `--timeout` to use these defaults.
+
+The 9.4.4.b and 9.4.4.b.2 sections below record historical sweep results.
+Their failure reports and pending tasks describe the fixture at that time.
 
 Bootstrapped under task **9.4.4.a**; re-curated under **9.4.4.b**;
 re-swept under **9.4.4.b.2** (see the 9.4.4.b.2 re-sweep note at the
@@ -20,7 +26,7 @@ check whether the condition fired.  Proof: select4.test and printf.test
 sat in the long-running section after their blocking divbugs (84/86)
 closed, and both turned out to already PASS.
 
-## Tester-shim helpers (`tester_min.tcl` does not yet expose them)
+## Tester-shim helpers in the 9.4.4.b sweep
 
 - **../sqlite3/test/insert.test**       — needs `ifcapable`, `catchsql`,
   `do_catchsql_test`, `integrity_check`, `finish_test` (all landed
@@ -83,58 +89,50 @@ list is shim-complete; remaining failures fall into:
 
 ## `*_common.tcl` source-include helpers — 9.4.2.g.13 audit
 
-Upstream `.test` files `source $testdir/<name>_common.tcl`.  The
-TclTestDriver sets `::testdir` at `src/tests/tcl/`, so a copy of
-each safe helper must live here for the `source` to resolve.
+Upstream `.test` files use `source $testdir/<name>_common.tcl`. The
+driver initially points `::testdir` at `src/tests/tcl/`. When a test
+sets it to the upstream directory, the driver preserves that path
+across the `tester.tcl` substitution.
 
 Audited every `../sqlite3/test/*_common.tcl` (note: there is **no**
 `incrblob_common.tcl` upstream — incrblob tests inline their helpers).
 
-### Copied verbatim into `src/tests/tcl/` (no internal hooks)
+### Local helpers in `src/tests/tcl/`
 
 - **wal_common.tcl** — pure Tcl: `expr` / `binary` / `file` / `open`
   arithmetic + WAL header checksum helpers.  `set_tvfs_hdr` /
   `incr_tvfs_hdr` reference the `tvfs` testvfs command, but only
-  inside proc bodies (not at source time) — tests that actually call
-  those still need 9.4.7.b testvfs wiring, but the file is safe to
-  source.
+  inside proc bodies. The `shm` subcommand is still missing in
+  `TestModuleVfs.pas`. RECHECK **9.4.8.f.4** for the WAL tests.
 - **fuzz_common.tcl** — pure-Tcl SQL fuzz generators; at source time
   only opens `fuzzy.log` and defines procs.  `do_fuzzy_test` uses
   `do_test` / `execsql` / `subst` (all in tester_min.tcl).
+- **fts3_common.tcl** — staged under **9.4.divbug.61**.
+  `TestModuleFts3.pas` registers `sqlite3_fts3_may_be_corrupt`.
+  The promoted `fts3corrupt6`, `fts4check` and `fts4merge` tests
+  source the helper from the upstream directory.
 
-### SKIP-and-cite (depend on unported internal hooks — NOT copied)
+### Other upstream helpers
 
-- **malloc_common.tcl** — `do_malloc_test` / `do_faultsim_test` /
-  `do_select_test` need `sqlite3_memdebug_fail`,
-  `sqlite3_db_config_lookaside`, `sqlite3_extended_result_codes`,
-  `save_prng_state` / `restore_prng_state`, and `testvfs` (shmfault).
-  Source-time itself is harmless (our `ifcapable` stub runs the
-  `builtin_test` body → `set MEMDEBUG 1`).  Cite: 9.4.2.g.9 (do_malloc_test)
-  / 9.4.7.b (sqlite3_memdebug_* + testvfs).
+- **malloc_common.tcl** — `tester_min.tcl` implements `do_malloc_test`
+  and the passive form of `do_select_test`. Its `do_faultsim_test`
+  runs each body once without injecting faults. RECHECK **9.4.2.g.13.a**
+  against the fault loops in `malloc_common.tcl` (lines 121 and 326).
 - **lock_common.tcl** — `do_multiclient_test` / `launch_testfixture` /
   `testfixture` need a child `testfixture` process,
   `sqlite3_test_control_pending_byte`, and `permutation`.
-  Cite: 9.4.7.c (testfixture multi-process harness) / 9.4.2.g.8
-  (permutation matrix).
+  RECHECK **9.4.8.f.1** for `external_reader.test` and **9.4.8.f.4**
+  for `wal.test`.
 - **bc_common.tcl** — `bc_find_binaries` / `do_bc_test` need
   `launch_testfixture` + `testfixture` (backwards-compat against
-  historical binaries).  Cite: 9.4.7.c (testfixture harness).
-- **fts3_common.tcl** — source-time `ifcapable fts3 {
-  sqlite3_fts3_may_be_corrupt 0 }`: our `ifcapable` stub runs the
-  body unconditionally → calls the unported `sqlite3_fts3_may_be_corrupt`
-  test command → **source-time error**.  Helpers also use
-  `fts3_tokenizer_test` and `read_fts3varint`.  Cite: 9.4.7.d (fts3
-  test-only commands) / 9.4.2.g.1 follow-up (real `ifcapable` EXPR).
+  historical binaries). RECHECK **9.4.8.f.1** for `backcompat.test`.
 - **pg_common.tcl** — `package require Pgtcl`, connects to a live
   Postgres at source time, and **redefines** `execsql` to route to
   pg_exec.  Not a SQLite-side helper at all (used only to regenerate
   golden `.test` files).  Cite: not applicable — out of scope for the
   pas-sqlite3 sweep.
-- **thread_common.tcl** — source-time `return 0` early, so sourcing is
-  inert, but `thread_spawn` / `run_thread_tests` need `sqlthread`,
-  `enter_db_mutex` / `leave_db_mutex`, and the low-level
-  `sqlite3_prepare_v2` / `sqlite3_step` / `sqlite3_column_*` Tcl
-  bridge.  Cite: 9.4.7.e (sqlthread + threading test API).
+- **thread_common.tcl** — `run_thread_tests` skips threaded checks
+  when the fixture lacks `sqlthread`. RECHECK **9.4.port.threads**.
 
 ## 9.4.4.b.2 re-sweep result
 
@@ -167,57 +165,16 @@ Remaining shim/test-command gaps surfaced (port-side follow-ups,
 not divergences): `sqlite3_db_config`, `sqlite3_connection_pointer`,
 and `set ::AUTOVACUUM` in `tester_min.tcl`.
 
-## Long-running tests — watchdog timeouts
+## Implemented shim helpers
 
-These tests run to completion under upstream tclsh but exceed the
-TclTestDriver per-test watchdog under our port.  2026-06-09 re-probe
-after divbug.84/86 closed: **select4.test now PASSes** (123 sub-tests,
-5.1 s) and **printf.test now PASSes** (1409 sub-tests, 0.5 s) — both
-promoted to pas-strict and removed from this list.  The two below
-still time out at the 240 s watchdog with 0 sub-tests completed.
+The original sweep needed these helpers from [tester_min.tcl](tester_min.tcl).
 
-- **../sqlite3/test/writecrash.test** — `for {set tn 1} {$bGo} {incr tn}`
-  crash-injection loop at :38 walks every byte offset of every write
-  inside the VFS shim; 240 s timeout, 0 sub-tests (2026-06-09 sweep).
-  Cite + RECHECK: **9.4.8.f.6**.
-- **../sqlite3/test/securedel2.test** — generates 1000 pseudo-random
-  64-bit blobs at :21 then runs three nested 850/5000/850-iteration
-  insert/delete loops at :39/:79/:88; 240 s timeout, 0 sub-tests
-  (2026-06-09 sweep).  Cite + RECHECK: **9.4.8.f.6**.
-- ~~**../sqlite3/test/soak.test**~~ — CLOSED 2026-06-10 (9.4.divbug.99):
-  the test_thread.c clock commands (`clock_seconds` / `clock_second` /
-  `clock_milliseconds`, test_thread.c:119/:643..644) are now registered
-  by Sqlite3_Init, and the driver injects `-timeout 1` via
-  PER_TEST_ARGV_OVERRIDES (mirrors `testfixture test/soak.test
-  -timeout N`, soak.test:27..38), so the shortest upstream-sanctioned
-  soak runs one fuzz.test quick-mode iteration.  175 sub-tests, ~35 s,
-  PASS — promoted to pas-strict.
-
-## Notes for future shim growth
-
-When `tester_min.tcl` grows, prefer to land helpers in this order — each
-unblocks the most tests:
-
-1. ~~`ifcapable {EXPR} {BODY} ?elseBODY?` — unconditionally execute
-   BODY, ignore EXPR.  Stub matches our default build (all caps
-   enabled).~~  **Landed 9.4.2.g.1.**  (Caveat: causes vacuous PASS
-   on tests whose entire body is wrapped in `ifcapable !FEATURE`;
-   real-EXPR upgrade is a 9.4.2.g.* follow-up.)
-2. ~~`catchsql SQL ?DB?` — `[list $rc $msg]` wrapper around `db eval`.~~
-   **Landed 9.4.2.g.2.**
-3. ~~`do_catchsql_test NAME SQL EXP` — `catchsql` + `do_test` combo
-   (upstream tester.tcl:973..976).~~  **Landed 9.4.2.g.2.**
-4. ~~`integrity_check NAME ?DB?` — `do_test NAME { execsql {PRAGMA
-   integrity_check} } {ok}` (upstream tester.tcl:1674..1678).~~
-   **Landed 9.4.2.g.4.**
-5. ~~`finish_test` — alias for `finalize_testing` (upstream tester.tcl:1255).~~
-   **Landed 9.4.2.g.3.**
-6. ~~`forcedelete FILE` — `file delete -force` retry loop (~tester.tcl:200).~~
-   **Landed 9.4.2.g.3** (also `delete_file`).
-7. ~~`working_64bit_int` — return `1` (probe is always true on x86_64).~~
-   **Landed 9.4.2.g.5** (also `presql`, `omit_test`).
-8. `do_eqp_test NAME SQL EXP` — `EXPLAIN QUERY PLAN` parity helper
-   (upstream tester.tcl:1018..1032).  Pending 9.4.2.g.6.
-9. ~~`do_realnum_test NAME SQL EXP` — match with `[regexp]` tolerance
-   (upstream tester.tcl:892..896).~~  **Landed 9.4.2.g.7** alongside
-   the prefix-driven match-mode dispatch in do_test.
+| Task | Helpers |
+| --- | --- |
+| 9.4.2.g.1 | `ifcapable` evaluates capability expressions. |
+| 9.4.2.g.2 | `catchsql` and `do_catchsql_test` capture and check SQL errors. |
+| 9.4.2.g.3 | `finish_test`, `forcedelete` and `delete_file` handle reporting and cleanup. |
+| 9.4.2.g.4 | `integrity_check` checks the result of `PRAGMA integrity_check`. |
+| 9.4.2.g.5 | `working_64bit_int`, `presql` and `omit_test` support test setup and selection. |
+| 9.4.2.g.6 | `do_eqp_test` compares `EXPLAIN QUERY PLAN` output. |
+| 9.4.2.g.7 | `do_realnum_test` checks numeric results. |
