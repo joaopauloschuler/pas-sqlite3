@@ -4,6 +4,10 @@
 set -euo pipefail
 
 src="$(cd "$(dirname "$0")/../.." && pwd)"
+# Keep the compiler and EXIT trap pointed at the same path after cd.
+if [[ -n ${TMPDIR:-} && $TMPDIR != /* ]]; then
+  export TMPDIR="$PWD/$TMPDIR"
+fi
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 mkdir -p "$work/src/tests" "$work/bin"
