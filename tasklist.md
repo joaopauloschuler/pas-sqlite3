@@ -1169,6 +1169,7 @@ partial landings cannot silently no-op.
 
 - [X] **10.1d** Subcommands 10.1.22..10.1.27 landed
   - [X] **10.1d.1** `.read`
+  - [X] **10.1d.1.a** `.read FILE` propagates errors, honors `.bail` and restores input (shell.c.in:10454–10488).
   - [X] **10.1d.2** `.dump`
   - [X] **10.1d.3** `.import`
   - [X] **10.1d.4** `.output` / `.once`

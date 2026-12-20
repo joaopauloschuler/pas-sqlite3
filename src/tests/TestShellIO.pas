@@ -15,7 +15,7 @@
     - output-file        .output FILE / SELECT / .output stdout
     - once-file          .once FILE / SELECT (only first row to file)
     - save-file          build DB, .save FILE, re-open + .dump
-    - read-file          .read SQL_FILE
+    - read-file          .read SQL_FILE, nested errors, .bail and file EOF
     - open-zip           .open --zip FILE / .tables
     - open-deserialize   .open --deserialize FILE / SELECT
     - open-hexdb         .open --hexdb + dbtotxt heredoc / SELECT
@@ -199,7 +199,7 @@ begin
 end;
 
 var
-  csvPath, asciiPath, sqlPath, outPath, oncePath, savePath, zipPath,
+  csvPath, asciiPath, sqlPath, outerPath, outPath, oncePath, savePath, zipPath,
   desPath, hexInput, script: AnsiString;
   haveZip: Boolean;
 
@@ -304,6 +304,24 @@ begin
   { -------- read-file --------------------------------------------- }
   script := '.read ' + sqlPath + #10;
   DiffIO('read-file', ':memory:', script, '', '');
+
+  { shell.c.in:10454..10488,12440..12446. A positional .read with
+    -interactive exercises file EOF and .bail without reading a prompt. }
+  DiffIO('read-interactive', '-noinit -interactive :memory: ".read ' +
+         sqlPath + '"', '', '', '');
+  ShellWriteFileBytes(sqlPath,
+    'CREATE TABLE sales(qty CHECK(qty > 0));'#10 +
+    'INSERT INTO sales VALUES(0);'#10 +
+    'SELECT 42;'#10);
+  outerPath := workDir + '/outer.sql';
+  ShellWriteFileBytes(outerPath, '.read ' + sqlPath + #10 + 'SELECT 43;'#10);
+  script := '.read ' + outerPath + #10 + 'SELECT 44;'#10 + '.quit'#10;
+  DiffIO('read-nested', '-noinit :memory:', script, '', '');
+  DiffIO('read-bail', '-noinit -interactive :memory: ".bail on" ".read ' +
+         outerPath + '" "SELECT 44;"', '', '', '');
+  DiffIO('read-usage', '-noinit :memory:', '.read'#10, '', '');
+  DiffIO('read-missing', '-noinit :memory:', '.read ' + sqlPath + '.missing'#10, '', '');
+  DiffIO('read-directory', '-noinit :memory:', '.read .'#10 + 'SELECT 1;'#10, '', '');
 
   { -------- open-zip ---------------------------------------------- }
   haveZip := BuildSeedZip(zipPath);

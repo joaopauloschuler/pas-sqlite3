@@ -1515,15 +1515,9 @@ begin
   SetLength(Result, used);
 end;
 
-{ 10.1.4 sister: oneInputLine — shell.c.in:1042..1072.  In the C
-  reference this branches on whether p->in is non-NULL (a script
-  file) vs interactive stdin; we follow the same logic but consult
-  inputNesting>0 as the script-file marker since this initial cut
-  hasn't ported the FILE* plumbing. }
-{ 10.1.22 — when a `.read FILE` arm is active, oneInputLine pulls from
-  the pushed Text handle instead of stdin.  curInputText is a unit-level
-  pointer so cmdRead can swap it without threading a TText through every
-  call site. }
+{ oneInputLine — shell.c.in:1042..1072. For .read and init scripts,
+  curInputText holds the Text handle and p^.inFile marks file input
+  for processInput's interactive checks. }
 var
   curInputText: ^Text = nil;
 
@@ -6652,15 +6646,18 @@ end;
   upstream's SQLITE_OMIT_POPEN branch.
   ---------------------------------------------------------------------- }
 
-procedure cmdRead(p: PShellState; const args: array of AnsiString; nArg: SizeInt);
+function cmdRead(p: PShellState; const args: array of AnsiString; nArg: SizeInt): i32;
 var
   f: Text;
   saved: ^Text;
+  savedInFile: PFILE;
   savedLineno: i64;
   savedZIn: PAnsiChar;
   zName: AnsiString;
+  sb: Stat;
   ioErr: Word;
 begin
+  Result := 1;
   if nArg <> 1 then begin
     shellEPutZ('Usage: .read FILE'#10);
     Exit;
@@ -6670,25 +6667,37 @@ begin
     shellEPutZ('Error: pipes are not supported in this OS'#10);
     Exit;
   end;
-  AssignFile(f, string(zName));
-  {$I-} Reset(f); {$I+}
-  ioErr := IOResult;
+  { openChrSource (shell.c.in:972..980). Reset alone accepts directories
+    and treats an empty filename as stdin. }
+  ioErr := 1;
+  if (FpStat(PAnsiChar(zName), sb) = 0) and
+     (FpS_ISREG(sb.st_mode) or FpS_ISFIFO(sb.st_mode) or FpS_ISCHR(sb.st_mode)) then begin
+    AssignFile(f, string(zName));
+    {$I-} Reset(f); {$I+}
+    ioErr := IOResult;
+  end;
   if ioErr <> 0 then begin
     shellEPutZ(Format('Error: cannot open "%s"'#10, [zName]));
     Exit;
   end;
   saved        := curInputText;
+  savedInFile  := p^.inFile;
   savedLineno  := p^.lineno;
   savedZIn     := p^.zInFile;
   curInputText := @f;
+  p^.inFile    := PFILE(Pointer(1));  { Same sentinel as processSqliteRc. }
   { p->lineno is reset inside processInput (after the nesting-limit
     check), mirroring shell.c.in:12438. }
   p^.zInFile   := PAnsiChar(zName);
-  processInput(p);
-  CloseFile(f);
-  curInputText := saved;
-  p^.lineno    := savedLineno;
-  p^.zInFile   := savedZIn;
+  try
+    Result := processInput(p);
+  finally
+    curInputText := saved;
+    p^.inFile    := savedInFile;
+    p^.lineno    := savedLineno;
+    p^.zInFile   := savedZIn;
+    CloseFile(f);
+  end;
 end;
 
 { ----------------------------------------------------------------------
@@ -12638,7 +12647,7 @@ begin
     Result := 2; Exit;
   end;
   if (c1 = 'r') and (nL >= 3) and pmatch(zCmd, 'read') then begin
-    cmdRead(p, args, nArg); Exit;
+    Result := cmdRead(p, args, nArg); Exit;
   end;
   if (c1 = 'r') and (nL >= 3) and pmatch(zCmd, 'restore') then begin
     Result := cmdRestore(p, args, nArg); Exit;
