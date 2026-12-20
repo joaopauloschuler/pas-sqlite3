@@ -633,6 +633,13 @@ regressions without human triage.
       - [X] **9.4.8.f.1.i** Expand SELECT trees before resolving LIMIT and FROM bodies (select.c:6463, resolve.c:1882).
         - [X] **9.4.8.f.1.i.1** Scalar and IN subquery width errors clear stale offsets (expr.c:3495, util.c:248).
         - [X] **9.4.8.f.1.i.2** Recursive CTEs expand setup terms before checking their width (select.c:5796–5831).
+        - [X] **9.4.8.f.1.i.3** Expanded stars shadow outer columns in FROM and CTE bodies (`TestCteOuterID`).
+        - [ ] **9.4.8.f.1.i.4** A grouped setup term leaves the recursive queue empty (select.c:2779–2783).
+          With `t(a)` holding 1 and 2, `WITH RECURSIVE r(n) AS (SELECT a FROM t GROUP BY a UNION ALL SELECT n+1 FROM r WHERE n<3) SELECT sum(n) FROM r` returns NULL. C returns 11.
+        - [ ] **9.4.8.f.1.i.5** A repeated CTE loses the aggregate misuse offset (expr.c:5320).
+          Given `p(i)` and `t(a)`, `SELECT * FROM p WHERE EXISTS(WITH c(u) AS (SELECT max(i) FROM t) SELECT c.u FROM c JOIN c c2 USING (u))` reports byte −1. C points at `max` at byte 50.
+        - [ ] **9.4.8.f.1.i.6** Preserve ambiguous wildcard qualifiers and offsets (resolve.c:784).
+          `WITH c AS (SELECT 1 a) SELECT * FROM c,c` reports `a` at byte −1. C reports `*.c.a` at byte 30.
     - [ ] **9.4.8.f.2** sweep shard 2/5 — rows 47–92
       - [X] **9.4.8.f.2.a** `group_concat` and `string_agg` handle empty sliding frames (`func` 24.8–14, func.c:2177).
       - [X] **9.4.8.f.2.b** VDBE halt frees cursors, registers, trigger frames and auxdata (`func` 12, vdbeaux.c:2796).
