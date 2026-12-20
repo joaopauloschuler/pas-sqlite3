@@ -6313,7 +6313,8 @@ begin
   { vdbeapi.c:1882..1885. Preserve the value's own text encoding. }
   case sqlite3_value_type(pValue) of
     SQLITE_INTEGER: Result := sqlite3_bind_int64(pStmt, i, pValue^.u.i);
-    SQLITE_FLOAT:   Result := sqlite3_bind_double(pStmt, i, pValue^.u.r);
+    { vdbeapi.c:1867..1872. MEM_IntReal stores a REAL in the integer field. }
+    SQLITE_FLOAT:   Result := sqlite3_bind_double(pStmt, i, sqlite3VdbeRealValue(pValue));
     SQLITE_TEXT:    Result := bindText(pStmt, i, pValue^.z, pValue^.n,
                                 SQLITE_TRANSIENT, pValue^.enc);
     SQLITE_BLOB:    Result := sqlite3_bind_blob(pStmt, i,

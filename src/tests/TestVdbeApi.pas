@@ -31,7 +31,7 @@ program TestVdbeApi;
     T6  sqlite3_bind_int / bind_double / bind_null → column reads
     T7  sqlite3_bind_text → column_text
     T8  sqlite3_bind_blob → column_blob / bytes
-    T9  sqlite3_bind_value (copy integer)
+    T9  sqlite3_bind_value (integer, real, IntReal)
     T10 sqlite3_clear_bindings → columns become NULL
     T11 sqlite3_value_type / int / double / text
     T12 sqlite3_value_dup / value_free
@@ -338,7 +338,7 @@ var
   src:  TMem;
   rc:   i32;
 begin
-  WriteLn('T9: sqlite3_bind_value (copy integer 7)');
+  WriteLn('T9: sqlite3_bind_value (integer, real, IntReal)');
   VdbeInitMinDb(md, nil);
   v := VdbeCreateMinReady(@md.db, 3);
   if v = nil then begin VdbeCheck('T9 vdbe', False); Exit; end;
@@ -360,7 +360,24 @@ begin
   VdbeCheck('T9 bind_value', sqlite3_bind_value(v, 1, @src) = SQLITE_OK);
   rc := sqlite3_step(v);
   VdbeCheck('T9 rc=ROW',   rc = SQLITE_ROW);
+  VdbeCheck('T9 type=INTEGER', sqlite3_column_type(v, 0) = SQLITE_INTEGER);
   VdbeCheck('T9 col=7',    sqlite3_column_int(v, 0) = 7);
+
+  VdbeCheck('T9 reset real', sqlite3_reset(v) = SQLITE_OK);
+  sqlite3VdbeMemSetDouble(@src, -2.5);
+  VdbeCheck('T9 bind real', sqlite3_bind_value(v, 1, @src) = SQLITE_OK);
+  VdbeCheck('T9 real row', sqlite3_step(v) = SQLITE_ROW);
+  VdbeCheck('T9 real type', sqlite3_column_type(v, 0) = SQLITE_FLOAT);
+  VdbeCheck('T9 real value', sqlite3_column_double(v, 0) = -2.5);
+
+  { A REAL returned by sqlite3_preupdate_new may still be stored in u.i. }
+  VdbeCheck('T9 reset IntReal', sqlite3_reset(v) = SQLITE_OK);
+  sqlite3VdbeMemSetInt64(@src, 43);
+  src.flags := MEM_IntReal;
+  VdbeCheck('T9 bind IntReal', sqlite3_bind_value(v, 1, @src) = SQLITE_OK);
+  VdbeCheck('T9 IntReal row', sqlite3_step(v) = SQLITE_ROW);
+  VdbeCheck('T9 IntReal type', sqlite3_column_type(v, 0) = SQLITE_FLOAT);
+  VdbeCheck('T9 IntReal value', sqlite3_column_double(v, 0) = 43.0);
 
   sqlite3_finalize(v);
 end;
