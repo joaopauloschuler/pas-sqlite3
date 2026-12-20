@@ -14,11 +14,12 @@ bin/passqlite3. Override paths are relative to the caller or absolute.
 --keep retains the databases and logs even on success.
 
 Each batch must exit 1 for the deliberate CHECK violation. Both read-only
-cross-checks must exit 0. The verifier exits 0 only if all checks pass.
+cross-checks must exit 0 and leave the databases unchanged. The verifier
+exits 0 only if all checks pass.
 
 For interactive comparison, start each shell with -noinit :memory: in
-its own empty directory. Paste the same lines, including blank lines,
-so both shells report the same error line. Finish with .quit.
+its own empty directory. Enter cli-demo.sql one line per prompt, including
+blank lines, so both shells report the same error line. Finish with .quit.
 HELP
 }
 
@@ -176,12 +177,13 @@ done
 echo 'Comparing entire database files'
 if [[ ! -s c/bookshop.db || ! -s pascal/bookshop.db || c/bookshop.db -ef pascal/bookshop.db ]]; then
     fail 'Expected two distinct, nonempty databases'
+elif cmp c/bookshop.db pascal/bookshop.db; then
+    cp c/bookshop.db before-read.db
 else
-    cmp c/bookshop.db pascal/bookshop.db || fail 'Database bytes differ'
+    fail 'Database bytes differ'
 fi
 
-# Start new processes in the opposite directories from the files they
-# read. Verify every row, the price index, totals and both integrity checks.
+# Verify every row, the price index, totals and both integrity checks.
 cat >read.sql <<'SQL'
 .mode list
 .headers off
@@ -222,12 +224,20 @@ index|sqlite_autoindex_authors_1|authors
 ok
 ROWS
 
-run_cli c/read-pascal "$c" 0 read.sql -readonly "$work/pascal/bookshop.db"
-run_cli pascal/read-c "$pascal" 0 read.sql -readonly "$work/c/bookshop.db"
-for log in c/read-pascal pascal/read-c; do
+# Neither reader should find its own identical bookshop.db if it drops
+# the directory from the other shell's database path.
+mkdir c-reader pascal-reader
+run_cli c-reader/read-pascal "$c" 0 read.sql -readonly "$work/pascal/bookshop.db"
+run_cli pascal-reader/read-c "$pascal" 0 read.sql -readonly "$work/c/bookshop.db"
+for log in c-reader/read-pascal pascal-reader/read-c; do
     compare /dev/null "$log.stderr"
     compare expected.rows "$log.stdout"
 done
+if [[ -f before-read.db ]]; then
+    for db in c/bookshop.db pascal/bookshop.db; do
+        cmp before-read.db "$db" || fail "$db changed during read-only checks"
+    done
+fi
 
 if (( failed )); then
     exit 1
