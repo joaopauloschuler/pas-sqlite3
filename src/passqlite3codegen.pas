@@ -9107,6 +9107,8 @@ var
 begin
   Result := False;
   if (pE = nil) or (pParse = nil) then Exit;
+  { resolve.c:1234 — rename resolves names without checking window usage. }
+  if InRenameObject(pParse) then Exit;
   if (pE^.op = TK_FUNCTION) and (pE^.u.zToken <> nil)
      and exprIsWindowFunc(pE) then
   begin
@@ -9174,6 +9176,7 @@ procedure resolveExprAgainstSrcList(pNC: PNameContext; pE: PExpr);
 var
   pParse: ^TParse;
   pSrc: PSrcList;
+  pWin: PWindow;
   ncFlags: i32;
   pRowid: PSrcItem;
   i:      i32;
@@ -9579,6 +9582,19 @@ begin
       begin
         for i := 0 to pE^.x.pList^.nExpr - 1 do
           resolveExprAgainstSrcList(pNC, ExprListItems(pE^.x.pList)[i].pExpr);
+      end;
+      { resolve.c:1303..1334 — trigger WHEN and DML expressions also
+        need their original window tokens resolved during rename. }
+      if (pE^.op = TK_FUNCTION) and ExprHasProperty(pE, EP_WinFunc)
+         and InRenameObject(pParse) and (pParse^.nErr = 0) then
+      begin
+        pWin := pE^.y.pWin;
+        if exprIsWindowFunc(pE) then
+        begin
+          if sqlite3ResolveExprListNames(pNC, pWin^.pPartition) <> 0 then Exit;
+          if sqlite3ResolveExprListNames(pNC, pWin^.pOrderBy) <> 0 then Exit;
+        end;
+        if pWin <> nil then sqlite3ResolveExprNames(pNC, pWin^.pFilter);
       end;
     end;
   end;
@@ -12029,7 +12045,6 @@ var
     pDef_:  PTFuncDef;
     pWin_:  PWindow;
     i:      i32;
-    iCol:   i32;
     nArg_:  i32;
     pInner: PSelect;
     bOuterID: Boolean;
@@ -12806,7 +12821,7 @@ var
            and (checkExprListSources(pParse, pE^.x.pList, @sSelectNC) = WRC_Abort) then
           Exit(WRC_Abort);
         savedAllow := sSelectNC.ncFlags and (NC_AllowAgg or NC_AllowWin);
-        if isAggCall <> 0 then
+        if (isAggCall <> 0) and not InRenameObject(pParse) then
         begin
           sSelectNC.ncFlags := sSelectNC.ncFlags and not NC_AllowWin;
           if pWin_ = nil then
@@ -12816,7 +12831,23 @@ var
         if isAggCall <> 0 then
         begin
           ResolveExpr(pE^.pLeft);
-          if ExprHasProperty(pE, EP_WinFunc) and (pE^.y.pWin <> nil) then
+          { resolve.c:1314..1325 — rename walks the original window
+            expressions even for unknown functions. Only normal prepares
+            copy a named window's lists and validate its frame. }
+          if (pWin_ <> nil) and (pParse^.nErr = 0) then
+          begin
+            if pWin_^.pWFunc = nil then
+            begin
+              if not InRenameObject(pParse) then
+                sqlite3WindowUpdate(pParse, p^.pWinDefn, pWin_, pDef_);
+              if pParse^.nErr = 0 then ResolveExprList(pWin_^.pPartition);
+              if pParse^.nErr = 0 then ResolveExprList(pWin_^.pOrderBy);
+            end;
+            ResolveExpr(pWin_^.pFilter);
+            sqlite3WindowLink(p, pWin_);
+            sSelectNC.ncFlags := sSelectNC.ncFlags or NC_HasWin;
+          end
+          else if ExprHasProperty(pE, EP_WinFunc) and (pE^.y.pWin <> nil) then
             ResolveExpr(pE^.y.pWin^.pFilter);
         end;
         sSelectNC.ncFlags := sSelectNC.ncFlags or savedAllow;
@@ -12995,25 +13026,7 @@ var
     end;
     if (pE^.op = TK_FUNCTION) and (pDef_ <> nil) and not InRenameObject(pParse) then
     begin
-      { resolve.c:1314..1325. Resolve the window in its SELECT's
-        name context, while enclosing WITH scopes are still visible.
-        WindowUpdate first copies a named window's expression lists.
-        Correlated subqueries can revisit a resolved window. }
-      if (pWin_ <> nil) and (pParse^.nErr = 0) then
-      begin
-        if pWin_^.pWFunc = nil then
-        begin
-          sqlite3WindowUpdate(pParse, p^.pWinDefn, pWin_, pDef_);
-          iCol := sSelectNC.ncFlags and NC_AllowWin;
-          sSelectNC.ncFlags := sSelectNC.ncFlags and not NC_AllowWin;
-          if pParse^.nErr = 0 then ResolveExprList(pWin_^.pPartition);
-          if pParse^.nErr = 0 then ResolveExprList(pWin_^.pOrderBy);
-          sSelectNC.ncFlags := sSelectNC.ncFlags or iCol;
-        end;
-        sqlite3WindowLink(p, pWin_);
-        sSelectNC.ncFlags := sSelectNC.ncFlags or NC_HasWin;
-      end
-      else if Assigned(pDef_^.xFinalize) and (pParse^.nErr = 0) then
+      if (pWin_ = nil) and Assigned(pDef_^.xFinalize) and (pParse^.nErr = 0) then
       begin
         { resolve.c:1330..1352 — resolve the owner before the result
           can be copied by resolveAlias. Its depth walker adjusts
