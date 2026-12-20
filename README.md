@@ -381,24 +381,34 @@ preserves 24 verified `tcl-feature` exceptions by filename, grouped by the
 test controls, status counters or Tcl helpers they use. Other tests using
 the same hooks still require explicit selection.
 
-- **Run the shards sequentially — never in parallel.**
-  Running shards (or multiple `Test*` binaries) concurrently exhausts
-  RAM on a typical workstation: each driver loads its own `libpassqlite3tcl.so`
-  + tclsh and many tests allocate multi-MB page caches.  Run one shard
-  at a time:
+**Run the shards sequentially.** Concurrent runs can exhaust RAM. Allow the
+driver to enforce its per-file limits. A one-hour limit on an entire shard
+can interrupt `walcrash3`, which has a two-hour budget by itself. This
+example keeps each sweep's logs together and checks for missing results.
 
 ```bash
-rm bin/shard-*.log
-rm bin/shard-*.err
-./src/tests/build_tcl_lib.sh
-./src/tests/build_tcl_driver.sh
-for s in 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
-  echo "=== shard $s/16 ==="
-  timeout 3600 bin/TclTestDriver --gate strict \
-    --shard $s/16 --fail-log-dir bin/tcl-failure-logs \
-    > bin/shard-$s.log 2> bin/shard-$s.err
-done
-src/tests/tcl/check_status_regression.sh bin/shard-*.log
+(
+  set -e
+  ./src/tests/build_tcl_lib.sh
+  ./src/tests/build_tcl_driver.sh
+  logs=$(mktemp -d bin/tcl-shards-XXXXXXXX)
+  echo "Writing logs to $logs"
+  rc=0
+  for s in 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
+    echo "=== shard $s/16 ==="
+    bin/TclTestDriver --gate strict --shard "$s/16" --fail-log-dir "$logs/failures" \
+      > "$logs/shard-$s.log" 2> "$logs/shard-$s.err" || rc=1
+  done
+  expected=$(grep -c '^tcl-feature[[:space:]]' src/tests/tcl/MANIFEST.txt)
+  reported=$(awk '/^(PASS|FAIL|SKIP) / {n++} END {print n+0}' "$logs"/shard-*.log)
+  echo "$reported of $expected files reported"
+  src/tests/tcl/check_status_regression.sh "$logs"/shard-*.log || rc=1
+  if [ "$reported" -ne "$expected" ]; then
+    echo "Incomplete sweep. Check shard logs in $logs" >&2
+    exit 1
+  fi
+  exit "$rc"
+)
 ```
 
 #### Comparing with SQLite's C testfixture
