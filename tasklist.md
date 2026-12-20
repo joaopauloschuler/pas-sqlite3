@@ -629,6 +629,8 @@ regressions without human triage.
       - [X] **9.4.8.f.1.e** `likelihood()` validates the probability argument first (`altertab` 21.1–3, resolve.c:1130).
       - [X] **9.4.8.f.1.f** Call arguments expand CTEs and views before validation (select.c:5793–5840,6040–6073).
       - [X] **9.4.8.f.1.g** `likelihood()` defers CTE and FROM subquery column lookup (resolve.c:1917–1953).
+      - [X] **9.4.8.f.1.h** Failed calls preserve compound order and defer view widths (walker.c:205, select.c:7773).
+      - [ ] **9.4.8.f.1.i** Ordinary preparation still resolves FROM bodies too early. For `SELECT likelihood((SELECT * FROM (SELECT z) LIMIT y),0.5)`, C reports `y` at byte 50, Pascal `z` at 41. Check competing missing tables, compound arms, and scalar subquery width errors and offsets (select.c:6369–6382, resolve.c:1882–1953).
     - [ ] **9.4.8.f.2** sweep shard 2/5 — rows 47–92
       - [X] **9.4.8.f.2.a** `group_concat` and `string_agg` handle empty sliding frames (`func` 24.8–14, func.c:2177).
       - [X] **9.4.8.f.2.b** VDBE halt frees cursors, registers, trigger frames and auxdata (`func` 12, vdbeaux.c:2796).

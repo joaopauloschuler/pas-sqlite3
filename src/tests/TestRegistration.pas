@@ -342,6 +342,13 @@ begin
     'no such table: absent', -1);
   CheckError('SELECT likelihood(1,(SELECT * FROM json_each((SELECT * FROM absent))))',
     'no such table: absent', -1);
+  { walker.c:205..219 — expand the rightmost term's expressions before
+    visiting the FROM clause of the next compound term. }
+  CheckError('SELECT likelihood(1,(SELECT 1 FROM absent1 UNION ALL SELECT (SELECT 1 FROM absent2)))',
+    'no such table: absent2', -1);
+  { select.c:6316..6333 — a wildcard error still allows the next lookup. }
+  CheckError('SELECT likelihood(1,(SELECT 1 FROM absent1 UNION ALL SELECT *))',
+    'no such table: absent1', -1);
   CheckError('SELECT likelihood(1,(WITH v(a,b) AS (SELECT missing FROM q) SELECT * FROM v))',
     'table v has 1 values for 2 columns', -1);
   { A visited subquery resolves the first FROM body before stopping
@@ -364,6 +371,12 @@ begin
   ExpectEq(sqlite3_exec(db, 'CREATE VIEW bad AS SELECT * FROM absent',
     nil, nil, nil), SQLITE_OK, 'deferred view fixture');
   CheckError('SELECT likelihood(1,(SELECT * FROM bad))', 'no such table: main.absent', -1);
+  { Adapt view.test 3.3.6 to a failed call. The declared column count is
+    checked during code generation (select.c:7773..7779). }
+  ExpectEq(sqlite3_exec(db, 'CREATE VIEW v_err(a,b) AS SELECT x FROM q',
+    nil, nil, nil), SQLITE_OK, 'view width fixture');
+  CheckError('SELECT likelihood(1,(SELECT * FROM v_err))', badProbability, 7);
+  CheckError('SELECT * FROM v_err', 'expected 2 columns for ''v_err'' but got 1', -1);
   CheckError('SELECT likely(1, missing)', 'wrong number of arguments to function likely()', 7);
   CheckError('SELECT likelihood(1, missing, 0)',
     'wrong number of arguments to function likelihood()', 7);

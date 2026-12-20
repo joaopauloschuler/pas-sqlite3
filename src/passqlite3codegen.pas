@@ -31823,8 +31823,32 @@ var
   db:         PTsqlite3;
   pVT:        passqlite3vtab.PVTable;  { select.c:6055 — vtab risk gate }
   riskThreshold: u8;                   { 1 if SQLITE_TrustedSchema else 0 }
+
+  { select.c:6090..6332 — with2-4.7 checks the width after expanding *. }
+  function expandResultColumns(pTerm: PSelect): i32;
+  begin
+    if (pTerm^.pEList <> nil) and (pTerm^.pSrc <> nil) then
+      expandStar(pParse, pTerm);
+    if (pTerm^.pEList <> nil)
+       and (pTerm^.pEList^.nExpr > db^.aLimit[SQLITE_LIMIT_COLUMN]) then
+    begin
+      sqlite3ErrorMsg(pParse, 'too many columns in result set');
+      Exit(WRC_Abort);
+    end;
+    Result := WRC_Continue;
+  end;
+
 begin
   db := pParse^.db;
+  if expandOnly then
+  begin
+    FillChar(w, SizeOf(w), 0);
+    w.pParse := pParse;
+    w.u.pNC := pOuterNC;
+    w.xExprCallback := @sqlite3ExprWalkNoop;
+    w.xSelectCallback := @expandExprSubquery;
+    w.xSelectCallback2 := @sqlite3WalkWinDefnDummyCallback;
+  end;
 
   { FROM-clause resolution loop — minimum viable selectExpander.  Walks
     the compound pPrior chain so every leaf SELECT in a UNION ALL / etc.
@@ -32123,9 +32147,10 @@ begin
             result columns in the view body's SELECT.  pTab^.nCol is the
             declared count; pVwBody^.pEList^.nExpr is the body's count.  Must
             run AFTER sqlite3SelectPrep so a `SELECT *` view body has had its
-            star expanded (otherwise pEList holds a single TK_ASTERISK).  C
-            does this in the tag-select-0400 loop after `if(pSub==0)continue`. }
-          if (pTab^.eTabType = TABTYP_VIEW)
+            star expanded (otherwise pEList holds a single TK_ASTERISK).
+            C checks this during code generation, after name resolution.
+            Expansion alone must not replace a pending function error. }
+          if not expandOnly and (pTab^.eTabType = TABTYP_VIEW)
              and (pVwBody^.pEList <> nil)
              and (pTab^.nCol <> pVwBody^.pEList^.nExpr) then
           begin
@@ -32143,6 +32168,10 @@ begin
 
     end;
   end;
+
+  { select.c:6085..6087. A wildcard error in a later compound term
+    still allows table lookup here, but stops before processing joins. }
+  if expandOnly and (pParse^.nErr <> 0) then Exit;
 
   { Second pass — sqlite3ProcessJoin (select.c:516..668).  Runs after every
     FROM item in this SELECT has been resolved (table/subquery/CTE/view) so
@@ -32382,61 +32411,29 @@ begin
         pCur^.selFlags := pCur^.selFlags or SF_OnToWhere;
     end;
   end;
+  { walker.c:205..219 — finish expanding this term before its pPrior.
+    Its expressions or table-valued function arguments can reference a
+    missing table that must be reported before a left-hand FROM error. }
+  if expandOnly then
+  begin
+    if (pParse^.nErr <> 0) or (db^.mallocFailed <> 0) then Exit;
+    if expandResultColumns(pCur) = WRC_Abort then Exit;
+    if db^.mallocFailed <> 0 then Exit;
+    if sqlite3WalkSelectExpr(@w, pCur) = WRC_Abort then Exit;
+    if sqlite3WalkSelectFrom(@w, pCur) = WRC_Abort then Exit;
+  end;
   pCur := pCur^.pPrior;
   end;
 
-  { Star-expansion pass — minimal port of selectExpander's TK_ASTERISK
-    handling (select.c:830..980).  Replaces a top-level `*` in pEList
-    with one TK_COLUMN entry per visible (non-HIDDEN, non-VIRTUAL)
-    column of every resolved FROM item.  T.* form is not yet handled. }
-  { Walk pPrior chain so every leaf SELECT in a compound has its `*` /
-    `T.*` expanded.  Mirrors C's walker-driven selectExpander, which
-    descends pPrior internally.  Without this, `SELECT * FROM t UNION
-    ALL ...` left the prior arm's pEList holding TK_ASTERISK, which
-    codegen then emitted as OP_Null instead of OP_Column. }
-  { select.c:6085..6087 — `if( pParse->nErr || sqlite3ProcessJoin(pParse,p) )
-    return WRC_Abort;`.  C bails out of selectExpander (skipping expandStar)
-    whenever a parse error is already pending.  This port reaches expandStar
-    even after a parse-time error (e.g. "a JOIN clause is required before
-    USING" emitted by sqlite3SrcListAppendFromTerm for `FROM t1 USING(a)`,
-    which returns a nil/empty FROM); without this gate expandStar then sees an
-    empty FROM and overwrites the real diagnostic with "no tables specified"
-    (join-3.5).  Honour the nErr gate so the first/authoritative message wins. }
-  if pParse^.nErr = 0 then
+  { Ordinary preparation expands stars after all FROM clauses. Preserve
+    any earlier join diagnostic instead of expanding an empty FROM
+    (select.c:6085..6087, join-3.5). }
+  if not expandOnly and (pParse^.nErr = 0) then
   begin
     pCur := pSelect;
     while pCur <> nil do
     begin
-      if (pCur^.pEList <> nil) and (pCur^.pSrc <> nil) then
-        expandStar(pParse, pCur);
-      { with2-4.7 — enforce SQLITE_LIMIT_COLUMN on the result set after
-        wildcard expansion.  Mirrors select.c:6328..6332. }
-      if (pCur^.pEList <> nil)
-         and (pCur^.pEList^.nExpr > pParse^.db^.aLimit[SQLITE_LIMIT_COLUMN]) then
-      begin
-        sqlite3ErrorMsg(pParse, sqlite3MPrintf(pParse^.db,
-          'too many columns in result set', []));
-        Break;
-      end;
-      pCur := pCur^.pPrior;
-    end;
-  end;
-
-  if expandOnly and (pParse^.nErr = 0) and (db^.mallocFailed = 0) then
-  begin
-    FillChar(w, SizeOf(w), 0);
-    w.pParse := pParse;
-    w.u.pNC := pOuterNC;
-    w.xExprCallback := @sqlite3ExprWalkNoop;
-    w.xSelectCallback := @expandExprSubquery;
-    w.xSelectCallback2 := @sqlite3WalkWinDefnDummyCallback;
-    pCur := pSelect;
-    while pCur <> nil do
-    begin
-      if sqlite3WalkSelectExpr(@w, pCur) = WRC_Abort then Exit;
-      { walker.c:166..183. Prune expanded FROM subqueries but visit
-        expressions in the arguments of table-valued functions. }
-      if sqlite3WalkSelectFrom(@w, pCur) = WRC_Abort then Exit;
+      if expandResultColumns(pCur) = WRC_Abort then Break;
       pCur := pCur^.pPrior;
     end;
   end;
