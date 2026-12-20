@@ -1138,6 +1138,10 @@ partial landings cannot silently no-op.
 
 - [X] **10.1b** Output modes + formatting controls
 - [X] **10.1.7..10.1.14** `.mode` dispatcher, shell_callback row dispatcher
+- [ ] **10.1b.1** Report one error per SQL input line. In `.mode split`, run
+  `SELECT abs(-9223372036854775808); SELECT abs(-9223372036854775808);` on one line.
+  Pascal reports both SQL errors. C reports only the last SQL error, even when
+  the second statement is `SELECT * FROM missing;` (shell.c.in:12316, qrf.c:129–135).
 
 ### 10.1c Schema introspection dot-commands
 
@@ -1145,6 +1149,14 @@ partial landings cannot silently no-op.
   - [X] **10.1c.1** `.schema`
   - [X] **10.1c.2** `.tables`
   - [X] **10.1c.2.a** `.tables` and `.indexes` honor pinned headers and QRF split layout (shell.c.in:11380).
+  - [ ] **10.1c.2.b** Honor the connection length limit when building schema
+    queries (shell.c.in:9923,11353). Run `CREATE TABLE t(x); CREATE INDEX i ON t(x);`,
+    then `.limit length 120`, `.tables` and `.indexes` on separate lines.
+    C prints nothing. Pascal prints `t` and `i`.
+  - [ ] **10.1c.2.c** Check VM step counts for the `.tables` union
+    (shell.c.in:11358,3348). Run `CREATE TEMP TABLE t(x);`, `.stats vmstep`
+    and `.tables` on separate lines in a fresh session. Both print `temp.t`,
+    followed by 62 steps in C and 59 in Pascal.
   - [X] **10.1c.3** `.indexes`
   - [X] **10.1c.4** `.databases`
   - [X] **10.1c.5** `.fullschema`
