@@ -101,7 +101,7 @@ for f in "$TEST_DIR"/*.test; do
             tag="tcl-feature" ;; # SQLITE_TESTCTRL_INTERNAL_FUNCTIONS
         date.test)  tag="tcl-feature" ;; # SQLITE_TESTCTRL_LOCALTIME_FAULT
         expridx1.test) tag="tcl-feature" ;; # SQLITE_TESTCTRL_IMPOSTER
-        autoindex4.test|coveridxscan.test|existsexpr.test|join2.test|merge1.test|\
+        autoindex4.test|coveridxscan.test|eqp.test|existsexpr.test|join2.test|merge1.test|\
         orderby1.test|orderby2.test|selectB.test|selectD.test|\
         skipscan1.test|tkt-18458b1a.test|tkt-80ba201079.test|tkt-a7debbe0.test|\
         triggerC.test|unionall.test|where3.test|window1.test|windowpushd.test|with6.test)

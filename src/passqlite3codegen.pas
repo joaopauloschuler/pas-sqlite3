@@ -33987,22 +33987,11 @@ var
   distFlag:    u16;              { 9.4.divbug.33 }
   eDistResult: i32;              { 9.4.divbug.33 }
   sDistinctIsTnct: i32;          { select.c DistinctCtx.isTnct (0/1/2) }
-  bDistinctOverGroupOK: Boolean; { admit SF_Distinct into GROUP BY arm }
-  { DISTINCT codegen locals (select.c:8253..8260) — only the
-    WHERE_DISTINCT_UNORDERED ephemeral-table path is implemented;
-    UNIQUE/ORDERED optimisations stay deferred (matches a build that
-    never passes WHERE_WANT_DISTINCT to sqlite3WhereBegin). }
+  { SELECT-level DISTINCT (select.c:8253..8263,8292..8294). }
   iTabTnct:    i32;
-  pDistKey:    PKeyInfo2;
   rDistTmp:    i32;
-  addrDistinctEph: i32;            { addr of OP_OpenEphemeral for DISTINCT
-                                     dedup; -1 when not opened.  Used to
-                                     noop the eph when WHERE layer satisfies
-                                     DISTINCT (select.c:8292..8294 +
-                                     8905..8907 — divbug.55). }
-  eTnctTypeSel: i32;               { WHERE_DISTINCT_* result from
-                                     sqlite3WhereIsDistinct (NOOP, UNORDERED,
-                                     UNIQUE, ORDERED). }
+  addrDistinctEph: i32;           { OP_OpenEphemeral for fixDistinctOpenEph }
+  eTnctTypeSel: i32;              { DistinctCtx.eTnctType }
   wctrlFlagsSel: u16;
   { 9.4.divbug.89.002 — locals for SRT_EphemTab opener back-scan. }
   bEphTabAlreadyOpen: Boolean;
@@ -34255,6 +34244,34 @@ var
     bSeqExtra := 1 - bUseSorter;
     if (bUseSorter <> 0) and (addrSorter >= 0) then
       sqlite3VdbeChangeOpcode(v, addrSorter, OP_SorterOpen);
+  end;
+
+  { select.c:8253..8263. Open the DISTINCT index after LIMIT and before
+    aggregate analysis. A DISTINCT rewritten as GROUP BY has already
+    cleared SF_Distinct. Only a non-aggregate scan can replace this index
+    with an ordered or unique plan (select.c:8292..8294). }
+  procedure OpenDistinctIndex;
+  var
+    pDistKey: PKeyInfo2;
+  begin
+    if (p^.selFlags and SF_Distinct) = 0 then Exit;
+    iTabTnct := pParse^.nTab; Inc(pParse^.nTab);
+    pDistKey := sqlite3KeyInfoFromExprList(pParse, pEList, 0, 0);
+    addrDistinctEph := sqlite3VdbeAddOp4(v, OP_OpenEphemeral, iTabTnct, 0, 0,
+                                         PAnsiChar(pDistKey), P4_KEYINFO);
+    sqlite3VdbeChangeP5(v, BTREE_UNORDERED);
+    eTnctTypeSel := WHERE_DISTINCT_UNORDERED;
+  end;
+
+  { select.c:1647..1649,8905..8915. Explain the output DISTINCT once,
+    after the scan or aggregate and before the ORDER BY sort tail. }
+  procedure ExplainDistinct;
+  begin
+    if eTnctTypeSel = WHERE_DISTINCT_UNORDERED then
+      sqlite3VdbeAddOp4(v, OP_Explain, sqlite3VdbeCurrentAddr(v),
+                        pParse^.addrExplain, 0,
+                        sqlite3MPrintf(pParse^.db, 'USE TEMP B-TREE FOR %s',
+                                       ['DISTINCT']), P4_DYNAMIC);
   end;
 
   { select.c:1180..1196. The sorter can use a prefix of the result
@@ -34829,6 +34846,7 @@ var
     if (p^.selFlags and SF_FixedLimit) = 0 then p^.nSelectRow := 320;
     if p^.pLimit <> nil then computeLimitRegisters(pParse, p, iEnd);
     ConfigureOrderBySorter;
+    OpenDistinctIndex;
     if p^.pGroupBy = nil then p^.nSelectRow := 0
     else if p^.nSelectRow > 66 then p^.nSelectRow := 66;
 
@@ -35398,6 +35416,9 @@ begin
     pass WHERE_DISTINCTBY instead of WHERE_GROUPBY (select.c:8520). }
   if (p^.selFlags and SF_Distinct) <> 0 then sDistinctIsTnct := 1
   else sDistinctIsTnct := 0;
+  eTnctTypeSel := WHERE_DISTINCT_NOOP;
+  iTabTnct := -1;
+  addrDistinctEph := -1;
   if ((p^.selFlags and (SF_Distinct or SF_Aggregate)) = SF_Distinct)
      and (p^.pEList <> nil) and (p^.pOrderBy <> nil)
      and (p^.pEList^.nExpr = p^.pOrderBy^.nExpr)
@@ -35764,26 +35785,6 @@ begin
      and (p^.pWin = nil)
   then
     p^.selFlags := p^.selFlags and not u32(SF_Distinct);
-  { 9.4.divbug.87.055 — DISTINCT over an aggregate query with no GROUP BY
-    yields exactly one output row, so DISTINCT is a trivial no-op.  Strip
-    SF_Distinct before the aggregate gates below so `SELECT DISTINCT
-    sum(x) FROM t;` (and the no-FROM `SELECT DISTINCT count(*)` form)
-    reaches the same aggregate codegen body as the non-DISTINCT flavour.
-    Without this strip those gates exclude SF_Distinct → the statement
-    falls through every later arm and sqlite3Select returns SQLITE_OK
-    coding no opcodes → zero rows.  Mirrors C select.c:8253..8263 +
-    8265.. where SF_Distinct sets sDistinct.eTnctType but the single
-    aggregate output row is deduped against an empty ephemeral index
-    (a no-op); the agg path (the !isAgg && pGroupBy==0 else-branch at
-    8344) runs unchanged regardless of SF_Distinct.  GROUP BY is excluded
-    here — that case keeps SF_Distinct and is handled by the redundant-
-    over-GROUP-BY gate / simple DISTINCT path below. }
-  if ((p^.selFlags and SF_Aggregate) <> 0)
-     and ((p^.selFlags and SF_Distinct) <> 0)
-     and (p^.pGroupBy = nil)
-     and (p^.pWin = nil)
-  then
-    p^.selFlags := p^.selFlags and not u32(SF_Distinct);
   { No-FROM fast path — `SELECT <expr-list>;` with no source table.
     Emit OP_Explain + per-result-col sqlite3ExprCode + OP_ResultRow.
     Mirrors the tail of selectInnerLoop for SRT_Output when WhereBegin
@@ -35835,35 +35836,9 @@ begin
   nResultCol := pEList^.nExpr;
   canUseAgg := True;
 
-  { GROUP BY aggregate path — select.c:8454..8669 (groupBySort=1 only).
-    Single source table; no DISTINCT/Compound/Window; HAVING supported via
-    post-finalize ExprIfFalse; ORDER BY supported only when it matches
-    GROUP BY (orderByGrp arm via sqlite3CopySortOrder + ExprListCompare).
-    Always pushes rows through OP_SorterOpen (no whereIsOrdered shortcut).
-    C runs this arm whenever pGroupBy != 0, even with no aggregate funcs
-    (`SELECT a FROM t GROUP BY a`); SF_Aggregate is not a precondition. }
-  { C runs the GROUP BY arm for every pGroupBy query regardless of
-    SF_Distinct (select.c:8456); the DISTINCT dedup then runs inside
-    selectInnerLoop.  This port's GROUP BY arm renders output directly
-    and does NOT apply the DISTINCT ephemeral, so it can only admit
-    SF_Distinct when the DISTINCT is provably redundant over the GROUP
-    BY key (every GROUP BY group already yields a unique result row).
-    The exact-match case `SELECT DISTINCT <cols> ... GROUP BY <same cols>`
-    is that case; admit it so the GROUP BY WhereBegin (WHERE_GROUPBY) is
-    reached and sqlite3_vtab_distinct reports eDistinct=1 to match C.
-    Non-redundant DISTINCT+GROUP BY still falls through to the simple
-    DISTINCT path, which applies the dedup ephemeral correctly. }
-  { DISTINCT + GROUP BY: C runs the GROUP BY arm regardless of SF_Distinct
-    (select.c:8253..8260 opens the DISTINCT eph cursor unconditionally, then
-    8456 runs the GROUP BY arm which feeds rows through selectInnerLoop's
-    codeDistinct dedup at select.c:1297..1301).  Admit the case here and
-    open a per-output dedup ephemeral below; result-row emission applies
-    OP_Found / OP_MakeRecord / OP_IdxInsert before OP_ResultRow.
-    SRT_Discard evaluates each qualifying group for trigger side
-    effects and skips the row output (select.c:1202,1505..1515,8736). }
-  bDistinctOverGroupOK := True;
+  { select.c:8456,8736. GROUP BY produces one row per group. Apply any
+    remaining SELECT DISTINCT to the completed output rows. }
   if (p^.pGroupBy <> nil)
-     and bDistinctOverGroupOK
      and (p^.pWin = nil)
      and (p^.pSrc <> nil) and (p^.pSrc^.nSrc >= 0)
   then
@@ -35964,26 +35939,6 @@ begin
                                       pItemCheck^.pSTab^.pSchema);
           if iDb >= 0 then sqlite3CodeVerifySchema(pParse, iDb);
         end;
-      end;
-
-      { DISTINCT + GROUP BY (non-redundant): open the dedup ephemeral.
-        Mirrors select.c:8253..8260.  Per-group result-row emission below
-        gates on iTabTnct via OP_Found / OP_MakeRecord / OP_IdxInsert
-        before OP_ResultRow.  Skip when DISTINCT is provably redundant
-        over the GROUP BY key (pEList ~= pGroupBy) — that case yields
-        unique rows already. }
-      iTabTnct        := -1;
-      addrDistinctEph := -1;
-      if ((p^.selFlags and SF_Distinct) <> 0)
-         and not ((p^.pEList^.nExpr = p^.pGroupBy^.nExpr)
-                  and (sqlite3ExprListCompare(p^.pEList, p^.pGroupBy, -1) = 0)) then
-      begin
-        iTabTnct := pParse^.nTab; Inc(pParse^.nTab);
-        pDistKey := sqlite3KeyInfoFromExprList(pParse, p^.pEList, 0, 0);
-        addrDistinctEph := sqlite3VdbeAddOp4(v, OP_OpenEphemeral,
-                                             iTabTnct, 0, 0,
-                                             PAnsiChar(pDistKey), P4_KEYINFO);
-        sqlite3VdbeChangeP5(v, BTREE_UNORDERED);
       end;
 
       { select.c:8487..8493. The grouping sorter also carries any
@@ -36322,13 +36277,9 @@ begin
             sqlite3VdbeAddOp2(v, OP_Copy, r1, pDest^.iSdst + i);
         end;
       end;
-      { DISTINCT dedup over the per-group output row — codeDistinct
-        UNORDERED arm (select.c:933..985, 1297..1301).  When DISTINCT
-        coexists with GROUP BY and is not provably redundant, gate
-        OP_ResultRow on OP_Found against the ephemeral opened above.
-        Jumps back to the addrOutputRow Return path when the row is a
-        duplicate so the subroutine returns without emitting. }
-      if iTabTnct >= 0 then
+      { codeDistinct (select.c:933..985,1297..1301). A duplicate
+        returns from the group output subroutine before OFFSET. }
+      if eTnctTypeSel = WHERE_DISTINCT_UNORDERED then
       begin
         rDistTmp := sqlite3GetTempReg(pParse);
         sqlite3VdbeAddOp4Int(v, OP_Found, iTabTnct, addrOutputRow + 1,
@@ -36425,7 +36376,7 @@ begin
       sqlite3ExprListDelete(pParse^.db, pAggDistinct);
 
       sqlite3VdbeResolveLabel(v, addrEnd);
-
+      ExplainDistinct;
       if needSortOB then
         generateSortTail
       else
@@ -36540,19 +36491,7 @@ begin
     if p^.pLimit <> nil then
       computeLimitRegisters(pParse, p, addrSortBrk);
     ConfigureOrderBySorter;
-
-    { Outer DISTINCT — open dedup ephemeral cursor.  Same shape as the
-      regular SELECT path (codegen.pas:24110); per-row dedup check goes
-      in the gosub body before OP_ResultRow. }
-    iTabTnct := -1;
-    if (p^.selFlags and SF_Distinct) <> 0 then
-    begin
-      iTabTnct := pParse^.nTab; Inc(pParse^.nTab);
-      pDistKey := sqlite3KeyInfoFromExprList(pParse, pEList, 0, 0);
-      sqlite3VdbeAddOp4(v, OP_OpenEphemeral, iTabTnct, 0, 0,
-                        PAnsiChar(pDistKey), P4_KEYINFO);
-      sqlite3VdbeChangeP5(v, BTREE_UNORDERED);
-    end;
+    OpenDistinctIndex;
 
     sqlite3WindowCodeInit(pParse, p);
     pWInfo := sqlite3WhereBegin(pParse, pTabList, p^.pWhere, nil,
@@ -36570,7 +36509,7 @@ begin
 
     { As in selectInnerLoop (select.c:1169..1176,1293..1301), only
       DISTINCT or a pending sort needs results for skipped rows. }
-    if (bSort = 0) and (iTabTnct < 0) then
+    if (bSort = 0) and (eTnctTypeSel = WHERE_DISTINCT_NOOP) then
       codeOffset(v, p^.iOffset, iContW);
 
     { selectInnerLoop (select.c:1202..1285). EXISTS only needs a row.
@@ -36590,7 +36529,7 @@ begin
 
     { DISTINCT dedup — gate ResultRow on per-row OP_Found.  Mirrors
       codegen.pas:24355.  iContinue analogue here is iContW (Returns). }
-    if iTabTnct >= 0 then
+    if eTnctTypeSel = WHERE_DISTINCT_UNORDERED then
     begin
       rDistTmp := sqlite3GetTempReg(pParse);
       sqlite3VdbeAddOp4Int(v, OP_Found, iTabTnct, iContW,
@@ -36672,6 +36611,7 @@ begin
     sqlite3VdbeAddOp1(v, OP_Return, regGosubW);
     sqlite3VdbeResolveLabel(v, iBreakW);
 
+    ExplainDistinct;
     if bSort <> 0 then
       generateSortTail
     else
@@ -36861,7 +36801,6 @@ begin
     HAVING and LIMIT/OFFSET filter the single finalized row. A trigger
     discards that row only after evaluating its expressions. }
   if ((p^.selFlags and SF_Aggregate) <> 0)
-     and ((p^.selFlags and SF_Distinct) = 0)
      and (p^.pGroupBy = nil)
      and (p^.pWin     = nil)
      and (p^.pSrc <> nil)
@@ -37498,6 +37437,9 @@ begin
           sqlite3VdbeAddOp2(v, OP_DecrJumpZero, p^.iLimit, addrLimitEnd);
         if addrSkip <> 0 then
           sqlite3VdbeResolveLabel(v, addrSkip);
+        { select.c:8898..8907. The single output row needs no dedup
+          check, but the SELECT still opened its DISTINCT index. }
+        ExplainDistinct;
         sqlite3VdbeResolveLabel(v, addrLimitEnd);
       end;
       if pParse^.nErr <> 0 then Result := SQLITE_ERROR else Result := SQLITE_OK;
@@ -38114,12 +38056,6 @@ begin
   nResultCol := pEList^.nExpr;
   pDest^.nSdst := nResultCol;
 
-  { DISTINCT — the dedup ephemeral cursor (select.c:8253..8260) is opened
-    AFTER the ORDER BY sorter open (tag-select-0680 follows tag-select-0600);
-    see the emission below the ORDER BY block.  Initialise the trackers here. }
-  iTabTnct := -1;
-  addrDistinctEph := -1;
-
   { select.c:8200..8249. The LIMIT 0 jump skips the sort tail too. }
   sortNKey := 0;
   bSort := Ord((p^.pOrderBy <> nil)
@@ -38237,22 +38173,7 @@ begin
   end;
 
   ConfigureOrderBySorter;
-
-  { DISTINCT — open the dedup ephemeral cursor (select.c:8253..8260,
-    tag-select-0680).  C emits this AFTER the ORDER BY sorter open
-    (tag-select-0600) and the limiter (tag-select-0650), so the sorter open
-    appears first in the program; do the same here.  Only
-    WHERE_DISTINCT_UNORDERED is supported here; UNIQUE/ORDERED optimisations
-    require passing WHERE_WANT_DISTINCT into sqlite3WhereBegin (forwarded
-    below). }
-  if (p^.selFlags and SF_Distinct) <> 0 then
-  begin
-    iTabTnct := pParse^.nTab; Inc(pParse^.nTab);
-    pDistKey := sqlite3KeyInfoFromExprList(pParse, pEList, 0, 0);
-    addrDistinctEph := sqlite3VdbeAddOp4(v, OP_OpenEphemeral, iTabTnct, 0, 0,
-                                         PAnsiChar(pDistKey), P4_KEYINFO);
-    sqlite3VdbeChangeP5(v, BTREE_UNORDERED);
-  end;
+  OpenDistinctIndex;
 
   { Drive the WHERE machinery for the (single, no-WHERE) loop body.
     sqlite3WhereBegin emits OpenRead + Rewind for the only level. The
@@ -38289,34 +38210,15 @@ begin
     if pDest^.eDest in [SRT_DistFifo, SRT_DistQueue] then
       Dec(p^.nSelectRow, 30);
   end;
-  { select.c:8292..8294 — if the WHERE layer can satisfy DISTINCT, capture
-    its mode.  WHERE_DISTINCT_UNIQUE means the scan emits each row once;
-    WHERE_DISTINCT_ORDERED means consecutive duplicates can be detected
-    with a single OP_Eq.  Either way we noop the dedup ephemeral and
-    suppress the "USE TEMP B-TREE FOR DISTINCT" EQP detail. }
-  eTnctTypeSel := WHERE_DISTINCT_NOOP;
-  if ((p^.selFlags and SF_Distinct) <> 0) and (iTabTnct >= 0) then
+  { select.c:8292..8294. Keep the unordered index when the planner
+    reports NOOP. For ORDERED, fixDistinctOpenEph initializes the
+    previous row below, once its registers have been allocated. }
+  if (sDistinctIsTnct <> 0)
+     and (sqlite3WhereIsDistinct(pWInfo) <> WHERE_DISTINCT_NOOP) then
   begin
     eTnctTypeSel := sqlite3WhereIsDistinct(pWInfo);
-    if (eTnctTypeSel = WHERE_DISTINCT_UNIQUE)
-       or (eTnctTypeSel = WHERE_DISTINCT_ORDERED) then
-    begin
-      { For UNIQUE the WHERE layer guarantees per-row uniqueness — drop
-        the dedup ephemeral entirely.  For ORDERED, the dedup site below
-        falls back to a regPrev / OP_Ne|OP_Eq compare (select.c
-        codeDistinct lines 946..970); fixDistinctOpenEph (called after
-        regPrevTnct is allocated) rewrites the OpenEphemeral into an
-        OP_Null with p1=1 (Cleared sentinel) so the first iteration's
-        OP_Eq fails — must NOT pre-noop the slot here for ORDERED.
-        Clearing iTabTnct suppresses the EQP "USE TEMP B-TREE FOR
-        DISTINCT" detail in both cases (divbug.55). }
-      if eTnctTypeSel = WHERE_DISTINCT_UNIQUE then
-      begin
-        if addrDistinctEph >= 0 then
-          sqlite3VdbeChangeToNoop(v, addrDistinctEph);
-      end;
-      iTabTnct := -1;
-    end;
+    if eTnctTypeSel = WHERE_DISTINCT_UNIQUE then
+      sqlite3VdbeChangeToNoop(v, addrDistinctEph);
   end;
   { select.c:8295..8297 — save the ordered prefix for block sorting
     before sqlite3WhereEnd frees pWInfo. Capture the LIMIT early-out label now
@@ -38426,10 +38328,9 @@ begin
       Dispatch on eTnctTypeSel determined after sqlite3WhereBegin:
         UNORDERED — full OP_Found / OP_IdxInsert against the ephemeral.
         ORDERED   — OP_Ne/OP_Eq chain against a regPrev row, then OP_Copy
-                    over the previous-row buffer.  Ephemeral was noop'd
-                    above (divbug.55).
+                    over the previous-row buffer.
         UNIQUE    — nothing to do; WHERE layer guarantees uniqueness. }
-    if iTabTnct >= 0 then
+    if eTnctTypeSel = WHERE_DISTINCT_UNORDERED then
     begin
       rDistTmp := sqlite3GetTempReg(pParse);
       sqlite3VdbeAddOp4Int(v, OP_Found, iTabTnct, pWInfo^.iContinue,
@@ -38474,9 +38375,8 @@ begin
         regPrev[0] starts as a Cleared-NULL (compares != any value, even
         another NULL under SQLITE_NULLEQ).  Mirrors select.c:1297 +
         fixDistinctOpenEph (select.c:1017..1037). }
-      if addrDistinctEph >= 0 then
-        fixDistinctOpenEph(pParse, WHERE_DISTINCT_ORDERED,
-                           regPrevTnct, addrDistinctEph);
+      fixDistinctOpenEph(pParse, WHERE_DISTINCT_ORDERED,
+                         regPrevTnct, addrDistinctEph);
     end;
 
     { OFFSET skip for the DISTINCT path — codeOffset (select.c:1299..1301).
@@ -38611,21 +38511,9 @@ begin
   {$ENDIF}
   sqlite3WhereEnd(pWInfo);
 
+  ExplainDistinct;
   if bSort <> 0 then
     generateSortTail;
-
-  { explainTempTable("DISTINCT") — select.c:8905..8907.  Emitted after
-    sqlite3WhereEnd so the EQP entry sits between OP_Next and OP_Halt,
-    matching the C oracle's bytecode order. }
-  if iTabTnct >= 0 then
-  begin
-    i := sqlite3VdbeCurrentAddr(v);
-    sqlite3VdbeAddOp4(v, OP_Explain, i, pParse^.addrExplain, 0,
-                      sqlite3MPrintf(pParse^.db,
-                                     'USE TEMP B-TREE FOR %s',
-                                     ['DISTINCT']),
-                      P4_DYNAMIC);
-  end;
 
   if pParse^.nErr <> 0 then Result := SQLITE_ERROR
   else Result := SQLITE_OK;

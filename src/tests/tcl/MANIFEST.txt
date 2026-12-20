@@ -253,7 +253,7 @@ tcl-feature	../sqlite3/test/enc.test
 tcl-feature	../sqlite3/test/enc2.test
 tcl-feature	../sqlite3/test/enc3.test
 tcl-feature	../sqlite3/test/enc4.test
-tcl-internal	../sqlite3/test/eqp.test
+tcl-feature	../sqlite3/test/eqp.test
 tcl-feature	../sqlite3/test/eqp2.test
 tcl-feature	../sqlite3/test/errmsg.test
 tcl-feature	../sqlite3/test/errofst1.test

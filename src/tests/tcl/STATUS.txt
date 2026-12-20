@@ -284,7 +284,7 @@ pas-strict	../sqlite3/test/enc.test	-
 pas-strict	../sqlite3/test/enc2.test	-
 pas-strict	../sqlite3/test/enc3.test	-
 pas-strict	../sqlite3/test/enc4.test	-
-pas-skip	../sqlite3/test/eqp.test	9.4.8.f.1
+pas-strict	../sqlite3/test/eqp.test	-
 pas-strict	../sqlite3/test/eqp2.test	-
 pas-strict	../sqlite3/test/errmsg.test	-
 pas-strict	../sqlite3/test/errofst1.test	-
