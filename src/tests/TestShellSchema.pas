@@ -41,13 +41,7 @@ end;
 
 const
   { Mixed schema: TABLE + INDEX + VIEW + TRIGGER.  Exercises .schema's
-    shell_add_schema VIEW/TRIGGER annotations and .indexes filtering by
-    table.  .tables and .indexes (no arg) deliberately get their own
-    single-result scripts below — upstream's MODE_Split column widening
-    differs from our hand-rolled column renderer on multi-result rows,
-    and `.indexes` (no arg) materializes the temp schema on upstream
-    only.  Both are pre-existing divergences (tracked separately) and
-    are not part of the 10.1c gate's intent. }
+    shell_add_schema VIEW/TRIGGER annotations and .indexes filtering. }
   SCRIPT_BasicSchema =
     'CREATE TABLE parent(id INTEGER PRIMARY KEY, name TEXT);'#10 +
     'CREATE TABLE child(id INTEGER PRIMARY KEY, p_id INTEGER REFERENCES parent);'#10 +
@@ -65,12 +59,51 @@ const
     'CREATE TABLE only(x);'#10 +
     '.databases'#10;
 
-  { .tables with a single result avoids the MODE_Split column-width
-    divergence on multi-result rows. }
   SCRIPT_TablesSingle =
     'CREATE TABLE only_one(x);'#10 +
     '.tables'#10 +
     '.tables only_one'#10;
+
+  { The demo explicitly pins titles.  A mode's default titles alone
+    should not carry over to .tables (shell.c.in:1653,11380). }
+  SCRIPT_TablesHeaders =
+    '.mode column'#10 +
+    '.headers on'#10 +
+    'CREATE TABLE t(x);'#10 +
+    '.tables'#10 +
+    'CREATE TABLE authors(x);'#10 +
+    'CREATE TABLE books(x);'#10 +
+    '.tables'#10 +
+    '.tables missing'#10 +
+    'SELECT 1 AS x, 2 AS y;'#10 +
+    '.headers off'#10 +
+    '.tables'#10;
+
+  { Match unqualified names in all schemas and render them together.
+    An explicitly empty LIKE pattern differs from no pattern. }
+  SCRIPT_TablesSchemas =
+    'CREATE TABLE a(x INTEGER PRIMARY KEY AUTOINCREMENT);'#10 +
+    'CREATE VIEW v AS SELECT x FROM a;'#10 +
+    'CREATE TEMP TABLE ab(x);'#10 +
+    'ATTACH '':memory:'' AS aux;'#10 +
+    'CREATE TABLE aux.abc(x);'#10 +
+    '.tables'#10 +
+    '.mode column'#10 +
+    '.tables a%'#10 +
+    '.tables '''''#10 +
+    '.mode list'#10 +
+    '.headers on'#10 +
+    '.tables a%'#10 +
+    'SELECT 1 AS x, 2 AS y;'#10;
+
+  { .indexes uses the same temporary split mode (shell.c.in:9956). }
+  SCRIPT_IndexesSplit =
+    'CREATE TABLE t(a,b);'#10 +
+    'CREATE INDEX i ON t(a);'#10 +
+    'CREATE INDEX longer ON t(b);'#10 +
+    '.indexes'#10 +
+    '.headers on'#10 +
+    '.indexes'#10;
 
   { .schema with a LIKE pattern. }
   SCRIPT_SchemaPattern =
@@ -146,6 +179,9 @@ begin
 
   DiffCase('basic schema',                SCRIPT_BasicSchema,   upstream);
   DiffCase('.tables single-result',       SCRIPT_TablesSingle,  upstream);
+  DiffCase('.tables headers',             SCRIPT_TablesHeaders, upstream);
+  DiffCase('.tables across schemas',      SCRIPT_TablesSchemas, upstream);
+  DiffCase('.indexes split mode',         SCRIPT_IndexesSplit,  upstream);
   DiffCase('.schema pattern',             SCRIPT_SchemaPattern, upstream);
   DiffCase('.schema --indent',            SCRIPT_SchemaIndent,  upstream);
   DiffCase('.schema --nosys',             SCRIPT_SchemaNoSys,   upstream);

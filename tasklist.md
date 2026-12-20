@@ -1071,7 +1071,7 @@ regressions without human triage.
   - [X] **9.4.divbug.91.008** `join3`
   - [X] **9.4.divbug.91.009** `mallocAll`
   - [X] **9.4.divbug.91.010** `memleak`
-  - [X] **9.4.divbug.91.011** Ported `ext/qrf/qrf.c` to `src/tests/tcl/PasQrf.pas` for `db format` (`qrf01`, fcc4d3c).
+  - [X] **9.4.divbug.91.011** Ported `ext/qrf/qrf.c` to `src/PasQrf.pas` for `db format` (`qrf01`, fcc4d3c).
   - [X] **9.4.divbug.91.012** `qrf02`–`qrf06` pass all 23 checks (fcc4d3c).
   - [X] **9.4.divbug.91.013** `savepoint2`
   - [X] **9.4.divbug.91.014** `tkt3992`
@@ -1141,9 +1141,10 @@ partial landings cannot silently no-op.
 
 ### 10.1c Schema introspection dot-commands
 
-- [~] **10.1c** Gate: `bin/TestShellSchema`. Multi-result `.tables` / `.indexes`-no-arg / temp-schema side-effects on `.databases` after `.indexes` are pre-existing port divergences and stay out of the gate.
+- [~] **10.1c** Gate: `bin/TestShellSchema`. Temp schema in `.databases` after `.indexes` remains outside the gate.
   - [X] **10.1c.1** `.schema`
   - [X] **10.1c.2** `.tables`
+  - [X] **10.1c.2.a** `.tables` and `.indexes` honor pinned headers and QRF split layout (shell.c.in:11380).
   - [X] **10.1c.3** `.indexes`
   - [X] **10.1c.4** `.databases`
   - [X] **10.1c.5** `.fullschema`

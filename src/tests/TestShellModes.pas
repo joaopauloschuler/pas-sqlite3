@@ -83,6 +83,19 @@ const
     '.headers on'#10 +
     'SELECT * FROM m;'#10;
 
+  { QRF splits one column only when titles are off. Its statement
+    reset must preserve errors for the shell (qrf.c:460, 2056). }
+  SCRIPT_Split =
+    '.mode split --sw 14'#10 +
+    'CREATE TABLE t(name TEXT NOT NULL);'#10 +
+    'INSERT INTO t VALUES(''books''),(''sales''),(''t'');'#10 +
+    'SELECT name FROM t;'#10 +
+    '.mode split --quote relaxed'#10 +
+    'SELECT x''4243'';'#10 +
+    '.headers on'#10 +
+    'SELECT name FROM t;'#10 +
+    'INSERT INTO t VALUES(NULL);'#10;
+
 var
   upstream: AnsiString;
 
@@ -97,6 +110,7 @@ begin
 
   DiffCase('all modes parity',  SCRIPT_AllModes,   upstream);
   DiffCase('mixed-type column', SCRIPT_MixedTypes, upstream);
+  DiffCase('split mode',        SCRIPT_Split,      upstream);
 
   WriteLn;
   WriteLn(Format('TestShellModes: %d PASS / %d FAIL',

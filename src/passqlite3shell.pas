@@ -121,6 +121,7 @@ uses
   passqlite3recover,
   passqlite3expert,
   passqlite3lineedit,
+  PasQrf,
   passqlite3main;
 
 { ----------------------------------------------------------------------
@@ -200,12 +201,6 @@ const
   MFLG_CRLF  = $02;
   MFLG_HDR   = $04;
 
-  { QRF tri-state — qrf.h:142..147 }
-  QRF_SW_Off = 1;
-  QRF_SW_On  = 2;
-  QRF_No     = 1;
-  QRF_Yes    = 2;
-
   { Default values for QRF limits — shell.c.in:622..633 }
   DFLT_CHAR_LIMIT   = 300;
   DFLT_LINE_LIMIT   = 5;
@@ -238,48 +233,6 @@ const
 
 type
 
-  { sqlite3_qrf_spec — port of ext/qrf/qrf.h:27..61.  We carry the layout
-    so that future 10.1.8/9 renderers can populate it without re-deriving
-    field positions; the QRF rendering core itself is not yet ported. }
-  TQrfRenderProc = function(p: Pointer; v: Pointer): PAnsiChar; cdecl;
-  TQrfWriteProc  = function(p: Pointer; z: PAnsiChar; n: i64): i32; cdecl;
-
-  Tsqlite3_qrf_spec = record
-    iVersion:     u8;
-    eStyle:       u8;
-    eEsc:         u8;
-    eText:        u8;
-    eTitle:       u8;
-    eBlob:        u8;
-    bTitles:      u8;
-    bWordWrap:    u8;
-    bTextJsonb:   u8;
-    eDfltAlign:   u8;
-    eTitleAlign:  u8;
-    bSplitColumn: u8;
-    bBorder:      u8;
-    nWrap:        SmallInt;
-    nScreenWidth: SmallInt;
-    nLineLimit:   SmallInt;
-    nTitleLimit:  SmallInt;
-    nMultiInsert: u32;
-    nCharLimit:   i32;
-    nWidth:       i32;
-    nAlign:       i32;
-    aWidth:       PSmallInt;
-    aAlign:       PByte;
-    zColumnSep:   PAnsiChar;
-    zRowSep:      PAnsiChar;
-    zTableName:   PAnsiChar;
-    zNull:        PAnsiChar;
-    xRender:      TQrfRenderProc;
-    xWrite:       TQrfWriteProc;
-    pRenderArg:   Pointer;
-    pWriteArg:    Pointer;
-    pzOutput:     PPAnsiChar;
-  end;
-  PQrfSpec = ^Tsqlite3_qrf_spec;
-
   { Mode — shell.c.in:342..351 }
   TShellMode = record
     autoExplain:       u8;
@@ -289,7 +242,7 @@ type
     bAutoScreenWidth:  u8;
     mFlags:            u8;
     eMode:             u8;
-    spec:              Tsqlite3_qrf_spec;
+    spec:              TQrfSpec;
   end;
   PShellMode = ^TShellMode;
 
@@ -2046,10 +1999,10 @@ begin
   else
     pM^.spec.bBorder := 2;
   if (pI^.mFlg and $02) <> 0 then begin
-    pM^.spec.bSplitColumn := 1;
+    pM^.spec.bSplitColumn := QRF_Yes;
     pM^.bAutoScreenWidth  := 1;
   end else
-    pM^.spec.bSplitColumn := 0;
+    pM^.spec.bSplitColumn := QRF_No;
 end;
 
 procedure modeChange(p: PShellState; eMode: u8);
@@ -3411,13 +3364,11 @@ var
   ln: i32;
   nRowBuf: i32;
   rcStep: i32;
-  isBox, isTable, isCol, isMd, isPsql: Boolean;
+  isBox, isTable, isMd, isPsql: Boolean;
   borderOff: Boolean;
   anyMultiLine: Boolean;
   wordWrap: Boolean;
-  scrW, nRowsFlow, nKCols, kk, jj, idx: i32;
-  flowW: array of i32;
-  flowTot: i32;
+  lengthLimit: i32;
   outAcc: AnsiString;
   glyphTL, glyphTR, glyphBL, glyphBR: AnsiString;
   glyphHB, glyphVB, glyphCx, glyphTU, glyphTD, glyphTL2, glyphTR2: AnsiString;
@@ -3432,8 +3383,6 @@ begin
   isBox   := (rs.p^.mode.eMode = MODE_Box) or (rs.p^.mode.eMode = MODE_QBox);
   isTable := rs.p^.mode.eMode = MODE_Table;
   isPsql  := rs.p^.mode.eMode = MODE_Psql;
-  isCol   := (rs.p^.mode.eMode = MODE_Column)
-             or (rs.p^.mode.eMode = MODE_Split);
   isMd    := rs.p^.mode.eMode = MODE_Markdown;
   borderOff := rs.p^.mode.spec.bBorder = 1;   { QRF_No }
   { bWordWrap: QRF_Auto resolves to Yes (qrf.c:2859..2861). }
@@ -3532,55 +3481,6 @@ begin
         w := utf8DispWidth(headers[c]);
         if w > widths[c] then widths[c] := w;
       end;
-    end;
-  end;
-
-  { MODE_Split single-column flow layout (qrf.c split style): when a
-    screen width is known, flow the values of a one-column result set
-    top-to-bottom into as many side-by-side columns as fit. }
-  if (rs.p^.mode.eMode = MODE_Split) and (nCol = 1) then begin
-    scrW := rs.p^.mode.spec.nScreenWidth;
-    if (scrW <= 0) and (rs.p^.mode.bAutoScreenWidth <> 0)
-       and (stdout_tty_width > 0) then
-      scrW := stdout_tty_width;
-    if (scrW > 0) and (nRowBuf > 1) then begin
-      nRowsFlow := 0;
-      for kk := 1 to nRowBuf do begin
-        nKCols := (nRowBuf + kk - 1) div kk;
-        SetLength(flowW, nKCols);
-        flowTot := 2 * (nKCols - 1);
-        for jj := 0 to nKCols - 1 do begin
-          flowW[jj] := 0;
-          for idx := jj * kk to (jj + 1) * kk - 1 do
-            if idx < nRowBuf then begin
-              w := utf8DispWidth(matrix[idx, 0]);
-              if w > flowW[jj] then flowW[jj] := w;
-            end;
-          Inc(flowTot, flowW[jj]);
-        end;
-        if flowTot <= scrW then begin
-          nRowsFlow := kk;
-          Break;
-        end;
-      end;
-      if nRowsFlow = 0 then nRowsFlow := nRowBuf;
-      nKCols := (nRowBuf + nRowsFlow - 1) div nRowsFlow;
-      for jj := 0 to nRowsFlow - 1 do begin
-        sb := '';
-        for kk := 0 to nKCols - 1 do begin
-          idx := kk * nRowsFlow + jj;
-          if idx >= nRowBuf then Break;
-          if kk > 0 then sb := sb + '  ';
-          sb := sb + matrix[idx, 0];
-          w := flowW[kk] - utf8DispWidth(matrix[idx, 0]);
-          if w > 0 then sb := sb + StringOfChar(' ', w);
-        end;
-        while (Length(sb) > 0) and (sb[Length(sb)] = ' ') do
-          SetLength(sb, Length(sb) - 1);
-        WriteLn(sb);
-      end;
-      rs.rowsEmitted := nRowBuf;
-      Exit;
     end;
   end;
 
@@ -3784,7 +3684,7 @@ begin
       if (isBox or isTable or isMd) and not borderOff then
         outAcc := outAcc + sb + glyphVB + #10
       else begin
-        { MODE_Column / MODE_Split / MODE_Psql — qrfRTrim trims trailing
+        { MODE_Column / MODE_Psql — qrfRTrim trims trailing
           whitespace on every data row (qrf.c:1247 + 2247). }
         while (Length(sb) > 0) and (sb[Length(sb)] = ' ') do
           SetLength(sb, Length(sb) - 1);
@@ -3794,14 +3694,13 @@ begin
   end;
 
   if (isBox or isTable) and not borderOff then outAcc := outAcc + footSep + #10;
-  if isCol and (isMd or isPsql) then ; { keep hints used }
 
   { The C qrf renderer accumulates the whole rendered table in an
     sqlite3_str bound to the database LENGTH limit; exceeding it aborts
     with SQLITE_TOOBIG ("string or blob too big") and emits nothing. }
   if rs.p^.db <> nil then begin
-    flowTot := sqlite3_limit(rs.p^.db, 0 {SQLITE_LIMIT_LENGTH}, -1);
-    if (flowTot > 0) and (Length(outAcc) > flowTot) then begin
+    lengthLimit := sqlite3_limit(rs.p^.db, 0 {SQLITE_LIMIT_LENGTH}, -1);
+    if (lengthLimit > 0) and (Length(outAcc) > lengthLimit) then begin
       shellEPutZ(shellErrorLocation(rs.p) + ' string or blob too big'#10);
       Exit;
     end;
@@ -3811,7 +3710,51 @@ begin
   rs.rowsEmitted := nRowBuf;
 end;
 
-function stepAndRender(p: PShellState; pStmt: PVdbe): i32;
+{ shell.c.in:2160..2193 — -screenwidth overrides the first terminal
+  found, and a batch run with no terminal uses 80 columns. }
+function shellScreenWidth: i32;
+var
+  ws: TWinSize;
+begin
+  if stdout_tty_width > 0 then Exit(stdout_tty_width);
+  if (fpIOCtl(StdInputHandle, TIOCGWINSZ, @ws) >= 0)
+     or (fpIOCtl(StdOutputHandle, TIOCGWINSZ, @ws) >= 0)
+     or (fpIOCtl(StdErrorHandle, TIOCGWINSZ, @ws) >= 0) then
+    Exit(ws.ws_col);
+  Result := 80;
+end;
+
+{ shell_exec (shell.c.in:3244..3265, 3334..3349) formats with a local
+  copy of the active spec. PasQrf returns the text through pzOutput. }
+function renderQrf(p: PShellState; pStmt: PVdbe; eStyle: u8;
+                   pzErr: PPAnsiChar): i32;
+var
+  spec: TQrfSpec;
+  zOutput: PAnsiChar;
+begin
+  spec := p^.mode.spec;
+  spec.eStyle := eStyle;
+  if p^.mode.bAutoScreenWidth <> 0 then
+    spec.nScreenWidth := shellScreenWidth;
+  if spec.eBlob = QRF_BLOB_Auto then
+    case spec.eText of
+      QRF_TEXT_Relaxed, QRF_TEXT_Sql: spec.eBlob := QRF_BLOB_Sql;
+      QRF_TEXT_Json: spec.eBlob := QRF_BLOB_Json;
+    else
+      spec.eBlob := QRF_BLOB_Text;
+    end;
+  zOutput := nil;
+  spec.pzOutput := @zOutput;
+  Result := sqlite3_format_query_result(pStmt, @spec, pzErr);
+  if zOutput <> nil then begin
+    shellSPutZ(AnsiString(zOutput));
+    sqlite3_free(zOutput);
+  end;
+  if Result = SQLITE_OK then Result := SQLITE_DONE;
+end;
+
+function stepAndRender(p: PShellState; pStmt: PVdbe;
+                       pzErr: PPAnsiChar = nil): i32;
 { Step the prepared statement to completion, dispatching SQLITE_ROW
   through the per-mode renderer.  Returns the final step rc (DONE / err). }
 var
@@ -3820,6 +3763,9 @@ var
   rc: i32;
   isColumnar: Boolean;
 begin
+  if p^.mode.eMode = MODE_Split then
+    Exit(renderQrf(p, pStmt, aModeInfo[MODE_Split].eStyle, pzErr));
+
   renderInit(rs, p, pStmt);
   rs.lastStepRc := SQLITE_DONE;
   isColumnar := (p^.mode.eMode = MODE_Column)
@@ -3827,7 +3773,6 @@ begin
              or (p^.mode.eMode = MODE_Box)
              or (p^.mode.eMode = MODE_QBox)
              or (p^.mode.eMode = MODE_Psql)
-             or (p^.mode.eMode = MODE_Split)
              or (p^.mode.eMode = MODE_Markdown);
 
   if isColumnar then begin
@@ -4047,7 +3992,7 @@ var
   zCtx: AnsiString;
 var
   rcExp, rcExp2: i32;
-  zExpErr: PAnsiChar;
+  zExpErr, zErrMsg: PAnsiChar;
 begin
   Result := 0;
   if p^.db = nil then openDb(p, 0);
@@ -4099,26 +4044,21 @@ begin
     end;
     p^.pStmt := pStmt;
     bindPreparedStmt(p, pStmt);
+    zErrMsg := nil;
     shellBeginTimer(p);
-    stepAndRender(p, pStmt);
+    stepAndRender(p, pStmt, @zErrMsg);
     shellEndTimer(p);
     if p^.statsOn <> 0 then displayStats(p, 0);
     if p^.mode.scanstatsOn <> 0 then displayScanstats(p, pStmt);
     p^.pStmt := nil;
     rc := sqlite3_finalize(pStmt);
-    if (rc <> SQLITE_OK) and (rc <> SQLITE_DONE) then begin
-      { Mirror shell.c.in:12330..12333: when shell_exec's per-row
-        QRF formatter returns an error to *pzErrMsg without a
-        "stepping, " or "in prepare, " prefix, runOneSqlLine falls
-        through to the else branch with zErrorType="Error" and no
-        trailing "(rc)" suffix.  In the Pascal port we never compose
-        a "stepping, " prefix (stepAndRender writes rows directly),
-        so every step-time error lands here.  zSql is not appended
-        as caret context — upstream passes zSql=NULL for stepping
-        errors. }
-      shellEPutZ(Format('%s %s'#10,
-        [string(shellErrPrefix('Error', zSrc, lineno)),
-         AnsiString(sqlite3_errmsg(p^.db))]));
+    if (zErrMsg <> nil) or ((rc <> SQLITE_OK) and (rc <> SQLITE_DONE)) then begin
+      { shell.c.in:12320..12339 — QRF resets the statement before
+        finalize. Use its saved error when available. }
+      if zErrMsg <> nil then zCtx := AnsiString(zErrMsg)
+      else zCtx := AnsiString(sqlite3_errmsg(p^.db));
+      shellEPutZ(shellErrPrefix('Error', zSrc, lineno) + ' ' + zCtx + #10);
+      sqlite3_free(zErrMsg);
       Inc(Result);
     end;
     if (pzTail = nil) or (pzTail = pCursor) then Break;
@@ -4381,28 +4321,6 @@ begin
   if (zl = 'on') or (zl = 'yes') or (zl = 'true') or (zl = '1') then Result := 1
   else if (zl = 'off') or (zl = 'no') or (zl = 'false') or (zl = '0') then Result := 0
   else Result := defaultVal;
-end;
-
-procedure runStatementVerbose(p: PShellState; const zSql: AnsiString);
-{ Helper for the schema-introspection dot-commands.  Open the database
-  if needed, prepare/step zSql under the active mode, and report any
-  prepare/step error to stderr. }
-var
-  pStmt: PVdbe;
-  pzTail: PAnsiChar;
-  rc: i32;
-begin
-  if p^.db = nil then openDb(p, 0);
-  pStmt := nil;
-  pzTail := nil;
-  rc := sqlite3_prepare_v2(p^.db, PAnsiChar(zSql), -1, @pStmt, @pzTail);
-  if (rc <> SQLITE_OK) or (pStmt = nil) then begin
-    shellEPutZ(Format('Error: %s'#10, [AnsiString(sqlite3_errmsg(p^.db))]));
-    if pStmt <> nil then sqlite3_finalize(pStmt);
-    Exit;
-  end;
-  stepAndRender(p, pStmt);
-  sqlite3_finalize(pStmt);
 end;
 
 { ----------------------------------------------------------------------
@@ -5791,42 +5709,48 @@ begin
     p^.shellFlgs := p^.shellFlgs and not SHFLG_CountChanges;
 end;
 
-procedure cmdTables(p: PShellState; const args: array of AnsiString;
-                    nArg: SizeInt);
-{ Mirror upstream `.tables` (shell.c.in:11341..11386).  Walk the
-  sqlite3_database_list and union one SELECT per attached database, then
-  collect every name with an in-memory list and emit it in the upstream
-  3-column auto-formatted block (shell.c.in's MODE_Split rendering of
-  the result).  Names are quoted "<db>.<name>" for non-main databases. }
-const
-  kInitCap = 16;
+{ .indexes and .tables call shell_exec with a single generated query,
+  a temporary mode and no error buffer (shell.c.in:9956,11380). }
+procedure runSplitStatement(p: PShellState; const sql: AnsiString);
 var
-  zPattern: AnsiString;
   pStmt: PVdbe;
-  pzTail: PAnsiChar;
+begin
+  if p^.db = nil then Exit;
+  modePushSh(p);
+  modeChange(p, MODE_Split);
+  pStmt := nil;
+  if (sqlite3_prepare_v2(p^.db, PAnsiChar(sql), -1, @pStmt, nil) = SQLITE_OK)
+     and (pStmt <> nil) then begin
+    p^.pStmt := pStmt;
+    stepAndRender(p, pStmt);
+    if p^.statsOn <> 0 then displayStats(p, 0);
+    if p^.mode.scanstatsOn <> 0 then displayScanstats(p, pStmt);
+    p^.pStmt := nil;
+  end;
+  sqlite3_finalize(pStmt);
+  modePopSh(p);
+end;
+
+function cmdTables(p: PShellState; const args: array of AnsiString;
+                   nArg: SizeInt): i32;
+{ shell.c.in:11341..11385 — query each database and let MODE_Split
+  format the ordered names with the current explicit header setting. }
+var
+  pStmt: PVdbe;
   rc: i32;
   zDbName: PAnsiChar;
   sql: AnsiString;
-  names: array of AnsiString;
-  nNames, capNames: SizeInt;
-  zText: PAnsiChar;
-  i, j, nRow, nCol, colW, idx, padLen: SizeInt;
-  maxLen: SizeInt;
-  line: AnsiString;
 begin
-  zPattern := '';
-  if nArg >= 1 then zPattern := args[0];
+  Result := 0;
   openDb(p, 0);
-  if p^.db = nil then Exit;
+  if p^.db = nil then Exit(1);
 
   pStmt := nil;
-  rc := sqlite3_prepare_v2(p^.db,
-          'SELECT seq, name, file FROM pragma_database_list ORDER BY seq',
-          -1, @pStmt, @pzTail);
-  if (rc <> SQLITE_OK) or (pStmt = nil) then begin
-    if pStmt <> nil then sqlite3_finalize(pStmt);
-    shellEPutZ(AnsiString(sqlite3_errmsg(p^.db)) + sLineBreak);
-    Exit;
+  rc := sqlite3_prepare_v2(p^.db, 'PRAGMA database_list', -1, @pStmt, nil);
+  if rc <> SQLITE_OK then begin
+    sqlite3_finalize(pStmt);
+    shellEPutZ('Error: ' + AnsiString(sqlite3_errmsg(p^.db)) + #10);
+    Exit(1);
   end;
 
   sql := '';
@@ -5845,67 +5769,18 @@ begin
                                      [rfReplaceAll]) + '".sqlite_schema'
                + ' WHERE type IN (''table'',''view'')'
                + ' AND name NOT LIKE ''sqlite__%'' ESCAPE ''_''';
-    if zPattern <> '' then
+    if nArg > 0 then
       sql := sql + ' AND name LIKE '''
-                 + StringReplace(zPattern, '''', '''''', [rfReplaceAll])
+                 + StringReplace(args[0], '''', '''''', [rfReplaceAll])
                  + '''';
   end;
-  sqlite3_finalize(pStmt);
-  if Length(sql) = 0 then Exit;
+  rc := sqlite3_finalize(pStmt);
+  if rc <> SQLITE_OK then begin
+    shellEPutZ('Error: ' + AnsiString(sqlite3_errmsg(p^.db)) + #10);
+    Exit(1);
+  end;
   sql := sql + ' ORDER BY 1';
-
-  pStmt := nil;
-  rc := sqlite3_prepare_v2(p^.db, PAnsiChar(sql), -1, @pStmt, @pzTail);
-  if (rc <> SQLITE_OK) or (pStmt = nil) then begin
-    if pStmt <> nil then sqlite3_finalize(pStmt);
-    shellEPutZ(AnsiString(sqlite3_errmsg(p^.db)) + sLineBreak);
-    Exit;
-  end;
-  nNames   := 0;
-  capNames := kInitCap;
-  SetLength(names, capNames);
-  rc := sqlite3_step(pStmt);
-  while rc = SQLITE_ROW do begin
-    zText := PAnsiChar(sqlite3_column_text(pStmt, 0));
-    if zText = nil then Continue;
-    if nNames >= capNames then begin
-      capNames := capNames * 2;
-      SetLength(names, capNames);
-    end;
-    names[nNames] := AnsiString(zText);
-    Inc(nNames);
-    rc := sqlite3_step(pStmt);
-  end;
-  sqlite3_finalize(pStmt);
-
-  if nNames = 0 then Exit;
-  { Layout: column-major, max name width as cell width, 2-space gap after
-    each cell; mirrors shell.c.in:11342..11386 plus the print loop just
-    after that range. }
-  maxLen := 0;
-  for i := 0 to nNames - 1 do
-    if Length(names[i]) > maxLen then maxLen := Length(names[i]);
-  colW := maxLen + 2;
-  if colW < 4 then colW := 4;
-  nCol := 80 div colW;
-  if nCol < 1 then nCol := 1;
-  nRow := (nNames + nCol - 1) div nCol;
-  idx := 0;
-  for i := 0 to nRow - 1 do begin
-    line := '';
-    j := i;
-    while j < nNames do begin
-      if j > i then line := line + '  ';
-      padLen := maxLen - Length(names[j]);
-      if (j + nRow < nNames) and (padLen > 0) then
-        line := line + names[j] + StringOfChar(' ', padLen)
-      else
-        line := line + names[j];
-      Inc(j, nRow);
-    end;
-    WriteLn(line);
-    Inc(idx);
-  end;
+  runSplitStatement(p, sql);
 end;
 
 function cmdIndexes(p: PShellState; const args: array of AnsiString; nArg: SizeInt): i32;
@@ -5973,12 +5848,8 @@ begin
   sql := sql + 'ORDER BY 1';
   if debugFlag <> 0 then
     shellSPutZ(sql + ';'#10)
-  else begin
-    modePushSh(p);
-    modeChange(p, MODE_Split);
-    runStatementVerbose(p, sql);
-    modePopSh(p);
-  end;
+  else
+    runSplitStatement(p, sql);
 end;
 
 procedure cmdDatabases(p: PShellState);
@@ -12792,7 +12663,7 @@ begin
     Result := cmdStats(p, args, nArg); Exit;
   end;
   if (c1 = 't') and (nL > 1) and pmatch(zCmd, 'tables') then begin
-    cmdTables(p, args, nArg); Exit;
+    Result := cmdTables(p, args, nArg); Exit;
   end;
   if zCmd = 'testcase' then begin
     Result := cmdTestcase(p, args, nArg); Exit;
