@@ -1028,6 +1028,63 @@ proc crashsql {args} {
   lappend r $msg
 }
 
+# tester.tcl:1844..1886 — crash on the Nth xWrite, in a fresh interpreter.
+proc crash_on_write {args} {
+  set nArg [llength $args]
+  if {$nArg<2 || $nArg%2} {
+    error "bad args: $args"
+  }
+  set zSql [lindex $args end]
+  set nDelay [lindex $args end-1]
+
+  # Upstream accepts -devchar but writecrash uses the real device flags.
+  for {set ii 0} {$ii < $nArg-2} {incr ii 2} {
+    set opt [lindex $args $ii]
+    if {$opt ne "-devchar"} { error "unrecognized option: $opt" }
+  }
+
+  set f [open crash.tcl w]
+  # A bare tclsh needs the same SQLite package as the parent, including
+  # an explicitly loaded --build profile. Honour crashsql's override.
+  if {[info exists ::env(PAS_TCL_PKG_DIR)]} {
+    puts $f [list lappend ::auto_path $::env(PAS_TCL_PKG_DIR)]
+  } else {
+    foreach pkg [info loaded {}] {
+      lassign $pkg path name
+      if {$name eq "Sqlite3" && $path ne ""} {
+        puts $f [list load $path $name]
+        break
+      }
+    }
+  }
+  puts $f {package require sqlite3}
+  puts $f [list sqlite3_crash_on_write $nDelay]
+  puts $f [list sqlite3_test_control_pending_byte $::sqlite_pending_byte]
+  puts $f {sqlite3 db test.db -vfs writecrash}
+  puts $f [list db eval $zSql]
+  puts $f {set {} {}}
+  close $f
+
+  set r [catch {
+    exec [info nameofexecutable] crash.tcl >@stdout
+  } msg opts]
+  if {$r} {
+    # writecrash.test:48 retries every "child killed:*". Only the tagged
+    # Halt(134) from writecrashWrite corresponds to the C VFS's abort().
+    set ec [dict get $opts -errorcode]
+    if {[lindex $ec 0] eq "CHILDSTATUS" && [lindex $ec 2] eq "134"
+        && $msg eq "writecrash: simulated crash in xWrite"} {
+      set msg "child killed: simulated crash in xWrite"
+    } elseif {$::tcl_platform(platform) eq "windows"
+              && $msg eq "child killed: unknown signal"} {
+      set msg "child process exited abnormally"
+    } elseif {[string match {child killed:*} $msg]} {
+      set msg "unexpected $msg"
+    }
+  }
+  lappend r $msg
+}
+
 # Initialise the global pending-byte that tester.tcl normally sets from
 # C-side test_config.  Upstream tester.tcl:102 calls
 #   sqlite3_test_control_pending_byte 0x0010000

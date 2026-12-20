@@ -44,6 +44,11 @@ FPC_CMD=(fpc
 echo "+ ${FPC_CMD[*]}"
 "${FPC_CMD[@]}"
 
+# tester_min.tcl resets test.db and the writecrash child uses crash.tcl.
+test_dir="$(mktemp -d)"
+trap 'rm -rf "$test_dir"' EXIT
+cd "$test_dir"
+
 echo "+ $BIN_DIR/TestTclTesterMin"
 "$BIN_DIR/TestTclTesterMin"
 rc=$?
@@ -76,4 +81,7 @@ if ! echo "$SUB_OUT" | grep -q '0 errors out of 1 tests'; then
   exit 3
 fi
 echo "PASS: sub-tclsh finish_test rc=0 with expected summary"
+
+echo "+ tclsh test_crash_on_write.tcl"
+tclsh "$TCL_DIR/test_crash_on_write.tcl"
 exit 0

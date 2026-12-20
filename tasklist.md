@@ -580,9 +580,7 @@ regressions without human triage.
   - [X] **9.4.7.a** Compile-flag introspection finishing
   - [X] **9.4.7.b** Memdebug build profile
   - [X] **9.4.7.c** I/O-error injection
-  - [~] **9.4.7.c.old** The devsym and writecrash VFS wrappers are registered.
-    Verify `Halt(134)` against C's `abort()` (test_devsym.c:376) and the
-    `child killed:*` check in writecrash.test:48 once 9.4.8.f.6 provides the Tcl wrapper.
+  - [X] **9.4.7.c.old** `crash_on_write` recognizes only devsym's tagged `Halt(134)` (test_devsym.c:376).
   - [~] **9.4.7.d** Crash-test harness — faithful port of `test6.c`
     landed as `src/tests/tcl/testmodules/TestModuleCrash.pas` (Agent
     6, 2026-05-16).  The "crash" VFS wraps the system default unix
@@ -696,9 +694,8 @@ regressions without human triage.
         - [ ] With `factor-constants 1` the Tcl command disables other optimizations (test1.c:8338–8356). Pascal still emits ReleaseReg for `SELECT n+42 FROM q` on `q(n)` (vdbeaux.c:1508). The trigger program in triggerC-14 also differs in coroutine addresses with either setting. Both engines insert (1,2,3).
     - [ ] **9.4.8.f.5** sweep shard 5/5 — rows 185–229. `windowpushd.test` passes 35/35 and joins `window1.test` (see **9.4.divbug.97.a**) in tcl-feature and pas-strict.
     - [ ] **9.4.8.f.6** Recheck both deferred `tcl-feature` files before promotion.
-      - `writecrash.test` needs the Tcl `crash_on_write` wrapper (tester.tcl:1844)
-        around the existing `sqlite3_crash_on_write`. Both runs timed out at 600 s.
-        Pascal repeated the missing-command error and C reached iteration 276.
+      - `writecrash.test` passed 988 checks in 11 s with `crash_on_write` (tester.tcl:1844–1886).
+        Review for `pas-strict` against the C timeout at iteration 276 after 600 s.
       - Review `securedel2.test` for `pas-strict` with its existing 900 s budget.
         Both fixtures passed 12 checks under the 600 s limit (Pascal 50 s).
   - [ ] **9.4.8.g** PORTED-but-UNTESTED features. The historical `tcl-failed-tests.md` includes 91 pas-strict files with zero reported subtests, now counted as SKIP. Some exit before their first `do_test` because `tester_min.tcl` mirrors an oracle without the matching `ENABLE_*` option. Build oracle and port variants with the option, enable the capability, sweep the gated tests and review their STATUS.txt rows. Engine gaps where the current oracle already has the feature are tracked under **6.41**.

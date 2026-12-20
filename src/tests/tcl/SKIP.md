@@ -170,9 +170,9 @@ The 2026-06-09 sweep promoted `select4.test` and `printf.test` to
 `pas-strict`. The two remaining `pas-skip` feature files were rerun
 on 2026-12-19 with a 600 s limit per file.
 
-- **../sqlite3/test/writecrash.test** — both fixtures timed out. Pascal
-  repeatedly failed to find the Tcl wrapper `crash_on_write`. C reached
-  iteration 276. RECHECK **9.4.8.f.6** after adding the wrapper.
+- **../sqlite3/test/writecrash.test** — C reached iteration 276 before
+  timing out. With the new `crash_on_write` wrapper, Pascal passed 988
+  checks in 11 s on 2026-12-20. RECHECK **9.4.8.f.6** for promotion.
 - **../sqlite3/test/securedel2.test** — both fixtures passed 12 checks
   (Pascal 50 s, C 68 s). RECHECK **9.4.8.f.6** for promotion to
   `pas-strict` under the existing 900 s driver budget.

@@ -8555,7 +8555,13 @@ function writecrashWrite(pFile: Psqlite3_file; zBuf: Pointer; iAmt: cint; iOfst:
 begin
   if devsym_g.nWriteCrash > 0 then begin
     Dec(devsym_g.nWriteCrash);
-    if devsym_g.nWriteCrash = 0 then Halt(134);  { C calls abort() }
+    if devsym_g.nWriteCrash = 0 then begin
+      { test_devsym.c:376 calls abort(). Identify this deliberate exit for
+        crash_on_write without generating a core or hiding other failures. }
+      WriteLn(StdErr, 'writecrash: simulated crash in xWrite');
+      Flush(StdErr);
+      Halt(134);
+    end;
   end;
   Result := sqlite3OsWrite(Pdevsym_file(pFile)^.pReal, zBuf, iAmt, iOfst);
 end;
