@@ -649,6 +649,9 @@ regressions without human triage.
         - [ ] **9.4.8.f.1.k.1** `SELECT DISTINCT 1` retains `SCAN CONSTANT ROW`. C removes it (select.c:1028–1030).
         - [ ] **9.4.8.f.1.k.2** Aggregate plans can omit virtual table scans (wherecode.c:145–209).
           `SELECT DISTINCT count(*) FROM json_each('[1,2,2]')` omits `SCAN json_each VIRTUAL TABLE INDEX 1:`.
+        - [X] **9.4.8.f.1.k.3** Match aggregate LIMIT jumps and window DISTINCT flags (select.c:984,8898).
+        - [ ] **9.4.8.f.1.k.4** Merge adjacent GROUP BY result copies (expr.c:5992–6004).
+          On `q(a,b)`, `SELECT DISTINCT a,b FROM q GROUP BY a,b` emits two Copy instructions before Found. C emits one.
     - [ ] **9.4.8.f.2** sweep shard 2/5 — rows 47–92
       - [X] **9.4.8.f.2.a** `group_concat` and `string_agg` handle empty sliding frames (`func` 24.8–14, func.c:2177).
       - [X] **9.4.8.f.2.b** VDBE halt frees cursors, registers, trigger frames and auxdata (`func` 12, vdbeaux.c:2796).

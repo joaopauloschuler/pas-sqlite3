@@ -36538,6 +36538,7 @@ begin
                         rDistTmp);
       sqlite3VdbeAddOp4Int(v, OP_IdxInsert, iTabTnct, rDistTmp,
                            pDest^.iSdst, nResultCol);
+      sqlite3VdbeChangeP5(v, OPFLAG_USESEEKRESULT);
       sqlite3ReleaseTempReg(pParse, rDistTmp);
       if bSort = 0 then
         codeOffset(v, p^.iOffset, iContW);
@@ -37241,25 +37242,20 @@ begin
         is needed for the single output row. }
       if pParse^.nErr = 0 then
       begin
-        { 10.1.bug.52 — HAVING gate.  Mirror select.c:8897:
-          sqlite3ExprIfFalse(pParse, pHaving, addrEnd, JUMPIFNULL).
-          Evaluates HAVING against the now-finalized accumulator
-          registers; jumps past the result-row emission when false
-          or NULL. }
-        addrSkip := 0;
+        { select.c:8897..8915. HAVING and selectInnerLoop jump to
+          addrEnd before the DISTINCT explanation. LIMIT 0 jumps to
+          the separate query end after it. }
+        addrEnd := sqlite3VdbeMakeLabel(pParse);
         if p^.pHaving <> nil then
-        begin
-          addrSkip := sqlite3VdbeMakeLabel(pParse);
-          sqlite3ExprIfFalse(pParse, p^.pHaving, addrSkip,
+          sqlite3ExprIfFalse(pParse, p^.pHaving, addrEnd,
                              SQLITE_JUMPIFNULL);
-        end;
 
         { OFFSET gate — selectInnerLoop codeOffset (select.c:1172, reached
           via the selectInnerLoop call at select.c:8898 with pSort=0 and
           pDistinct=0).  When p^.iOffset is set, decrement it and skip the
           row emission, so e.g. `LIMIT 1,100` consumes the single aggregate
           row and outputs nothing (minmax2-6.4). }
-        codeOffset(v, p^.iOffset, addrLimitEnd);
+        codeOffset(v, p^.iOffset, addrEnd);
 
         { Render the result row — sqlite3ExprCodeTarget routes
           TK_AGG_FUNCTION through the AggInfoFuncReg arm (added above)
@@ -37362,7 +37358,7 @@ begin
           r1 := sqlite3GetTempReg(pParse);
           if pDest^.eDest = SRT_Upfrom then
           begin
-            sqlite3VdbeAddOp2(v, OP_IsNull, pDest^.iSdst, addrLimitEnd);
+            sqlite3VdbeAddOp2(v, OP_IsNull, pDest^.iSdst, addrEnd);
             if pDest^.iSDParm2 < 0 then
             begin
               sqlite3VdbeAddOp3(v, OP_MakeRecord, pDest^.iSdst + 1,
@@ -37434,9 +37430,8 @@ begin
           Emitted unconditionally (only when p^.iLimit is set) to match C
           and keep the bytecode shape faithful. }
         if p^.iLimit <> 0 then
-          sqlite3VdbeAddOp2(v, OP_DecrJumpZero, p^.iLimit, addrLimitEnd);
-        if addrSkip <> 0 then
-          sqlite3VdbeResolveLabel(v, addrSkip);
+          sqlite3VdbeAddOp2(v, OP_DecrJumpZero, p^.iLimit, addrEnd);
+        sqlite3VdbeResolveLabel(v, addrEnd);
         { select.c:8898..8907. The single output row needs no dedup
           check, but the SELECT still opened its DISTINCT index. }
         ExplainDistinct;
