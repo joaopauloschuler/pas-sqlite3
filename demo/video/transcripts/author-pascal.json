@@ -1,0 +1,8 @@
+[
+  {
+    "command": "SELECT a.name, sum(s.qty * b.usd) AS revenue\nFROM sales s\nJOIN books b ON b.id = s.book\nJOIN authors a ON a.id = b.author\nGROUP BY a.id ORDER BY revenue DESC, a.id;",
+    "stdout": "  name    revenue\n--------  -------\nIvo Sol        78\nEva Vale       72\n",
+    "stderr": "",
+    "exit_code": 0
+  }
+]

@@ -1,0 +1,238 @@
+title: "SQLite in C and Free Pascal | The Night Shelf"
+output: sqlite-side-by-side
+language: en
+format: {width: 1920, height: 1080, fps: 12}
+preview: {width: 768, height: 432, fps: 5}
+theme:
+  background: "#09121F"
+  colors:
+    primary: "#63E0C1"
+    secondary: "#FFC382"
+    highlight: "#FFC382"
+    text: "#F1F4F7"
+    dim: "#B7C7DA"
+    surface: "#101F31"
+    accent: "#FF8D79"
+  fonts: {heading: serif}
+  sizes: {title: 54, heading: 36, body: 28, caption: 21}
+narration: {pad: 0.65, words_per_second: 2.55}
+voice: {provider: kokoro, voice: af_heart, lang: a, device: cpu, speed: 1.0}
+voices: {measured: {speed: 0.92}}
+pronunciation:
+  SQLite: "ess cue light"
+  JSON: "Jason"
+  Ivo: "Eevo"
+music: {source: pulse, volume: -5, fade_in: 1.0, fade_out: 3.2}
+overlays:
+  - {type: progress_bar, position: bottom, color: primary, thickness: 0.006}
+# Paired code listings share the screen. Keep up to 52 columns in each pane.
+lint:
+  rules:
+    min_font: {min_size: 0.015, error_size: 0.013}
+    max_words: {max_words: 164}
+scenes:
+  - id: intro
+    type: title
+    chapter: "Two SQLite shells"
+    params:
+      icon: book-open
+      kicker: "THE NIGHT SHELF    /    SQLITE 3.53.0"
+      title: "SQLite in C and Free Pascal"
+      highlight: "Free Pascal"
+      subtitle: "Two runs. Will every byte match?"
+      authors: ["99-line script  ·  Synchronized replay"]
+    beats:
+      - id: question
+        text: "Can a Pascal port of SQLite produce exactly the same database file as the original C version?"
+      - id: setting
+        text: "Let's open a bookshop twice. We recorded two runs of the same script. Here are the results, replayed side by side."
+        actions:
+          - {highlight: authors, style: underline, color: primary, at: "@script"}
+  - id: setup
+    type: terminal_compare
+    params:
+      size: 13
+      title: "Opening The Night Shelf"
+      left: {label: "sqlite3   /   C", path: transcripts/setup-c.json, prompt: "> "}
+      right: {label: "passqlite3   /   Free Pascal", path: transcripts/setup-pascal.json, prompt: "> "}
+    beats:
+      - id: opening
+        voice: measured
+        text: "C on the left. Free Pascal on the right. Each opens an empty database."
+      - id: tables
+        text: "Each sale points to a book, and each book points to an author. Foreign keys keep those links intact."
+      - id: names
+        voice: measured
+        text: "List the tables. Both shells show authors, books and sales, in that order."
+      - id: rule
+        text: "Watch the last line inside the sales table. The quantity has to be positive. We'll test that rule at checkout."
+  - id: stock
+    type: terminal_compare
+    params:
+      size: 14
+      title: "Five books on the shelf"
+      left: {label: "sqlite3   /   C", path: transcripts/stock-c.json, prompt: "> "}
+      right: {label: "passqlite3   /   Free Pascal", path: transcripts/stock-pascal.json, prompt: "> "}
+    beats:
+      - id: books
+        text: "Three authors supply five titles. Remember the fifth book, Last Orbit. It costs twenty dollars."
+      - id: receipts
+        text: "Here come the first five receipts. The middle number identifies the book. Look closely, and you'll see one title missing."
+  - id: picks
+    type: terminal_compare
+    chapter: "Bookshop queries"
+    params:
+      size: 17
+      title: "Two picks under $15"
+      left: {label: "sqlite3   /   C", path: transcripts/picks-c.json, prompt: "> "}
+      right: {label: "passqlite3   /   Free Pascal", path: transcripts/picks-pascal.json, prompt: "> "}
+    beats:
+      - id: cheap
+        text: "A reader wants two suggestions under fifteen dollars. Sort by price and take the first two."
+      - id: picks_result
+        text: "Both shops recommend Tiny Moons at nine dollars and North Star at twelve."
+        actions:
+          - {action: callout, kind: box, area: [0.05521, 0.45370, 0.14896, 0.05741], color: primary, at: "@Tiny"}
+          - {action: callout, kind: box, area: [0.52396, 0.45370, 0.14896, 0.05741], color: secondary, at: "@Tiny"}
+  - id: author
+    type: terminal_compare
+    params:
+      size: 14
+      title: "Which author earned more?"
+      left: {label: "sqlite3   /   C", path: transcripts/author-c.json, prompt: "> "}
+      right: {label: "passqlite3   /   Free Pascal", path: transcripts/author-pascal.json, prompt: "> "}
+    beats:
+      - id: revenue
+        text: "Now join all three tables. Multiply the quantity on each receipt by the price, then add up the sales by author."
+      - id: authors_result
+        text: "Ivo leads Eva by six dollars. Together their books brought in a hundred and fifty."
+        actions:
+          - {action: callout, kind: box, area: [0.05521, 0.50556, 0.13854, 0.04630], color: primary, at: "@leads"}
+          - {action: callout, kind: box, area: [0.52396, 0.50556, 0.13854, 0.04630], color: secondary, at: "@leads"}
+  - id: ranking
+    type: terminal_compare
+    params:
+      size: 13
+      title: "A tie for second place"
+      left: {label: "sqlite3   /   C", path: transcripts/ranking-c.json, prompt: "> "}
+      right: {label: "passqlite3   /   Free Pascal", path: transcripts/ranking-pascal.json, prompt: "> "}
+    beats:
+      - id: ranking_query
+        text: "What about copies sold? First total the copies for each book. Then use a window function to rank the titles."
+      - id: tie
+        text: "North Star and Red Comet share second place. Both shells skip third and put Blue Hour in fourth."
+        actions:
+          - {action: callout, kind: box, area: [0.06458, 0.60556, 0.16562, 0.03148], color: primary, at: "@Red"}
+          - {action: callout, kind: box, area: [0.53333, 0.60556, 0.16562, 0.03148], color: secondary, at: "@Red"}
+  - id: json
+    type: terminal_compare
+    params:
+      size: 13
+      title: "One title still needs a buyer"
+      left: {label: "sqlite3   /   C", path: transcripts/json-c.json, prompt: "> "}
+      right: {label: "passqlite3   /   Free Pascal", path: transcripts/json-pascal.json, prompt: "> "}
+    beats:
+      - id: missing
+        text: "Find the title that never appeared on a receipt. Both shells give us the same little JSON ad for Last Orbit."
+  - id: plan
+    type: terminal_compare
+    chapter: "A different query plan"
+    params:
+      size: 15
+      title: "What changes with an index?"
+      left: {label: "sqlite3   /   C", path: transcripts/plan-c.json, prompt: "> "}
+      right: {label: "passqlite3   /   Free Pascal", path: transcripts/plan-pascal.json, prompt: "> "}
+    beats:
+      - id: scan
+        text: "Let's look behind the price filter. The first plan says scan. Both engines walk through the books table."
+      - id: search
+        text: "Add an index on price and ask again. Now both plans say search, and they name the new index."
+  - id: savepoint
+    type: terminal_compare
+    chapter: "Sales and rollbacks"
+    params:
+      size: 17
+      title: "From 99 copies back to one"
+      left: {label: "sqlite3   /   C", path: transcripts/savepoint-c.json, prompt: "> "}
+      right: {label: "passqlite3   /   Free Pascal", path: transcripts/savepoint-pascal.json, prompt: "> "}
+    beats:
+      - id: typo
+        text: "Someone buys Last Orbit. We enter the sale, set a savepoint, then make a spectacular typo. Ninety-nine copies."
+      - id: fix
+        text: "Roll back to the savepoint and commit. The sale survives, and the quantity is back to one."
+  - id: undo
+    type: terminal_compare
+    params:
+      size: 17
+      title: "Recovering a day of sales"
+      left: {label: "sqlite3   /   C", path: transcripts/undo-c.json, prompt: "> "}
+      right: {label: "passqlite3   /   Free Pascal", path: transcripts/undo-pascal.json, prompt: "> "}
+    beats:
+      - id: delete
+        text: "What if we accidentally delete every receipt? Inside the open transaction, both counts fall to zero."
+      - id: restore
+        text: "This time, roll back the entire transaction. All six receipts return."
+  - id: retry
+    type: terminal_compare
+    chapter: "Reject and retry"
+    params:
+      size: 13
+      title: "Can we sell zero copies?"
+      left: {label: "sqlite3   /   C", path: transcripts/retry-c.json, prompt: "> "}
+      right: {label: "passqlite3   /   Free Pascal", path: transcripts/retry-pascal.json, prompt: "> "}
+      expected_exit_codes: {"1": 1}
+    beats:
+      - id: reject
+        text: "Try to sell zero copies. Both shells reject receipt seven on line eighty-nine, with exactly the same message."
+      - id: correct
+        text: "Can we still use that receipt number? Change the quantity to two, and both shops accept the sale."
+  - id: close
+    type: terminal_compare
+    chapter: "Closing the shop"
+    params:
+      size: 14
+      title: "The closing totals"
+      left: {label: "sqlite3   /   C", path: transcripts/close-c.json, prompt: "> "}
+      right: {label: "passqlite3   /   Free Pascal", path: transcripts/close-pascal.json, prompt: "> "}
+    beats:
+      - id: totals
+        text: "Reopen the files and count again. Seven receipts, fifteen copies, and two hundred ten dollars in each shop."
+      - id: checks
+        text: "Both integrity checks return okay. The foreign key checks return no rows, so every reference has a match."
+  - id: exchange
+    type: terminal_compare
+    chapter: "Exchange the files"
+    params:
+      size: 13
+      title: "Now swap the files"
+      left: {label: "C reads the Pascal file", path: transcripts/exchange-c.json, prompt: "> "}
+      right: {label: "Pascal reads the C file", path: transcripts/exchange-pascal.json, prompt: "> "}
+    beats:
+      - id: swap
+        text: "Here's the real test. Let each shell open the other one's file, read only. Run the same queries again."
+      - id: exchange_result
+        text: "The totals still agree in both directions. Neither reader changes a single byte."
+        actions:
+          - {action: callout, kind: box, area: [0.05521, 0.50370, 0.18958, 0.00741], color: primary, at: "@agree"}
+          - {action: callout, kind: box, area: [0.52396, 0.50370, 0.18958, 0.00741], color: secondary, at: "@agree"}
+  - id: bytes
+    type: stat
+    params:
+      icon: database
+      value: 24576
+      label: "identical bytes"
+      context: "bookshop.db   ·   Full file comparison   ·   0 differences"
+    beats:
+      - id: comparison
+        text: "Matching rows are one thing. What happens when we compare the files themselves?"
+      - id: result
+        text: "For this bookshop, every one of the twenty-four thousand, five hundred and seventy-six bytes matches."
+  - id: outro
+    type: end_card
+    params:
+      title: "Run the comparison"
+      icon: terminal
+      lines: ["./demo/verify-cli-demo.sh --keep", "pas-sqlite3   /   demo   /   CLI-DEMO.md"]
+    beats:
+      - id: invitation
+        text: "Try the same script yourself. The verifier keeps both databases and the original transcripts for you to inspect."

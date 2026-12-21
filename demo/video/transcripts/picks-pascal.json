@@ -1,0 +1,8 @@
+[
+  {
+    "command": "SELECT title, usd FROM books\nWHERE usd < 15 ORDER BY usd, id LIMIT 2;",
+    "stdout": "  title     usd\n----------  ---\nTiny Moons    9\nNorth Star   12\n",
+    "stderr": "",
+    "exit_code": 0
+  }
+]

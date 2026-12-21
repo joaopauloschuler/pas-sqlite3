@@ -1,0 +1,13 @@
+[
+  {
+    "command": "BEGIN;\nDELETE FROM sales;\nSELECT count(*) AS receipts FROM sales;",
+    "stdout": "receipts\n--------\n       0\n",
+    "stderr": ""
+  },
+  {
+    "command": "ROLLBACK;\nSELECT count(*) AS receipts FROM sales;",
+    "stdout": "receipts\n--------\n       6\n",
+    "stderr": "",
+    "exit_code": 0
+  }
+]

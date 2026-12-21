@@ -1,0 +1,14 @@
+[
+  {
+    "command": "INSERT INTO authors VALUES\n  (1,'Eva Vale'), (2,'Ivo Sol'), (3,'Mia Ray');\nINSERT INTO books VALUES\n  (1,'North Star',1,12), (2,'Blue Hour',1,18),\n  (3,'Tiny Moons',2,9),  (4,'Red Comet',2,14),\n  (5,'Last Orbit',3,20);",
+    "stdout": "",
+    "stderr": "",
+    "exit_code": 0
+  },
+  {
+    "command": "INSERT INTO sales VALUES\n  (1,1,2), (2,3,4), (3,1,1), (4,2,2), (5,4,3);",
+    "stdout": "",
+    "stderr": "",
+    "exit_code": 0
+  }
+]

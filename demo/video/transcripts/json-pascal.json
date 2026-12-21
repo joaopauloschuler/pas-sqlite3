@@ -1,0 +1,8 @@
+[
+  {
+    "command": "SELECT json_object('title',title,'usd',usd) AS ad\nFROM books\nWHERE id NOT IN (SELECT book FROM sales)\nORDER BY id;",
+    "stdout": "              ad\n-------------------------------\n{\"title\":\"Last Orbit\",\"usd\":20}\n",
+    "stderr": "",
+    "exit_code": 0
+  }
+]

@@ -7,6 +7,7 @@ and you'll compare the two files byte for byte.
 
 Allow **about 10 minutes** after setup if you paste one step at a time.
 The comparison covers the commands and data in [cli-demo.sql](cli-demo.sql).
+The [editable video project](video/README.md) replays both runs side by side.
 
 ## Build and check the shells
 
