@@ -1,0 +1,14 @@
+[
+  {
+    "command": ".open bookshop.db\nSELECT count(*) AS receipts, sum(qty) AS copies,\n       sum(qty * usd) AS revenue\nFROM sales s JOIN books b ON b.id = s.book;",
+    "stdout": "receipts  copies  revenue\n--------  ------  -------\n       7      15      210\n",
+    "stderr": "",
+    "exit_code": 0
+  },
+  {
+    "command": "PRAGMA integrity_check;\nPRAGMA foreign_key_check;",
+    "stdout": "integrity_check\n---------------\nok\n",
+    "stderr": "",
+    "exit_code": 0
+  }
+]

@@ -1,0 +1,14 @@
+[
+  {
+    "command": "EXPLAIN QUERY PLAN\nSELECT title FROM books WHERE usd < 15;",
+    "stdout": "QUERY PLAN\n`--SCAN books\n",
+    "stderr": "",
+    "exit_code": 0
+  },
+  {
+    "command": "CREATE INDEX by_price ON books(usd);\nEXPLAIN QUERY PLAN\nSELECT title FROM books WHERE usd < 15;",
+    "stdout": "QUERY PLAN\n`--SEARCH books USING INDEX by_price (usd<?)\n",
+    "stderr": "",
+    "exit_code": 0
+  }
+]

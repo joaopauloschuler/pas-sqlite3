@@ -1,0 +1,14 @@
+[
+  {
+    "command": ".bail off\nINSERT INTO sales VALUES (7,5,0);",
+    "stdout": "",
+    "stderr": "Error near line 89: CHECK constraint failed: qty > 0\n",
+    "exit_code": 1
+  },
+  {
+    "command": "INSERT INTO sales VALUES (7,5,2);\nSELECT * FROM sales WHERE book = 5 ORDER BY id;",
+    "stdout": "id  book  qty\n--  ----  ---\n 6     5    1\n 7     5    2\n",
+    "stderr": "",
+    "exit_code": 0
+  }
+]

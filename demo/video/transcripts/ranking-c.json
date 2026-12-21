@@ -1,0 +1,8 @@
+[
+  {
+    "command": "WITH totals AS (\n  SELECT book, sum(qty) AS copies\n  FROM sales GROUP BY book\n)\nSELECT rank() OVER (ORDER BY copies DESC) AS pos,\n       title, copies\nFROM totals JOIN books ON id = book\nORDER BY pos, title;",
+    "stdout": "pos    title     copies\n---  ----------  ------\n  1  Tiny Moons       4\n  2  North Star       3\n  2  Red Comet        3\n  4  Blue Hour        2\n",
+    "stderr": "",
+    "exit_code": 0
+  }
+]

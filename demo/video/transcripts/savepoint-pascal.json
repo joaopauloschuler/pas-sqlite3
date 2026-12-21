@@ -1,0 +1,13 @@
+[
+  {
+    "command": "BEGIN;\nINSERT INTO sales VALUES (6,5,1);\nSAVEPOINT receipt;\nUPDATE sales SET qty = 99 WHERE id = 6;\nSELECT * FROM sales WHERE id = 6;",
+    "stdout": "id  book  qty\n--  ----  ---\n 6     5   99\n",
+    "stderr": ""
+  },
+  {
+    "command": "ROLLBACK TO receipt;\nRELEASE receipt;\nCOMMIT;\nSELECT * FROM sales WHERE id = 6;",
+    "stdout": "id  book  qty\n--  ----  ---\n 6     5    1\n",
+    "stderr": "",
+    "exit_code": 0
+  }
+]

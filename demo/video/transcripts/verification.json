@@ -1,0 +1,29 @@
+{
+  "versions": {
+    "c": "3.53.0 2026-04-09 11:41:38 4525003a53a7fc63ca75c59b22c79608659ca12f0131f52c18637f829977alt1 (64-bit)",
+    "pascal": "3.53.0 2026-04-09 11:41:38 4525003a53a7fc63ca75c59b22c79608659ca12f0131f52c18637f829977alt1 (64-bit)"
+  },
+  "verifier": {
+    "exit_code": 0,
+    "report": [
+      "c/demo                    exit 1 (expected 1)",
+      "pascal/demo               exit 1 (expected 1)",
+      "Comparing entire database files",
+      "c-reader/read-pascal      exit 0 (expected 0)",
+      "pascal-reader/read-c      exit 0 (expected 0)",
+      "PASS  CLI output, diagnostics, database bytes and cross-reads match.",
+      "      7 receipts, 15 copies, $210 revenue. Integrity checks passed."
+    ]
+  },
+  "database_bytes": 24576,
+  "readonly_exchange": {
+    "c": {
+      "read_from": "pascal",
+      "exit_code": 0
+    },
+    "pascal": {
+      "read_from": "c",
+      "exit_code": 0
+    }
+  }
+}

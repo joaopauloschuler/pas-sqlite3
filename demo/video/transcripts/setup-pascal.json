@@ -1,0 +1,26 @@
+[
+  {
+    "command": ".open bookshop.db\n.mode column\n.headers on\nPRAGMA foreign_keys = ON;",
+    "stdout": "",
+    "stderr": "",
+    "exit_code": 0
+  },
+  {
+    "command": "CREATE TABLE authors(\n  id INTEGER PRIMARY KEY,\n  name TEXT NOT NULL UNIQUE\n);\nCREATE TABLE books(\n  id INTEGER PRIMARY KEY,\n  title TEXT NOT NULL,\n  author INTEGER NOT NULL REFERENCES authors(id),\n  usd INTEGER NOT NULL CHECK(usd > 0)\n);\nCREATE TABLE sales(\n  id INTEGER PRIMARY KEY,\n  book INTEGER NOT NULL REFERENCES books(id),\n  qty INTEGER NOT NULL CHECK(qty > 0)\n);",
+    "stdout": "",
+    "stderr": "",
+    "exit_code": 0
+  },
+  {
+    "command": ".tables",
+    "stdout": " name\n-------\nauthors\nbooks\nsales\n",
+    "stderr": "",
+    "exit_code": 0
+  },
+  {
+    "command": ".schema",
+    "stdout": "CREATE TABLE authors(\n  id INTEGER PRIMARY KEY,\n  name TEXT NOT NULL UNIQUE\n);\nCREATE TABLE books(\n  id INTEGER PRIMARY KEY,\n  title TEXT NOT NULL,\n  author INTEGER NOT NULL REFERENCES authors(id),\n  usd INTEGER NOT NULL CHECK(usd > 0)\n);\nCREATE TABLE sales(\n  id INTEGER PRIMARY KEY,\n  book INTEGER NOT NULL REFERENCES books(id),\n  qty INTEGER NOT NULL CHECK(qty > 0)\n);\n",
+    "stderr": "",
+    "exit_code": 0
+  }
+]

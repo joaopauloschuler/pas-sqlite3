@@ -1,0 +1,8 @@
+[
+  {
+    "command": "SELECT count(*) AS receipts, sum(qty) AS copies,\n       sum(qty * usd) AS revenue\nFROM sales s JOIN books b ON b.id = s.book;\nPRAGMA integrity_check;\nPRAGMA foreign_key_check;",
+    "stdout": "receipts  copies  revenue\n--------  ------  -------\n       7      15      210\nintegrity_check\n---------------\nok\n",
+    "stderr": "",
+    "exit_code": 0
+  }
+]
