@@ -252,8 +252,8 @@ begin
     unrecognised token routes through booleanValue() which emits
     `ERROR: Not a boolean value: "X". Assuming "no".` on stderr; the
     port's parseOnOff is silent there, so we stick to recognised
-    tokens.  Runtime consumer (autoExplain → MODE_Explain column
-    switch at shell.c.in:1572..1581) is a separate port task. }
+    tokens.  TestShellModes checks the corresponding statement
+    formatting (shell.c.in:3329..3331). }
   script :=
     '.explain auto'#10 +
     '.show'#10 +

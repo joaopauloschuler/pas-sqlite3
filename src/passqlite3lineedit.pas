@@ -6,8 +6,8 @@
   motion, Up/Down history recall, the usual Emacs-style control
   bindings (Ctrl-A/E/U/K/L/W), and Backspace/Delete.
 
-  Falls back to plain ReadLn when stdin is not a TTY (pipes, here-docs,
-  CI runs), so non-interactive callers see no behaviour change.
+  With -interactive and redirected stdin, echo each line after its
+  prompt like shell_readline. Batch input bypasses this unit.
 
   History persists in memory for the lifetime of the process and may
   be loaded from / saved to a UTF-8 text file (one entry per line) via
@@ -25,11 +25,17 @@ interface
 uses
   SysUtils, BaseUnix, termio;
 
+{ Borrow the shell's original stdout for prompts and input echo.
+  .once and .output redirect query results by replacing fd 1. }
+var
+  LineEditOutputFd: cint = StdOutputHandle;
+
 function LineEditIsTTY: Boolean;
 
-{ Reads one line.  Prints `prompt` first.  When stdin is a TTY, runs
-  the raw-mode editor; otherwise calls ReadLn.  On EOF (Ctrl-D on
-  empty line, or end-of-file on stdin) sets atEof=True and returns ''.
+{ Reads one line.  Prints `prompt` first.  When both stdin and stdout
+  are TTYs, runs the raw-mode editor.  On EOF (Ctrl-D on an empty
+  line, or end-of-file on stdin) sets atEof=True and returns ''.
+  The caller prints the EOF newline (shell.c.in:12443–12446).
   Ctrl-C cancels the current line and returns '' with atEof=False. }
 function LineEditReadLine(const prompt: AnsiString;
                           out atEof: Boolean): AnsiString;
@@ -78,27 +84,36 @@ begin
 end;
 
 procedure writeStr(const s: AnsiString); inline;
+var
+  sent, n: ssize_t;
 begin
-  if Length(s) > 0 then
-    fpWrite(1, s[1], Length(s));
+  sent := 0;
+  while sent < Length(s) do begin
+    n := fpWrite(LineEditOutputFd, s[sent+1], Length(s)-sent);
+    if (n < 0) and (fpgeterrno = ESysEINTR) then Continue;
+    if n <= 0 then Break;
+    Inc(sent, n);
+  end;
 end;
 
 procedure writeByte(b: Byte); inline;
 begin
-  fpWrite(1, b, 1);
+  fpWrite(LineEditOutputFd, b, 1);
 end;
 
 { ---- raw mode ---- }
 
 function LineEditIsTTY: Boolean;
 begin
-  Result := (IsAtty(0) <> 0) and (IsAtty(1) <> 0);
+  Result := (IsAtty(0) <> 0) and (IsAtty(LineEditOutputFd) <> 0);
 end;
 
+{ The editor switches modes for every line. Preserve unread input on
+  both transitions so the next prompt can consume the rest of a paste. }
 procedure restoreTerminal;
 begin
   if rawModeActive then begin
-    TCSetAttr(0, TCSAFLUSH, origTermios);
+    TCSetAttr(0, TCSANOW, origTermios);
     rawModeActive := False;
   end;
 end;
@@ -122,7 +137,7 @@ begin
   raw.c_iflag := raw.c_iflag and not Cardinal(IXON or ICRNL or BRKINT or INPCK or ISTRIP);
   raw.c_cc[VMIN]  := 1;
   raw.c_cc[VTIME] := 0;
-  if TCSetAttr(0, TCSAFLUSH, raw) <> 0 then Exit;
+  if TCSetAttr(0, TCSANOW, raw) <> 0 then Exit;
   rawModeActive := True;
   Result := True;
 end;
@@ -372,7 +387,6 @@ begin
   while not done do begin
     if not readByte(b) then begin
       atEof := True;
-      writeStr(#10);
       Exit;
     end;
     case b of
@@ -389,7 +403,6 @@ begin
       4: begin         { Ctrl-D — EOF only if buffer empty, else delete-fwd }
         if Length(st.buf) = 0 then begin
           atEof := True;
-          writeStr(#10);
           done := True;
         end else
           opDelete(st);
@@ -441,24 +454,33 @@ end;
 
 function LineEditReadLine(const prompt: AnsiString;
                           out atEof: Boolean): AnsiString;
-var line: AnsiString;
+var
+  line: AnsiString;
+  ending: AnsiChar;
 begin
   atEof := False;
+  Flush(Output);  { process_input flushes p->out before each prompt. }
   if not LineEditIsTTY then begin
-    Write(prompt);
-    Flush(Output);
+    writeStr(prompt);
     if EOF(Input) then begin
       atEof := True;
       Result := '';
       Exit;
     end;
-    ReadLn(Input, line);
+    if IsAtty(0) = 0 then begin
+      { Forced interactive input (shell.c.in:1061). Readline echoes
+        even blank lines and treats CR and LF as separate Enter keys.
+        Read stops before either delimiter. Consume at most one. }
+      Read(Input, line);
+      if not EOF(Input) then Read(Input, ending);
+      writeStr(line + #10);
+    end else
+      ReadLn(Input, line);
     Result := line;
     Exit;
   end;
   if not enterRawMode then begin
-    Write(prompt);
-    Flush(Output);
+    writeStr(prompt);
     ReadLn(Input, line);
     Result := line;
     Exit;

@@ -1071,7 +1071,7 @@ regressions without human triage.
   - [X] **9.4.divbug.91.008** `join3`
   - [X] **9.4.divbug.91.009** `mallocAll`
   - [X] **9.4.divbug.91.010** `memleak`
-  - [X] **9.4.divbug.91.011** Ported `ext/qrf/qrf.c` to `src/tests/tcl/PasQrf.pas` for `db format` (`qrf01`, fcc4d3c).
+  - [X] **9.4.divbug.91.011** Ported `ext/qrf/qrf.c` to `src/PasQrf.pas` for `db format` (`qrf01`, fcc4d3c).
   - [X] **9.4.divbug.91.012** `qrf02`–`qrf06` pass all 23 checks (fcc4d3c).
   - [X] **9.4.divbug.91.013** `savepoint2`
   - [X] **9.4.divbug.91.014** `tkt3992`
@@ -1131,6 +1131,7 @@ partial landings cannot silently no-op.
 - [X] **10.1.3** main + process_command_line two-pass arg parser
 - [X] **10.1.4** Line reader
 - [X] **10.1.5** Exit-code mapping + interrupt_handler + SIGINT wiring
+  - [ ] **10.1.5.a** `-noinit :memory: "SELECT * FROM missing;"` exits 0 in Pascal, 1 in C (shell.c.in:13553).
 - [X] **10.1.6** do_meta_command dispatcher skeleton
 - [X] **10.1a.G** Gate `src/tests/TestShellRepl.pas` 8/8 PASS
 
@@ -1138,12 +1139,26 @@ partial landings cannot silently no-op.
 
 - [X] **10.1b** Output modes + formatting controls
 - [X] **10.1.7..10.1.14** `.mode` dispatcher, shell_callback row dispatcher
+- [ ] **10.1b.1** Report one error per SQL input line. In `.mode split`, run
+  `SELECT abs(-9223372036854775808); SELECT abs(-9223372036854775808);` on one line.
+  Pascal reports both SQL errors. C reports only the last SQL error, even when
+  the second statement is `SELECT * FROM missing;` (shell.c.in:12316, qrf.c:129–135).
+- [X] **10.1b.2** Route explicit EXPLAIN and query plans through QRF unless `.explain off` (shell.c.in:3329).
 
 ### 10.1c Schema introspection dot-commands
 
-- [~] **10.1c** Gate: `bin/TestShellSchema`. Multi-result `.tables` / `.indexes`-no-arg / temp-schema side-effects on `.databases` after `.indexes` are pre-existing port divergences and stay out of the gate.
+- [~] **10.1c** Gate: `bin/TestShellSchema`. Temp schema in `.databases` after `.indexes` remains outside the gate.
   - [X] **10.1c.1** `.schema`
   - [X] **10.1c.2** `.tables`
+  - [X] **10.1c.2.a** `.tables` and `.indexes` honor pinned headers and QRF split layout (shell.c.in:11380).
+  - [ ] **10.1c.2.b** Honor the connection length limit when building schema
+    queries (shell.c.in:9923,11353). Run `CREATE TABLE t(x); CREATE INDEX i ON t(x);`,
+    then `.limit length 120`, `.tables` and `.indexes` on separate lines.
+    C prints nothing. Pascal prints `t` and `i`.
+  - [ ] **10.1c.2.c** Check VM step counts for the `.tables` union
+    (shell.c.in:11358,3348). Run `CREATE TEMP TABLE t(x);`, `.stats vmstep`
+    and `.tables` on separate lines in a fresh session. Both print `temp.t`,
+    followed by 62 steps in C and 59 in Pascal.
   - [X] **10.1c.3** `.indexes`
   - [X] **10.1c.4** `.databases`
   - [X] **10.1c.5** `.fullschema`
@@ -1155,6 +1170,8 @@ partial landings cannot silently no-op.
 
 - [X] **10.1d** Subcommands 10.1.22..10.1.27 landed
   - [X] **10.1d.1** `.read`
+  - [X] **10.1d.1.a** `.read FILE` propagates errors, honors `.bail` and restores input (shell.c.in:10454–10488).
+  - [X] **10.1d.1.b** `.read` limits SQL error prefixes to 99 bytes (shell.c.in:12319–12349).
   - [X] **10.1d.2** `.dump`
   - [X] **10.1d.3** `.import`
   - [X] **10.1d.4** `.output` / `.once`
@@ -1383,6 +1400,9 @@ capped at 1000).  Optional enhancements on top of that baseline:
   positions the cursor with `ESC[<n>A` / `ESC[<n>B`.
 - [ ] **10.3.d** Reverse-incremental search (Ctrl-R) over the in-memory
   history, matching readline's `(reverse-i-search)`'pat': hit` UX.
+- [X] **10.3.e** Preserve queued lines across TTY prompts during multiline paste (shell.c.in:1042–1068).
+- [X] **10.3.f** Echo redirected `-interactive` input and print one EOF newline (shell.c.in:1061,12445).
+- [X] **10.3.g** Keep prompts and input echo on stdout during `.once` and `.output` (shell.c.in:1061,8698,12445).
 
 ---
 
