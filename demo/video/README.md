@@ -27,6 +27,9 @@ vidgen render demo/video
 Find `sqlite-side-by-side.mp4`, subtitles and chapter times in
 `demo/video/output/`.
 
+The highlight boxes use fixed coordinates. After changing SQL, fonts or
+layout, check that each pair still frames the same rows in both terminals.
+
 ## Edit the narration
 
 Edit the beat text in [video.yaml](video.yaml) and keep each beat's

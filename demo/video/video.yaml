@@ -17,9 +17,9 @@ theme:
   sizes: {title: 54, heading: 36, body: 28, caption: 21}
 narration: {pad: 0.65, words_per_second: 2.55}
 voice: {provider: kokoro, voice: af_heart, lang: a, device: cpu, speed: 1.0}
+voices: {measured: {speed: 0.92}}
 pronunciation:
   SQLite: "ess cue light"
-  SQL: "sequel"
   JSON: "Jason"
   Ivo: "Eevo"
 music: {source: pulse, volume: -5, fade_in: 1.0, fade_out: 3.2}
@@ -46,6 +46,8 @@ scenes:
         text: "Can a Pascal port of SQLite produce exactly the same database file as the original C version?"
       - id: setting
         text: "Let's open a bookshop twice. We recorded two runs of the same script. Here are the results, replayed side by side."
+        actions:
+          - {highlight: authors, style: underline, color: primary, at: "@script"}
   - id: setup
     type: terminal_compare
     params:
@@ -55,11 +57,13 @@ scenes:
       right: {label: "passqlite3   /   Free Pascal", path: transcripts/setup-pascal.json, prompt: "> "}
     beats:
       - id: opening
-        text: "C is on the left. Free Pascal is on the right. Each starts with its own empty file."
+        voice: measured
+        text: "C on the left. Free Pascal on the right. Each opens an empty database."
       - id: tables
         text: "Each sale points to a book, and each book points to an author. Foreign keys keep those links intact."
       - id: names
-        text: "Ask both shells to list their tables. The same three names appear in the same order."
+        voice: measured
+        text: "List the tables. Both shells show authors, books and sales, in that order."
       - id: rule
         text: "Watch the last line inside the sales table. The quantity has to be positive. We'll test that rule at checkout."
   - id: stock
@@ -87,6 +91,9 @@ scenes:
         text: "A reader wants two suggestions under fifteen dollars. Sort by price and take the first two."
       - id: picks_result
         text: "Both shops recommend Tiny Moons at nine dollars and North Star at twelve."
+        actions:
+          - {action: callout, kind: box, area: [0.05521, 0.45370, 0.14896, 0.05741], color: primary, at: "@Tiny"}
+          - {action: callout, kind: box, area: [0.52396, 0.45370, 0.14896, 0.05741], color: secondary, at: "@Tiny"}
   - id: author
     type: terminal_compare
     params:
@@ -99,6 +106,9 @@ scenes:
         text: "Now join all three tables. Multiply the quantity on each receipt by the price, then add up the sales by author."
       - id: authors_result
         text: "Ivo leads Eva by six dollars. Together their books brought in a hundred and fifty."
+        actions:
+          - {action: callout, kind: box, area: [0.05521, 0.50556, 0.13854, 0.04630], color: primary, at: "@leads"}
+          - {action: callout, kind: box, area: [0.52396, 0.50556, 0.13854, 0.04630], color: secondary, at: "@leads"}
   - id: ranking
     type: terminal_compare
     params:
@@ -111,6 +121,9 @@ scenes:
         text: "What about copies sold? First total the copies for each book. Then use a window function to rank the titles."
       - id: tie
         text: "North Star and Red Comet share second place. Both shells skip third and put Blue Hour in fourth."
+        actions:
+          - {action: callout, kind: box, area: [0.06458, 0.60556, 0.16562, 0.03148], color: primary, at: "@Red"}
+          - {action: callout, kind: box, area: [0.53333, 0.60556, 0.16562, 0.03148], color: secondary, at: "@Red"}
   - id: json
     type: terminal_compare
     params:
@@ -199,6 +212,9 @@ scenes:
         text: "Here's the real test. Let each shell open the other one's file, read only. Run the same queries again."
       - id: exchange_result
         text: "The totals still agree in both directions. Neither reader changes a single byte."
+        actions:
+          - {action: callout, kind: box, area: [0.05521, 0.50370, 0.18958, 0.00741], color: primary, at: "@agree"}
+          - {action: callout, kind: box, area: [0.52396, 0.50370, 0.18958, 0.00741], color: secondary, at: "@agree"}
   - id: bytes
     type: stat
     params:
