@@ -116,6 +116,7 @@ procedure sqlite3PcacheMove(p: PPgHdr; newPgno: Pgno);
 procedure sqlite3PcacheTruncate(pCache: PPCache; pgno: Pgno);
 procedure sqlite3PcacheClose(pCache: PPCache);
 procedure sqlite3PcacheClear(pCache: PPCache);
+function  sqlite3PcacheHasAtMostOneDirtyPage(pCache: PPCache): Boolean; inline;
 function  sqlite3PcacheDirtyList(pCache: PPCache): PPgHdr;
 function  sqlite3PcacheRefCount(pCache: PPCache): i64;
 procedure sqlite3PcacheRef(p: PPgHdr);
@@ -640,6 +641,12 @@ begin
     if p <> nil then p := pcacheMergeDirtyList(p, a[i]) else p := a[i];
   end;
   Result := p;
+end;
+
+function sqlite3PcacheHasAtMostOneDirtyPage(pCache: PPCache): Boolean; inline;
+begin
+  { Both ends are nil for an empty list and coincide for a single page. }
+  Result := pCache^.pDirty = pCache^.pDirtyTail;
 end;
 
 function sqlite3PcacheDirtyList(pCache: PPCache): PPgHdr;

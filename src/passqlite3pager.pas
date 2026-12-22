@@ -4646,7 +4646,6 @@ var
   rc       : i32;
   pList    : PPgHdr;
   pPageOne : PPgHdr;
-  pPg      : PPgHdr;
   nNew     : Pgno;
 begin
   rc := SQLITE_OK;
@@ -4689,11 +4688,10 @@ begin
     ** not growing), update the change-counter via the direct-write method;
     ** the journal file is never created in that case. Otherwise create the
     ** journal file and update the change-counter in indirect mode. }
-    pPg := sqlite3PcacheDirtyList(pPager^.pPCache);
     if (zSuper = nil) and (isOpen(pPager^.jfd) <> 0)
        and (pPager^.journalOff = jrnlBufferSize(pPager))
        and (pPager^.dbSize >= pPager^.dbOrigSize)
-       and ((pPg = nil) or (pPg^.pDirty = nil)) then
+       and sqlite3PcacheHasAtMostOneDirtyPage(pPager^.pPCache) then
     begin
       { Update the db file change counter via the direct-write method. }
       rc := pager_incr_changecounter(pPager, 1);
