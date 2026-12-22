@@ -877,8 +877,10 @@ begin
   for i := 1 to n do begin
     if ((i - 1) mod g.nRepeat) = 0 then begin
       x1 := speedtest1_random mod LongWord(maxb);
-      zNum := '%' + speedtest1_numbername(LongWord(i)) + '%';
+      { In 140, 142 and 145, speedtest1.c replaces the last letter with '%'. }
+      zNum := '%' + speedtest1_numbername(LongWord(i));
       len := Length(zNum);
+      zNum[len] := '%';
     end;
     sqlite3_bind_text(g.pStmt, 1, PAnsiChar(zNum), len, SQLITE_STATIC);
     speedtest1_run;
@@ -896,8 +898,9 @@ begin
   for i := 1 to n do begin
     if ((i - 1) mod g.nRepeat) = 0 then begin
       x1 := speedtest1_random mod LongWord(maxb);
-      zNum := '%' + speedtest1_numbername(LongWord(i)) + '%';
+      zNum := '%' + speedtest1_numbername(LongWord(i));
       len := Length(zNum);
+      zNum[len] := '%';
     end;
     sqlite3_bind_text(g.pStmt, 1, PAnsiChar(zNum), len, SQLITE_STATIC);
     speedtest1_run;
@@ -915,8 +918,9 @@ begin
   for i := 1 to n do begin
     if ((i - 1) mod g.nRepeat) = 0 then begin
       x1 := speedtest1_random mod LongWord(maxb);
-      zNum := '%' + speedtest1_numbername(LongWord(i)) + '%';
+      zNum := '%' + speedtest1_numbername(LongWord(i));
       len := Length(zNum);
+      zNum[len] := '%';
     end;
     sqlite3_bind_text(g.pStmt, 1, PAnsiChar(zNum), len, SQLITE_STATIC);
     speedtest1_run;
