@@ -3050,11 +3050,28 @@ begin
       Result := SQLITE_OK;
       Exit;
     end;
-    if (pCur^.info.nKey < intKey) and
-       ((pCur^.curFlags and BTCF_AtLast) <> 0) then begin
-      pRes^ := -1;
-      Result := SQLITE_OK;
-      Exit;
+    if pCur^.info.nKey < intKey then begin
+      if (pCur^.curFlags and BTCF_AtLast) <> 0 then begin
+        pRes^ := -1;
+        Result := SQLITE_OK;
+        Exit;
+      end;
+      { Try a single step for consecutive rowids. A gap or EOF falls
+        through to the normal search from the root. }
+      if pCur^.info.nKey + 1 = intKey then begin
+        pRes^ := 0;
+        rc := sqlite3BtreeNext(pCur, 0);
+        if rc = SQLITE_OK then begin
+          getCellInfo(pCur);
+          if pCur^.info.nKey = intKey then begin
+            Result := SQLITE_OK;
+            Exit;
+          end;
+        end else if rc <> SQLITE_DONE then begin
+          Result := rc;
+          Exit;
+        end;
+      end;
     end;
   end;
 
