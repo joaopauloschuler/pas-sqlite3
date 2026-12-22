@@ -10346,7 +10346,10 @@ begin
         end;
         nByte := pIn1^.n + pIn2^.n;
         if nByte > db^.aLimit[0] { SQLITE_LIMIT_LENGTH } then goto too_big;
-        if sqlite3VdbeMemGrow(pOut, nByte + 2, ord(pOut = pIn2)) <> SQLITE_OK then goto no_mem;
+        { Reuse a separate output register's owned text buffer when it fits. }
+        if (pOut = pIn1) or (pOut = pIn2) or (pOut^.flags <> (MEM_Str or MEM_Term)) or
+           (pOut^.z <> pOut^.zMalloc) or (pOut^.szMalloc < nByte + 2) then
+          if sqlite3VdbeMemGrow(pOut, nByte + 2, ord(pOut = pIn2)) <> SQLITE_OK then goto no_mem;
         pOut^.flags := (pOut^.flags and not u16(MEM_TypeMask or MEM_Zero)) or MEM_Str;
         if pOut <> pIn2 then
           Move(pIn2^.z^, pOut^.z^, pIn2^.n);
