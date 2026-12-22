@@ -1444,7 +1444,8 @@ Preserve byte-for-byte on-disk parity. Compile with
   consolidate `patternCompare`, audit copies and zero-fills, and add a fast path to `sqlite3GetVarint32`.
   Tune `sqlite3GetVarint` only if profiles show a bottleneck.
 - [X] **12.3** Evaluate threaded dispatch. Defer it because FPC emits a jump table for the VDBE `case`.
-- [X] **12.4** Benchmark FTS3/4 index builds against C.
+- [X] **12.4** FTS3/4 builds meet the 3× limit at 1,533 rows (1.1×).
+  The 30,040-row autocommit build with fsync timed out after 200 s on both engines.
 - [X] **12.5** Match benchmark `LIKE` inputs to C.
 - [X] **12.6** Reuse a number-name buffer in `passpeedtest1`.
 - [X] **12.7** Mark owned `OP_Column` TEXT values as NUL-terminated.
