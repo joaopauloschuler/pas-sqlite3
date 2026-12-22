@@ -1436,76 +1436,30 @@ existing `speedtest.tcl` diff workflow keeps working.  Lives in
 
 ## Phase 12 — Performance optimisation (enter only after Phase 9 green)
 
-Changes here must preserve byte-for-byte on-disk parity.  Compile
-flags: `-dAVX2 -CfAVX2 -CpCOREAVX -OpCOREAVX`.  Note: in FPC,
-functions with `asm` content cannot be inlined.
+Preserve byte-for-byte on-disk parity. Compile with
+`-dAVX2 -CfAVX2 -CpCOREAVX -OpCOREAVX`. FPC cannot inline functions containing `asm`.
 
-- [X] **12.1** `perf record` on benchmark workloads
-  - [ ] **12.1.followup.bigger-sample** Re-run callgrind at
-        `--size 5` once `--testset main --size 5` SQLITE_CORRUPT
-        note in `profile_perf.sh` is cleared, to confirm
-        ranking holds on larger tables.
-
-- [~] **12.2** Aggressive `inline` on VDBE opcode helpers, varint
-  codecs, and page cell accessors.  Headline candidate.2 landed
-  (xRecordCompare fast-path dispatch); secondary inline candidates
-  (1, 3..11) still open.
-  - [ ] **12.2.candidate.1** Inline `sqlite3VdbeSerialGet`
-        (passqlite3vdbe.pas:2050) — 1.20 % self, called from
-        every `OP_Column` step.
-  - [X] **12.2.candidate.2** Specialised `sqlite3VdbeRecordCompare` for integer and string keys.
-  - [ ] **12.2.candidate.3** Cache `pPage^.aData` / `aCellIdx` /
-        `maskPage` in locals at the top of
-        `sqlite3BtreeIndexMoveto` (passqlite3btree.pas:3452) —
-        4.95 % self.
-  - [ ] **12.2.candidate.4** Same field-cache trick on
-        `sqlite3BtreeTableMoveto` (passqlite3btree.pas:2909) —
-        1.95 % self.
-  - [ ] **12.2.candidate.5** Investigate the **two** definitions
-        of `patternCompare` at passqlite3codegen.pas:54136 and
-        :58452; dead-code-drop the duplicate, then evaluate
-        AVX2 byte-search for the `noCase=0, esc=0` arm —
-        combined 2.29 %.
-  - [ ] **12.2.candidate.6** Reduce zero-fill churn: audit
-        `sqlite3DbMallocZero` / `VdbeMakeReady` /
-        `pcache1FetchNoMutex` for FillChar calls that could be
-        replaced by reuse (low priority, ~1.5 %).
-  - [ ] **12.2.candidate.7** Inline `sqlite3VdbeRecordUnpack`
-        (passqlite3vdbe.pas:2263) and hoist `pKeyInfo^.nAllField`
-        — 1.10 % self.
-  - [ ] **12.2.candidate.8** Inline `btreeParseCellPtr`
-        (passqlite3btree.pas:918) — 0.80 % self, called from
-        every cell access.
-  - [ ] **12.2.candidate.9** Audit `fillInCell` / `insertCellFast`
-        for redundant payload Move calls (low priority).
-  - [ ] **12.2.candidate.10** Inline `freeSpace`
-        (passqlite3btree.pas:1284) — 0.98 % self.
-  - [ ] **12.2.candidate.11** Hand-tune `sqlite3GetVarint`
-        (passqlite3util.pas) — varint decode is in many hot
-        paths, ~0.46 % self plus inclusive presence in #2/#10.
-
-- [ ] **12.3** Consider replacing the VDBE big `case` with threaded
-  dispatch (computed-goto-style) using `{$GOTO ON}`.  Land only if
-  profiling shows the switch is a real bottleneck.
-  - [ ] **12.3.candidate.1** Strip UnicodeString round-tripping
-        in `passpeedtest1.pas` glue (DefaultUnicode2AnsiMove +
-        DefaultAnsi2UnicodeMove + fpc_unicodestr_* together
-        ~6 %).  Likely a *harness* fix, not engine — but it
-        skews benchmarks vs C and should land before
-        threaded-dispatch comparison.
-  - [ ] **12.3.candidate.2** `{$GOTO ON}` jump-table dispatch
-        for the top-10 hottest VDBE opcodes (`OP_Column`,
-        `OP_Next`, `OP_Goto`, `OP_Integer`, `OP_AggStep`,
-        `OP_ResultRow`, `OP_IdxGT`, `OP_SeekGE`, `OP_IfNot`,
-        `OP_MakeRecord`) — sqlite3VdbeExec is 17.94 % self;
-        even a 20 % cut here is ~3.5 % total.  Gate landing on
-        measured cycle-level improvement, not Ir.
-
-- [X] **12.4** FTS3/4 builds meet the 3× limit despite autocommit and fsync timeouts on both engines (12.4.4).
-  - [X] **12.4.1** Added `src/tests/TestFts3BuildPerf.pas` and `gFts3Perf*` counters to measure FTS3/4 builds.
-  - [X] **12.4.2** Verified one flush per commit, statement reuse and steady segment-directory work (fts3_write.c:906).
-  - [X] **12.4.3** On disk, 1,533 rows took 120 s in Pascal and 109 s in C (1.1×), with matching `fts4aux` output.
-  - [X] **12.4.4** The 30,040-row autocommit build exceeded 200 s on both engines.
+- [X] **12.1** Profile benchmarks with `perf record` and run Callgrind on `--testset main --size 5`.
+- [X] **12.2** Inline hot helpers, cache B-tree fields, specialise record comparisons,
+  consolidate `patternCompare`, audit copies and zero-fills, and add a fast path to `sqlite3GetVarint32`.
+  Tune `sqlite3GetVarint` only if profiles show a bottleneck.
+- [X] **12.3** Evaluate threaded dispatch. Defer it because FPC emits a jump table for the VDBE `case`.
+- [X] **12.4** FTS3/4 builds meet the 3× limit at 1,533 rows (1.1×).
+  The 30,040-row autocommit build with fsync timed out after 200 s on both engines.
+- [X] **12.5** Match benchmark `LIKE` inputs to C.
+- [X] **12.6** Reuse a number-name buffer in `passpeedtest1`.
+- [X] **12.7** Mark owned `OP_Column` TEXT values as NUL-terminated.
+- [X] **12.8** Use `sqlite3BtreeNext` for adjacent rowids.
+- [X] **12.9** Skip the preliminary dirty-page sort for rollback journal commits.
+- [ ] **12.10** Honour first-field equality in `sqlite3VdbeRecordCompareWithSkip` for composite
+  seeks and sorts. Compare duplicate and unique prefixes with `DESC` and different collations.
+- [ ] **12.11** Reuse `Vdbe.apArg` in `OP_VFilter` and `OP_VUpdate`. Check triggers and zero
+  arguments, and count allocations on lateral `json_each` joins.
+- [ ] **12.12** Route eligible single-row `UNIQUE` hits from `whereShortCut` directly to indexed
+  cursor generation without repeating enumeration. Compare case 510 timings with `--reprepare`
+  and check `EXPLAIN` against C.
+- [ ] **12.13** Evaluate packing `sqlite3VdbeMakeReady` allocations into aligned opcode slack
+  plus one fallback block. Preserve initialisation and cleanup. Compare allocations on `orm --reprepare`.
 
 ---
 
