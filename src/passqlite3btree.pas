@@ -538,6 +538,7 @@ function  sqlite3VdbeRecordCompare(nKey: i32; pKey: Pointer;
                                    pIdxKey: PUnpackedRecord): i32;
 function  sqlite3VdbeRecordCompareWithSkip(nKey: i32; pKey: Pointer;
                                            pIdxKey: PUnpackedRecord; bSkip: i32): i32;
+function  vdbeCompareBinaryText(p1, p2: Pu8; n: i32): i32; inline;
 
 { ---------------------------------------------------------------------------
   btreeMovetoIndexHook — vdbe.pas registers a callback here at unit init
@@ -3687,6 +3688,24 @@ begin
   end;
 end;
 
+{ Skip equal words in long BINARY keys. Only byte order determines the
+  result, so restart CompareByte at the first differing word or the tail. }
+function vdbeCompareBinaryText(p1, p2: Pu8; n: i32): i32; inline;
+begin
+  if n >= 32 then begin
+    Result := i32(p1^) - i32(p2^);
+    if Result <> 0 then Exit;
+    while n >= 8 do begin
+      if Unaligned(Pu64(p1)^) <> Unaligned(Pu64(p2)^) then Break;
+      Inc(p1, 8);
+      Inc(p2, 8);
+      Dec(n, 8);
+    end;
+  end;
+  if n <= 0 then Exit(0);
+  Result := i32(CompareByte(p1^, p2^, n));
+end;
+
 { ---------------------------------------------------------------------------
   vdbeRecordCompareString — specialised comparator for single-leading-BINARY
   string keys.  Port of vdbeaux.c:5066..5129 (sqlite3VdbeRecordCompareString).
@@ -3728,10 +3747,7 @@ begin
       Exit;
     end;
     if pPKey2^.n < nStr then nCmp := pPKey2^.n else nCmp := nStr;
-    if nCmp > 0 then
-      c := CompareByte((@aKey1[szHdr])^, pPKey2^.u.z^, nCmp)
-    else
-      c := 0;
+    c := vdbeCompareBinaryText(@aKey1[szHdr], Pu8(pPKey2^.u.z), nCmp);
     if c > 0 then
       res := pPKey2^.r2
     else if c < 0 then

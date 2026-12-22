@@ -8445,8 +8445,7 @@ begin
   sqlite3GetVarint32(@p1[1], un1); n1 := i32(un1);
   sqlite3GetVarint32(@p2[1], un2); n2 := i32(un2);
   if n1 < n2 then mn := n1 else mn := n2;
-  { memcmp — CompareByte returns the signed first-differing-byte delta. }
-  res := i32(CompareByte(v1^, v2^, (mn - 13) div 2));
+  res := vdbeCompareBinaryText(v1, v2, (mn - 13) div 2);
   if res = 0 then
     res := n1 - n2;
 
