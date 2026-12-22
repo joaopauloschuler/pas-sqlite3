@@ -536,6 +536,8 @@ function  sqlite3BtreePrevious(pCur: PBtCursor; flags: i32): i32;
 function  sqlite3VdbeFindCompare(pIdxKey: PUnpackedRecord): TRecordCompare;
 function  sqlite3VdbeRecordCompare(nKey: i32; pKey: Pointer;
                                    pIdxKey: PUnpackedRecord): i32;
+function  sqlite3VdbeRecordCompareWithSkip(nKey: i32; pKey: Pointer;
+                                           pIdxKey: PUnpackedRecord; bSkip: i32): i32;
 
 { ---------------------------------------------------------------------------
   btreeMovetoIndexHook — vdbe.pas registers a callback here at unit init
@@ -3332,6 +3334,27 @@ end;
 
 function sqlite3VdbeRecordCompare(nKey: i32; pKey: Pointer;
                                   pIdxKey: PUnpackedRecord): i32;
+begin
+  Result := sqlite3VdbeRecordCompareWithSkip(nKey, pKey, pIdxKey, 0);
+end;
+
+{ sqlite3GetVarint32 assumes up to nine readable bytes. Check shorter
+  header fragments before following a multibyte varint in the skip path. }
+function btreeVarintFits(p: Pu8; n: u32): i32; inline;
+begin
+  if n >= 9 then Exit(1);
+  while n > 0 do begin
+    if p^ < $80 then Exit(1);
+    Inc(p);
+    Dec(n);
+  end;
+  Result := 0;
+end;
+
+function sqlite3VdbeRecordCompareWithSkip(nKey: i32; pKey: Pointer;
+                                          pIdxKey: PUnpackedRecord; bSkip: i32): i32;
+label
+  corrupt;
 const
   BT_KEYINFO_ORDER_DESC    = 1;
   BT_KEYINFO_ORDER_BIGNULL = 2;
@@ -3360,23 +3383,37 @@ begin
   rc := 0;
   serial_type := 0;
 
+  if nKey1 < 2 then goto corrupt;
   szHdr1 := aKey1[0];
   if szHdr1 < $80 then
     idx1 := 1
   else begin
+    if (bSkip <> 0) and (btreeVarintFits(aKey1, nKey1) = 0) then goto corrupt;
     idx1 := sqlite3GetVarint32(aKey1, szHdr1);
   end;
   d1 := szHdr1;
-  if d1 > u32(nKey1) then begin
-    { Corruption — match C vdbeaux.c:4770 errCode assignment so caller
-      IndexMoveto can promote rc to SQLITE_CORRUPT_BKPT (divbug.88.018). }
-    pIdxKey^.errCode := SQLITE_CORRUPT_BKPT;
-    Result := 0;
-    Exit;
-  end;
+  if d1 > u32(nKey1) then goto corrupt;
 
   pRhs := PBtMemView(pIdxKey^.aMem);
   i := 0;
+  if (bSkip <> 0) and (pIdxKey^.nField > 1) then begin
+    { Field zero matched. Its serial type must leave room for the next
+      type in the header, even when its payload is empty (e.g. 0 or 1). }
+    if idx1 + 1 >= szHdr1 then goto corrupt;
+    serial_type := aKey1[idx1];
+    if serial_type < $80 then
+      Inc(idx1)
+    else begin
+      if btreeVarintFits(@aKey1[idx1], szHdr1 - idx1 - 1) = 0 then goto corrupt;
+      Inc(idx1, sqlite3GetVarint32(@aKey1[idx1], serial_type));
+    end;
+    Inc(d1, btreeSerialTypeLen(serial_type));
+    if d1 > u32(nKey1) then goto corrupt;
+    if (aKey1[idx1] >= $80) and
+       (btreeVarintFits(@aKey1[idx1], szHdr1 - idx1) = 0) then goto corrupt;
+    i := 1;
+    pRhs := PBtMemView(PByte(pRhs) + BT_MEM_STRIDE);
+  end;
   while True do begin
     if aKey1[idx1] < $80 then
       serial_type := aKey1[idx1]
@@ -3568,6 +3605,11 @@ begin
 
   pIdxKey^.eqSeen := 1;
   Result := pIdxKey^.default_rc;
+  Exit;
+
+corrupt:
+  pIdxKey^.errCode := SQLITE_CORRUPT_BKPT;
+  Result := 0;
 end;
 
 { ---------------------------------------------------------------------------
@@ -3636,12 +3678,8 @@ begin
   else if v < lhs then
     Result := pPKey2^.r2
   else begin
-    { First fields equal — fall back to generic for trailing-field compare
-      (Pas merged WithSkip into the generic comparator; we lose only the
-      bSkip=1 micro-optimisation, correctness is preserved because the
-      first-int comparison will yield 0 again and the generic walks on). }
     if pPKey2^.nField > 1 then
-      Result := sqlite3VdbeRecordCompare(nKey1, pKey1, pPKey2)
+      Result := sqlite3VdbeRecordCompareWithSkip(nKey1, pKey1, pPKey2, 1)
     else begin
       Result := pPKey2^.default_rc;
       pPKey2^.eqSeen := 1;
@@ -3702,10 +3740,7 @@ begin
       res := nStr - pPKey2^.n;
       if res = 0 then begin
         if pPKey2^.nField > 1 then
-          { No WithSkip in Pas — generic re-compares col 0 (same string,
-            yields 0) then proceeds to trailing fields.  Correct, slightly
-            slower than C's bSkip=1 path. }
-          res := sqlite3VdbeRecordCompare(nKey1, pKey1, pPKey2)
+          res := sqlite3VdbeRecordCompareWithSkip(nKey1, pKey1, pPKey2, 1)
         else begin
           res := pPKey2^.default_rc;
           pPKey2^.eqSeen := 1;
@@ -3891,7 +3926,7 @@ begin
      (cursorOnLastPage(pCur) <> 0) then begin
     if pCur^.ix = u16(pCur^.pPage^.nCell - 1) then begin
       c := indexCellCompare(pCur^.pPage, pCur^.ix, pIdxKey, xRecordCompare);
-      if c <= 0 then begin
+      if (c <= 0) and (pIdxKey^.errCode = SQLITE_OK) then begin
         pRes^ := c;
         Result := SQLITE_OK;
         Exit;
@@ -3899,7 +3934,7 @@ begin
     end;
     if pCur^.iPage > 0 then begin
       c := indexCellCompare(pCur^.pPage, 0, pIdxKey, xRecordCompare);
-      if c <= 0 then begin
+      if (c <= 0) and (pIdxKey^.errCode = SQLITE_OK) then begin
         pCur^.curFlags := pCur^.curFlags and (not (BTCF_ValidOvfl or BTCF_AtLast));
         if pCur^.pPage^.isInit = 0 then begin
           Result := SQLITE_CORRUPT_BKPT;
@@ -3908,6 +3943,7 @@ begin
         goto bypass_moveto_root;
       end;
     end;
+    pIdxKey^.errCode := SQLITE_OK;
   end;
 
   rc := moveToRoot(pCur);
