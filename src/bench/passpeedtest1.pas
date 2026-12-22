@@ -380,60 +380,70 @@ begin
 end;
 
 { ----------------------------- speedtest1_numbername -------------------- }
-{ speedtest1.c:359..410.  Output buffer is a Pascal AnsiString. }
+{ A LongWord needs at most 114 ASCII bytes (three billion, three groups
+  of up to 27 bytes, and separators). Keep the buffer in the caller so
+  SQLITE_STATIC bindings survive reset until rebind or finalization. }
+type
+  TNumberName = array[0..159] of AnsiChar;
 
-{ 12.3.candidate.1: declare the lookup tables as RawByteString so that
-  concat with the function's RawByteString Result stays byte-level (CP_NONE).
-  Previously these were AnsiString — typed-const AnsiStrings inherit the
-  unit's {$codepage utf8} (CP=65001), while a function's local AnsiString
-  Result is allocated with DefaultSystemCodePage (CP=0 = CP_ACP).  FPC's
-  concat of two AnsiStrings with different code pages promotes via
-  UnicodeString (fpc_ansistr_to_unicodestr -> DefaultAnsi2UnicodeMove ->
-  fpc_unicodestr_concat -> DefaultUnicode2AnsiMove), which callgrind
-  showed as ~3-6% of the bench runtime — pure HARNESS overhead skewing
-  pas/c ratios.  Switching to RawByteString (CP_NONE) makes both operands
-  bytes-only and bypasses the encoding-conversion path entirely. }
+function speedtest1_numbername(n: LongWord; var zOut: array of AnsiChar): Integer;
 const
-  ones: array[0..19] of RawByteString = (
+  ones: array[0..19] of string[9] = (
     'zero','one','two','three','four','five','six','seven','eight','nine',
     'ten','eleven','twelve','thirteen','fourteen','fifteen','sixteen',
     'seventeen','eighteen','nineteen');
-  tens: array[0..9] of RawByteString = (
+  tens: array[0..9] of string[7] = (
     '','ten','twenty','thirty','forty','fifty','sixty','seventy','eighty',
     'ninety');
+var
+  len: Integer;
 
-function speedtest1_numbername(n: LongWord): RawByteString;
+  procedure appendWord(const s: ShortString);
+  begin
+    if len + Ord(len <> 0) + Length(s) > High(zOut) then Exit;
+    if len <> 0 then begin
+      zOut[len] := ' ';
+      Inc(len);
+    end;
+    Move(s[1], zOut[len], Length(s));
+    Inc(len, Length(s));
+  end;
+
+  procedure appendNumber(value: LongWord);
+  begin
+    if value >= 1000000000 then begin
+      appendNumber(value div 1000000000);
+      appendWord('billion');
+      value := value mod 1000000000;
+    end;
+    if value >= 1000000 then begin
+      appendNumber(value div 1000000);
+      appendWord('million');
+      value := value mod 1000000;
+    end;
+    if value >= 1000 then begin
+      appendNumber(value div 1000);
+      appendWord('thousand');
+      value := value mod 1000;
+    end;
+    if value >= 100 then begin
+      appendWord(ones[value div 100]);
+      appendWord('hundred');
+      value := value mod 100;
+    end;
+    if value >= 20 then begin
+      appendWord(tens[value div 10]);
+      value := value mod 10;
+    end;
+    if value > 0 then appendWord(ones[value]);
+  end;
+
 begin
-  Result := '';
-  if n >= 1000000000 then begin
-    Result := speedtest1_numbername(n div 1000000000) + ' billion';
-    n := n mod 1000000000;
-  end;
-  if n >= 1000000 then begin
-    if Result <> '' then Result := Result + ' ';
-    Result := Result + speedtest1_numbername(n div 1000000) + ' million';
-    n := n mod 1000000;
-  end;
-  if n >= 1000 then begin
-    if Result <> '' then Result := Result + ' ';
-    Result := Result + speedtest1_numbername(n div 1000) + ' thousand';
-    n := n mod 1000;
-  end;
-  if n >= 100 then begin
-    if Result <> '' then Result := Result + ' ';
-    Result := Result + ones[n div 100] + ' hundred';
-    n := n mod 100;
-  end;
-  if n >= 20 then begin
-    if Result <> '' then Result := Result + ' ';
-    Result := Result + tens[n div 10];
-    n := n mod 10;
-  end;
-  if n > 0 then begin
-    if Result <> '' then Result := Result + ' ';
-    Result := Result + ones[n];
-  end;
-  if Result = '' then Result := 'zero';
+  if Length(zOut) = 0 then Exit(0);
+  len := 0;
+  if n = 0 then appendWord(ones[0]) else appendNumber(n);
+  zOut[len] := #0;
+  Result := len;
 end;
 
 { Forward refs }
@@ -779,7 +789,7 @@ var
   i, n, sz, maxb: Integer;
   x1, x2: LongWord;
   len: Integer;
-  zNum: RawByteString;
+  zNum: TNumberName;
 begin
   len := 0;
   x1 := 0; x2 := 0;
@@ -796,7 +806,7 @@ begin
   speedtest1_prepare('INSERT INTO z1 VALUES(?1,?2,?3); --  %d times', [n]);
   for i := 1 to n do begin
     x1 := swizzle(LongWord(i), LongWord(maxb));
-    zNum := speedtest1_numbername(x1);
+    speedtest1_numbername(x1, zNum);
     sqlite3_bind_int64(g.pStmt, 1, i64(x1));
     sqlite3_bind_int(g.pStmt, 2, i);
     sqlite3_bind_text(g.pStmt, 3, PAnsiChar(zNum), -1, SQLITE_STATIC);
@@ -816,7 +826,7 @@ begin
   speedtest1_prepare('INSERT INTO z2 VALUES(?1,?2,?3); -- %d times', [n]);
   for i := 1 to n do begin
     x1 := swizzle(LongWord(i), LongWord(maxb));
-    zNum := speedtest1_numbername(x1);
+    speedtest1_numbername(x1, zNum);
     sqlite3_bind_int(g.pStmt, 1, i);
     sqlite3_bind_int64(g.pStmt, 2, i64(x1));
     sqlite3_bind_text(g.pStmt, 3, PAnsiChar(zNum), -1, SQLITE_STATIC);
@@ -836,7 +846,7 @@ begin
   speedtest1_prepare('INSERT INTO t3 VALUES(?1,?2,?3); -- %d times', [n]);
   for i := 1 to n do begin
     x1 := swizzle(LongWord(i), LongWord(maxb));
-    zNum := speedtest1_numbername(x1);
+    speedtest1_numbername(x1, zNum);
     sqlite3_bind_int(g.pStmt, 2, i);
     sqlite3_bind_int64(g.pStmt, 1, i64(x1));
     sqlite3_bind_text(g.pStmt, 3, PAnsiChar(zNum), -1, SQLITE_STATIC);
@@ -878,9 +888,9 @@ begin
     if ((i - 1) mod g.nRepeat) = 0 then begin
       x1 := speedtest1_random mod LongWord(maxb);
       { In 140, 142 and 145, speedtest1.c replaces the last letter with '%'. }
-      zNum := '%' + speedtest1_numbername(LongWord(i));
-      len := Length(zNum);
-      zNum[len] := '%';
+      zNum[0] := '%';
+      len := 1 + speedtest1_numbername(LongWord(i), zNum[1..High(zNum)]);
+      zNum[len - 1] := '%';
     end;
     sqlite3_bind_text(g.pStmt, 1, PAnsiChar(zNum), len, SQLITE_STATIC);
     speedtest1_run;
@@ -898,9 +908,9 @@ begin
   for i := 1 to n do begin
     if ((i - 1) mod g.nRepeat) = 0 then begin
       x1 := speedtest1_random mod LongWord(maxb);
-      zNum := '%' + speedtest1_numbername(LongWord(i));
-      len := Length(zNum);
-      zNum[len] := '%';
+      zNum[0] := '%';
+      len := 1 + speedtest1_numbername(LongWord(i), zNum[1..High(zNum)]);
+      zNum[len - 1] := '%';
     end;
     sqlite3_bind_text(g.pStmt, 1, PAnsiChar(zNum), len, SQLITE_STATIC);
     speedtest1_run;
@@ -918,9 +928,9 @@ begin
   for i := 1 to n do begin
     if ((i - 1) mod g.nRepeat) = 0 then begin
       x1 := speedtest1_random mod LongWord(maxb);
-      zNum := '%' + speedtest1_numbername(LongWord(i));
-      len := Length(zNum);
-      zNum[len] := '%';
+      zNum[0] := '%';
+      len := 1 + speedtest1_numbername(LongWord(i), zNum[1..High(zNum)]);
+      zNum[len - 1] := '%';
     end;
     sqlite3_bind_text(g.pStmt, 1, PAnsiChar(zNum), len, SQLITE_STATIC);
     speedtest1_run;
@@ -987,8 +997,7 @@ begin
   for i := 1 to n do begin
     if ((i - 1) mod g.nRepeat) = 0 then begin
       x1 := swizzle(LongWord(i), LongWord(maxb));
-      zNum := speedtest1_numbername(x1);
-      len := Length(zNum);
+      len := speedtest1_numbername(x1, zNum);
     end;
     sqlite3_bind_text(g.pStmt, 1, PAnsiChar(zNum), len, SQLITE_STATIC);
     speedtest1_run;
@@ -1156,7 +1165,7 @@ begin
   speedtest1_prepare('REPLACE INTO t5 VALUES(?1,?2); --  %d times', [n]);
   for i := 1 to n do begin
     x1 := swizzle(LongWord(i), LongWord(maxb));
-    zNum := speedtest1_numbername(LongWord(i));
+    speedtest1_numbername(LongWord(i), zNum);
     sqlite3_bind_int(g.pStmt, 1, Integer(x1));
     sqlite3_bind_text(g.pStmt, 2, PAnsiChar(zNum), -1, SQLITE_STATIC);
     speedtest1_run;
@@ -1191,7 +1200,7 @@ begin
   speedtest1_prepare('REPLACE INTO t6 VALUES(?1,?2); --  %d times', [n]);
   for i := 1 to n do begin
     x1 := swizzle(LongWord(i), LongWord(maxb));
-    zNum := speedtest1_numbername(x1);
+    speedtest1_numbername(x1, zNum);
     sqlite3_bind_int(g.pStmt, 2, i);
     sqlite3_bind_text(g.pStmt, 1, PAnsiChar(zNum), -1, SQLITE_STATIC);
     speedtest1_run;
@@ -1205,7 +1214,7 @@ begin
   speedtest1_prepare('SELECT b FROM t6 WHERE a=?1; --  %d times', [n]);
   for i := 1 to n do begin
     x1 := swizzle(LongWord(i), LongWord(maxb));
-    zNum := speedtest1_numbername(x1);
+    speedtest1_numbername(x1, zNum);
     sqlite3_bind_text(g.pStmt, 1, PAnsiChar(zNum), -1, SQLITE_STATIC);
     speedtest1_run;
   end;
@@ -1602,7 +1611,7 @@ var
   i, j, n: LongWord;
   nRow: LongWord;
   x1, len: LongWord;
-  zNum: RawByteString;
+  zNum: TNumberName;
   c: AnsiChar;
 begin
   n := LongWord(g.szTest) * 250;
@@ -1785,8 +1794,7 @@ begin
   );
   for i := 0 to n - 1 do begin
     x1 := speedtest1_random;
-    zNum := speedtest1_numbername(x1 mod 1000);
-    len := LongWord(Length(zNum));
+    len := speedtest1_numbername(x1 mod 1000, zNum);
     sqlite3_bind_int(g.pStmt, 1, Integer(i xor $f));
     j := 0;
     while j < LongWord(Length(zOrmType)) do begin
@@ -1866,7 +1874,7 @@ end;
 procedure testset_trigger;
 var
   jj, ii: Integer;
-  zNum: RawByteString;
+  zNum: TNumberName;
   x1: Integer;
   NROW, NROW2: Integer;
 begin
@@ -1886,7 +1894,7 @@ begin
     speedtest1_prepare('INSERT INTO t%d VALUES(NULL,?1,?2)', [jj]);
     for ii := 0 to NROW - 1 do begin
       x1 := Integer(speedtest1_random mod LongWord(NROW));
-      zNum := speedtest1_numbername(LongWord(x1));
+      speedtest1_numbername(LongWord(x1), zNum);
       sqlite3_bind_int(g.pStmt, 1, x1);
       sqlite3_bind_text(g.pStmt, 2, PAnsiChar(zNum), -1, SQLITE_STATIC);
       speedtest1_run;
@@ -1994,7 +2002,7 @@ begin
   speedtest1_begin_test(180, 'speed4p-trigger1');
   speedtest1_prepare('INSERT INTO t4 VALUES(NULL, ?1, ?2)');
   for jj := 0 to NROW2 - 1 do begin
-    zNum := speedtest1_numbername(LongWord(jj));
+    speedtest1_numbername(LongWord(jj), zNum);
     sqlite3_bind_int(g.pStmt, 1, jj);
     sqlite3_bind_text(g.pStmt, 2, PAnsiChar(zNum), -1, SQLITE_STATIC);
     speedtest1_run;
@@ -2006,7 +2014,7 @@ begin
   speedtest1_prepare('UPDATE t4 SET i = ?1, t = ?2 WHERE rowid = ?3');
   jj := 1;
   while jj <= NROW2 * 2 do begin
-    zNum := speedtest1_numbername(LongWord(jj * 2));
+    speedtest1_numbername(LongWord(jj * 2), zNum);
     sqlite3_bind_int(g.pStmt, 1, jj * 2);
     sqlite3_bind_text(g.pStmt, 2, PAnsiChar(zNum), -1, SQLITE_STATIC);
     sqlite3_bind_int(g.pStmt, 3, jj);
@@ -2037,7 +2045,7 @@ begin
   speedtest1_begin_test(210, 'speed4p-notrigger1');
   speedtest1_prepare('INSERT INTO t4 VALUES(NULL, ?1, ?2)');
   for jj := 0 to NROW2 - 1 do begin
-    zNum := speedtest1_numbername(LongWord(jj));
+    speedtest1_numbername(LongWord(jj), zNum);
     sqlite3_bind_int(g.pStmt, 1, jj);
     sqlite3_bind_text(g.pStmt, 2, PAnsiChar(zNum), -1, SQLITE_STATIC);
     speedtest1_run;
@@ -2047,7 +2055,7 @@ begin
   speedtest1_prepare('UPDATE t4 SET i = ?1, t = ?2 WHERE rowid = ?3');
   jj := 1;
   while jj <= NROW2 * 2 do begin
-    zNum := speedtest1_numbername(LongWord(jj * 2));
+    speedtest1_numbername(LongWord(jj * 2), zNum);
     sqlite3_bind_int(g.pStmt, 1, jj * 2);
     sqlite3_bind_text(g.pStmt, 2, PAnsiChar(zNum), -1, SQLITE_STATIC);
     sqlite3_bind_int(g.pStmt, 3, jj);
@@ -2073,15 +2081,15 @@ procedure testset_debug1;
 var
   i, n: LongWord;
   x1, x2: LongWord;
-  zNum: RawByteString;
+  zNum: TNumberName;
 begin
   n := LongWord(g.szTest);
   i := 1;
   while i <= n do begin
     x1 := swizzle(i, n);
     x2 := swizzle(x1, n);
-    zNum := speedtest1_numbername(x1);
-    WriteLn(Format('%5d %5d %5d %s', [i, x1, x2, zNum]));
+    speedtest1_numbername(x1, zNum);
+    WriteLn(Format('%5d %5d %5d %s', [i, x1, x2, PAnsiChar(zNum)]));
     Inc(i);
   end;
 end;
