@@ -1444,22 +1444,21 @@ Preserve byte-for-byte on-disk parity. Compile with
   consolidate `patternCompare`, audit copies and zero-fills, and add a fast path to `sqlite3GetVarint32`.
   Tune `sqlite3GetVarint` only if profiles show a bottleneck.
 - [X] **12.3** Evaluate threaded dispatch. Defer it because FPC emits a jump table for the VDBE `case`.
-- [X] **12.4** FTS3/4 builds meet the 3× limit at 1,533 rows (1.1×).
-  The 30,040-row autocommit build with fsync timed out after 200 s on both engines.
+- [X] **12.4** Benchmark FTS3/4 index builds against C.
 - [X] **12.5** Match benchmark `LIKE` inputs to C.
 - [X] **12.6** Reuse a number-name buffer in `passpeedtest1`.
 - [X] **12.7** Mark owned `OP_Column` TEXT values as NUL-terminated.
 - [X] **12.8** Use `sqlite3BtreeNext` for adjacent rowids.
 - [X] **12.9** Skip the preliminary dirty-page sort for rollback journal commits.
-- [ ] **12.10** Honour first-field equality in `sqlite3VdbeRecordCompareWithSkip` for composite
-  seeks and sorts. Compare duplicate and unique prefixes with `DESC` and different collations.
-- [ ] **12.11** Reuse `Vdbe.apArg` in `OP_VFilter` and `OP_VUpdate`. Check triggers and zero
-  arguments, and count allocations on lateral `json_each` joins.
-- [ ] **12.12** Route eligible single-row `UNIQUE` hits from `whereShortCut` directly to indexed
-  cursor generation without repeating enumeration. Compare case 510 timings with `--reprepare`
-  and check `EXPLAIN` against C.
-- [ ] **12.13** Evaluate packing `sqlite3VdbeMakeReady` allocations into aligned opcode slack
-  plus one fallback block. Preserve initialisation and cleanup. Compare allocations on `orm --reprepare`.
+- [X] **12.10** Skip already matched first fields in composite seeks and sorts.
+- [X] **12.14** Reuse separate, owned text buffers in `OP_Concat`.
+- [X] **12.15** Compare long `BINARY` keys in 8-byte chunks, preserving lexicographic order.
+- [ ] **12.11** If profiling shows argument allocations slow lateral `json_each` joins, check
+  triggers and zero-argument calls before reusing `Vdbe.apArg` in `OP_VFilter` and `OP_VUpdate`.
+- [ ] **12.12** Measure repeated preparation of `UNIQUE` lookups. Simplify `whereShortCut`
+  only if duplicate enumeration is costly. Preserve `EXPLAIN` parity with C.
+- [ ] **12.13** Pack `sqlite3VdbeMakeReady` allocations only if `orm --reprepare` shows
+  significant allocation costs. Preserve initialisation and cleanup.
 
 ---
 
