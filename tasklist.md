@@ -1439,7 +1439,7 @@ existing `speedtest.tcl` diff workflow keeps working.  Lives in
 Preserve byte-for-byte on-disk parity. Compile with
 `-dAVX2 -CfAVX2 -CpCOREAVX -OpCOREAVX`. FPC cannot inline functions containing `asm`.
 
-- [X] **12.1** Profile benchmarks with `perf record` and run Callgrind on `--testset main --size 5`.
+- [X] **12.1** Profile `--testset main --size 5` with Callgrind.
 - [X] **12.2** Inline hot helpers, cache B-tree fields, specialise record comparisons,
   consolidate `patternCompare`, audit copies and zero-fills, and add a fast path to `sqlite3GetVarint32`.
   Tune `sqlite3GetVarint` only if profiles show a bottleneck.
