@@ -3688,15 +3688,20 @@ begin
   end;
 end;
 
-{ Skip equal words in long BINARY keys. Only byte order determines the
-  result, so restart CompareByte at the first differing word or the tail. }
+{ LEtoN puts the first byte in the low bits for the scan. Use the original
+  bytes for the exact CompareByte result. }
 function vdbeCompareBinaryText(p1, p2: Pu8; n: i32): i32; inline;
+var
+  diff: u64;
+  k: i32;
 begin
   if n >= 32 then begin
-    Result := i32(p1^) - i32(p2^);
-    if Result <> 0 then Exit;
     while n >= 8 do begin
-      if Unaligned(Pu64(p1)^) <> Unaligned(Pu64(p2)^) then Break;
+      diff := Unaligned(Pu64(p1)^) xor Unaligned(Pu64(p2)^);
+      if diff <> 0 then begin
+        k := BsfQWord(LEtoN(diff)) shr 3;
+        Exit(i32(p1[k]) - i32(p2[k]));
+      end;
       Inc(p1, 8);
       Inc(p2, 8);
       Dec(n, 8);
