@@ -10951,7 +10951,7 @@ begin
           Move(zData^, pDest^.z^, lenCol);
           pDest^.z[lenCol]     := #0;
           pDest^.z[lenCol + 1] := #0;
-          if (tCol and 1) <> 0 then pDest^.flags := MEM_Str
+          if (tCol and 1) <> 0 then pDest^.flags := MEM_Str or MEM_Term
           else pDest^.flags := MEM_Blob;
         end;
       end else begin
