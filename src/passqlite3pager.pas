@@ -4691,7 +4691,7 @@ begin
     if (zSuper = nil) and (isOpen(pPager^.jfd) <> 0)
        and (pPager^.journalOff = jrnlBufferSize(pPager))
        and (pPager^.dbSize >= pPager^.dbOrigSize)
-       and sqlite3PcacheHasAtMostOneDirtyPage(pPager^.pPCache) then
+       and (sqlite3PcacheHasAtMostOneDirtyPage(pPager^.pPCache) <> 0) then
     begin
       { Update the db file change counter via the direct-write method. }
       rc := pager_incr_changecounter(pPager, 1);
